@@ -4,7 +4,7 @@ Work in progress: a **mainline Linux kernel** with **Android 17 (LineageOS 24.0)
 and open HALs** on the Motorola Moto G8 Plus (codename `doha`, SM6125 /
 "trinket", XT2019-1/-2).
 
-This is a private snapshot of the `mainline/` and `docs/mainline/` folders of
+This is a snapshot of the `mainline/` and `docs/mainline/` folders of
 the development repo. The development repo and its issue tracker are not
 public, so ticket numbers like `#225` in the docs refer to issues you can't
 open; the docs themselves carry what was found. Serial numbers in the docs
