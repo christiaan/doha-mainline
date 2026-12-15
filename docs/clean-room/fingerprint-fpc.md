@@ -655,10 +655,8 @@ llvm-readelf --dyn-syms /tmp/fpc/libQSEEComAPI.so | grep -E ' QSEECom_(start_app
 llvm-readelf --dyn-syms /tmp/fpc/libc.so | grep -E ' ioctl@'
 ```
 
-The 2026-12-01 build had `QSEECom_start_app` 0x609c, `QSEECom_send_cmd`
-0x6938, `QSEECom_send_modified_cmd` 0x6e64, `QSEECom_shutdown_app`
-0x6230, libc `ioctl` 0x89610 (segment offsets equal addresses, so these
-are the uprobe offsets).
+Use the values readelf prints as the uprobe offsets (in these libraries
+segment offsets equal addresses).
 
 **Reading the command buffers.** The ion mappings can't be read through
 `/proc/<pid>/mem` (I/O error) and the dma-buf fds can't be reopened from
