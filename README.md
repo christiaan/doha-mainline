@@ -115,7 +115,7 @@ after a failed boot).
 - `mainline/userspace/pins.txt`: pinned userspace sources;
   `qcom-open-daemons` (clean-room radio, GNSS, sensors and other
   services) is at github.com/christiaan/qcom-open-daemons, pinned commit
-  on its `combo-1214` branch
+  on its `main` branch
 
 Build scripts assume our build host's layout (`~/android/...`, containers);
 expect to adapt paths.
