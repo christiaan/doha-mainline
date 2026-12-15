@@ -172,7 +172,8 @@ CAMSS is silicon, identical across variants. Sensor fit is what can vary.
 
 ## 4. Existing groundwork (observed)
 #127: RAW10 from the S5K2X5 on 4.14 without Qualcomm libs
-(`docs/clean-room/camera-raw.md`, `camraw` in qcom-open-daemons#8):
+(`docs/clean-room/camera-raw.md`, which is private and not in this
+repository; `camraw` in qcom-open-daemons#8):
 output 2880 wide, `V4L2_PIX_FMT_SGBRG10` capture format reported by the
 driver (camera-raw.md:344, GRBG per the ticket), CCI addr 0x20, MCLK 24 MHz,
 register init lists (camera-raw.md:297-321, 650-705). Sensor knowledge
