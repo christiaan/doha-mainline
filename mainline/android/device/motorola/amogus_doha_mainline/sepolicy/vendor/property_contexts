@@ -1,0 +1,4 @@
+# The file must be called property_contexts: build_policy only picks up
+# that name in a BOARD_VENDOR_SEPOLICY_DIRS dir (as in device/motorola/amogus_doha). p1215a
+# had vendor_property_contexts, so the label was dropped: vendor_default_prop denial.
+vendor.usb.config    u:object_r:vendor_usb_config_prop:s0 exact string

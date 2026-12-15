@@ -1,0 +1,64 @@
+From 3673203fc208acd1830102b8fdebbedf3b631f85 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 4 Dec 2026 18:43:41 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: add the rmtfs memory
+ region
+
+The modem keeps its EFS (calibration, NV items, IMEI) in the modemst1,
+modemst2, fsg and fsc partitions and reaches them through the rmtfs
+daemon, which shares a buffer with the modem. Without a qcom,rmtfs-mem
+region the daemon has no buffer and the modem stalls at its first EFS
+access.
+
+The downstream kernel allocates the 2 MiB buffer at run time
+(qcom,sharedmem-uio, reg <0 0x200000>, qcom,guard-memory,
+qcom,vm-nav-path) and hyp-assigns it to HLOS, MSS_MSA and NAV, so its
+DT has no fixed address. Mainline needs a carveout. On a Moto G8 Plus
+running the stock-based kernel the buffer sat at 0xf4201000 (UIO
+map0, size 0x200000); this places the carveout there, with the same
+guard pages and the same two VMIDs. Nothing else in sm6125.dtsi or
+this DT lies in 0xf4200000-0xf4402000. The address is doha's, not the
+SoC's, so the node goes in the board DT.
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts     | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index f1d0f4236..6a7241f0f 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -11,6 +11,7 @@
+ /dts-v1/;
+ 
+ #include <dt-bindings/arm/qcom,ids.h>
++#include <dt-bindings/firmware/qcom,scm.h>
+ #include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/input/input.h>
+ #include <dt-bindings/input/gpio-keys.h>
+@@ -61,6 +62,23 @@ ramoops@af000000 {
+ 			console-size = <0x40000>;
+ 			pmsg-size = <0x40000>;
+ 		};
++
++		/*
++		 * The downstream kernel allocates the 2 MiB rmtfs buffer at
++		 * run time, with a 4 KiB guard page on each side, and shares
++		 * it with the modem and NAV VMs; doha's stock kernel ended up
++		 * at 0xf4201000. Mainline needs a fixed carveout: use that
++		 * same place.
++		 */
++		rmtfs_mem: memory@f4200000 {
++			compatible = "qcom,rmtfs-mem";
++			reg = <0x0 0xf4200000 0x0 0x202000>;
++			no-map;
++
++			qcom,client-id = <1>;
++			qcom,use-guard-pages;
++			qcom,vmid = <QCOM_SCM_VMID_MSS_MSA QCOM_SCM_VMID_NAV>;
++		};
+ 	};
+ 
+ 	gpio-keys {
+-- 
+2.53.0
+

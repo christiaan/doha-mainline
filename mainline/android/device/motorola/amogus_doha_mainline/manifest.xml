@@ -1,0 +1,8 @@
+<!--
+    doha on a mainline kernel (doha_android#158). The HALs add their own
+    VINTF fragments; this only sets the FCM target level. 202604 is
+    Android 17's level: every HAL in this product is a current AIDL HAL,
+    so nothing needs an older level.
+-->
+<manifest version="2.0" type="device" target-level="202604">
+</manifest>

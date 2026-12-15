@@ -1,0 +1,16 @@
+--- a/services/usb/java/com/android/server/usb/UsbService.java
++++ b/services/usb/java/com/android/server/usb/UsbService.java
+@@ -239,7 +239,12 @@
+             mAuthManager = new UsbAuthManager(context, mUserManager, mHostManager);
+             mHostManager.setAuthManager(mAuthManager);
+         }
+-        if (new File("/sys/class/android_usb").exists()) {
++        // doha (#254): a mainline kernel has no /sys/class/android_usb (that
++        // is the Android-common gadget glue); its ConfigFS gadget shows up
++        // as /sys/class/udc. Without this UsbDeviceManager is never created
++        // and svc usb / the MTP and tethering UI have nothing to talk to.
++        if (new File("/sys/class/android_usb").exists()
++                || new File("/sys/class/udc").exists()) {
+             mDeviceManager = new UsbDeviceManager(context, mAlsaManager, mSettingsManager,
+                     mPermissionManager);
+         }

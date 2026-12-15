@@ -1,0 +1,8 @@
+<!-- doha on a mainline kernel (doha_android#225, S4): ISensors V3 (Android 17's current version) -->
+<manifest version="1.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.sensors</name>
+        <version>3</version>
+        <fqname>ISensors/default</fqname>
+    </hal>
+</manifest>

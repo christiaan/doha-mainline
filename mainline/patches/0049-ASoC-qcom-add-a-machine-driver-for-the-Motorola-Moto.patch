@@ -1,0 +1,399 @@
+From 38072510f5641cf42304123927c06b16bad608ba Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 12:08:16 +0000
+Subject: [PATCH 49/50] ASoC: qcom: add a machine driver for the Motorola Moto
+ G8 Plus
+
+doha routes the ADSP's primary MI2S port to the ASP1 port of a Cirrus
+CS48L31, which mixes it out of ASP2 to two CS35L41 amplifiers. The
+sm8250 card driver can build the links from DT but can't do what this
+board needs on top:
+
+- The codec has no MCLK on retail boards. Its FLL has to lock to ASP1's
+  bit clock once an AFE port runs and be stopped again afterwards, so
+  a supply widget on "ASP1 Playback" and "ASP1 Capture" starts it
+  before SYSCLK (98.304 MHz from the 49.152 MHz FLL) comes up, as the
+  downstream driver's msm_mclk_event did.
+- ASP2 to the amplifiers is a codec-to-codec link: it needs fixed
+  parameters (48 kHz, 2 x 16 bit, I2S, codec as clock provider) and the
+  amplifiers' PLLs set to the 1.536 MHz SCLK. The speaker amp plays the
+  right slot, as on the stock firmware.
+
+The links come from DT through qcom_snd_parse_of(); this driver only
+adds ops and parameters to them.
+
+Tested on the Moto G8 Plus with tinyplay: the whole DAPM path from
+MultiMedia1 to the speaker amp's output powers up, the codec's FLL
+locks (no timeout warning), the amp's PLL locks and it reports global
+and amp enable with no error interrupt. Recording the amp's current
+and voltage monitors back through ASP2 and MI2S TX while a 1 kHz beep
+pattern plays shows the pattern (rms 515 during beeps, 5 between) with
+72% of the energy at 1 kHz.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/Kconfig         |  12 ++
+ sound/soc/qcom/Makefile        |   2 +
+ sound/soc/qcom/motorola-doha.c | 307 +++++++++++++++++++++++++++++++++
+ 3 files changed, 321 insertions(+)
+ create mode 100644 sound/soc/qcom/motorola-doha.c
+
+diff --git a/sound/soc/qcom/Kconfig b/sound/soc/qcom/Kconfig
+index f6d810931..c38317036 100644
+--- a/sound/soc/qcom/Kconfig
++++ b/sound/soc/qcom/Kconfig
+@@ -206,6 +206,18 @@ config SND_SOC_SM8250
+ 	  SM8250 SoC-based systems.
+ 	  Say Y if you want to use audio device on this SoCs.
+ 
++config SND_SOC_MOTOROLA_DOHA
++	tristate "SoC Machine driver for the Motorola Moto G8 Plus (doha)"
++	depends on QCOM_APR
++	depends on COMMON_CLK
++	depends on SND_SOC_CS48L32 && SND_SOC_CS35L41
++	select SND_SOC_QDSP6
++	select SND_SOC_QCOM_COMMON
++	help
++	  To add support for audio on the Motorola Moto G8 Plus (SM6125):
++	  the ADSP's primary MI2S port to a Cirrus CS48L31/CS48L32 codec
++	  and its CS35L41 amplifiers.
++
+ config SND_SOC_SC8280XP
+ 	tristate "SoC Machine driver for SC8280XP boards"
+ 	depends on QCOM_APR && SOUNDWIRE
+diff --git a/sound/soc/qcom/Makefile b/sound/soc/qcom/Makefile
+index cf50b7a24..f0180c6ea 100644
+--- a/sound/soc/qcom/Makefile
++++ b/sound/soc/qcom/Makefile
+@@ -26,6 +26,7 @@ snd-soc-sc7180-y := sc7180.o
+ snd-soc-sc7280-y := sc7280.o
+ snd-soc-sdm845-y := sdm845.o
+ snd-soc-sm8250-y := sm8250.o
++snd-soc-motorola-doha-y := motorola-doha.o
+ snd-soc-sc8280xp-y := sc8280xp.o
+ snd-soc-qcom-common-y := common.o
+ snd-soc-qcom-sdw-y := sdw.o
+@@ -40,6 +41,7 @@ obj-$(CONFIG_SND_SOC_SC7280) += snd-soc-sc7280.o
+ obj-$(CONFIG_SND_SOC_SC8280XP) += snd-soc-sc8280xp.o
+ obj-$(CONFIG_SND_SOC_SDM845) += snd-soc-sdm845.o
+ obj-$(CONFIG_SND_SOC_SM8250) += snd-soc-sm8250.o
++obj-$(CONFIG_SND_SOC_MOTOROLA_DOHA) += snd-soc-motorola-doha.o
+ obj-$(CONFIG_SND_SOC_QCOM_COMMON) += snd-soc-qcom-common.o
+ obj-$(CONFIG_SND_SOC_QCOM_SDW) += snd-soc-qcom-sdw.o
+ obj-$(CONFIG_SND_SOC_X1E80100) += snd-soc-x1e80100.o
+diff --git a/sound/soc/qcom/motorola-doha.c b/sound/soc/qcom/motorola-doha.c
+new file mode 100644
+index 000000000..8a0496bd8
+--- /dev/null
++++ b/sound/soc/qcom/motorola-doha.c
+@@ -0,0 +1,307 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ASoC machine driver for the Motorola Moto G8 Plus (doha, SM6125).
++ *
++ * The ADSP's primary MI2S port feeds the ASP1 port of a Cirrus CS48L31
++ * (handled by the cs48l32 driver), which mixes the stream out of its ASP2
++ * port to the CS35L41 amplifiers. Links come from the device tree as for
++ * the sm8250 card; this driver adds what the device tree can't express:
++ *
++ *  - the MI2S port is the clock provider at 48 kHz, 2 x 16 bit
++ *    (1.536 MHz BCLK);
++ *  - the codec has no MCLK on retail boards, so its FLL locks to ASP1's
++ *    bit clock while ASP1 runs and SYSCLK runs at 98.304 MHz from it;
++ *  - ASP2 to the amplifiers is a codec-to-codec link, I2S, codec as
++ *    clock provider, 48 kHz 2 x 16 bit; the amplifiers' PLLs lock to the
++ *    1.536 MHz SCLK.
++ *
++ * Values follow the downstream sm6150 machine driver (msm_tacna_init,
++ * msm_mclk_event, cirrus_amp_dai_init).
++ */
++
++#include <dt-bindings/sound/qcom,q6afe.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/regulator/consumer.h>
++#include <sound/cs35l41.h>
++#include <sound/cs48l32.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++#include <sound/soc-dapm.h>
++
++#include "common.h"
++#include "qdsp6/q6afe.h"
++
++#define DOHA_RATE		48000
++#define DOHA_BCLK_RATE		(DOHA_RATE * 2 * 16)	/* 1.536 MHz */
++#define DOHA_FLL_RATE		49152000
++#define DOHA_SYSCLK_RATE	(DOHA_FLL_RATE * 2)
++
++struct doha_snd_data {
++	struct mutex lock;	/* mi2s_users */
++	unsigned int mi2s_users;	/* running primary MI2S RX/TX links */
++};
++
++static const struct snd_soc_pcm_stream doha_amp_params = {
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rate_min = DOHA_RATE,
++	.rate_max = DOHA_RATE,
++	.channels_min = 2,
++	.channels_max = 2,
++};
++
++static int doha_fll_event(struct snd_soc_dapm_widget *w,
++			  struct snd_kcontrol *kcontrol, int event)
++{
++	struct snd_soc_component *codec = snd_soc_dapm_to_component(w->dapm);
++	int ret;
++
++	switch (event) {
++	case SND_SOC_DAPM_PRE_PMU:
++		/* An AFE port was started in .prepare: BCLK is running */
++		ret = snd_soc_component_set_pll(codec, CS48L32_FLL1_REFCLK,
++						CS48L32_FLL_SRC_ASP1_BCLK,
++						DOHA_BCLK_RATE, DOHA_FLL_RATE);
++		if (ret)
++			dev_err(codec->dev, "FLL1 from ASP1 BCLK: %d\n", ret);
++		return ret;
++	case SND_SOC_DAPM_POST_PMD:
++		ret = snd_soc_component_set_pll(codec, CS48L32_FLL1_REFCLK,
++						CS48L32_FLL_SRC_NONE, 0, 0);
++		if (ret)
++			dev_err(codec->dev, "FLL1 off: %d\n", ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++/* Before SYSCLK (subsequence 0) on the way up, after it on the way down */
++static const struct snd_soc_dapm_widget doha_codec_widgets[] = {
++	SND_SOC_DAPM_SUPPLY_S("FLL1 from ASP1", -1, SND_SOC_NOPM, 0, 0,
++			      doha_fll_event,
++			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
++};
++
++static const struct snd_soc_dapm_route doha_codec_routes[] = {
++	{ "ASP1 Playback", NULL, "FLL1 from ASP1" },
++	{ "ASP1 Capture", NULL, "FLL1 from ASP1" },
++};
++
++/* PRIMARY_MI2S_RX/TX <-> CS48L32 ASP1 */
++static int doha_mi2s_init(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_soc_dai *asp1 = snd_soc_rtd_to_codec(rtd, 0);
++	struct snd_soc_component *codec = asp1->component;
++	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(codec);
++	int ret;
++
++	ret = snd_soc_component_set_sysclk(codec, CS48L32_CLK_SYSCLK_1,
++					   CS48L32_CLK_SRC_FLL1,
++					   DOHA_SYSCLK_RATE, SND_SOC_CLOCK_IN);
++	if (ret) {
++		dev_err(codec->dev, "Failed to set SYSCLK: %d\n", ret);
++		return ret;
++	}
++
++	ret = snd_soc_dai_set_sysclk(asp1, CS48L32_CLK_SYSCLK_1, 0, 0);
++	if (ret)
++		return ret;
++
++	ret = snd_soc_dapm_new_controls(dapm, doha_codec_widgets,
++					ARRAY_SIZE(doha_codec_widgets));
++	if (ret)
++		return ret;
++
++	return snd_soc_dapm_add_routes(dapm, doha_codec_routes,
++				       ARRAY_SIZE(doha_codec_routes));
++}
++
++static int doha_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
++				   struct snd_pcm_hw_params *params)
++{
++	struct snd_interval *rate = hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
++	struct snd_interval *channels = hw_param_interval(params,
++							  SNDRV_PCM_HW_PARAM_CHANNELS);
++	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
++
++	rate->min = rate->max = DOHA_RATE;
++	channels->min = channels->max = 2;
++	snd_mask_none(fmt);
++	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
++
++	return 0;
++}
++
++/*
++ * RX and TX share the port's bit clock and the codec's ASP1: the first
++ * user sets them up, the last one switches the clock off again.
++ */
++static int doha_mi2s_startup(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct doha_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	unsigned int fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF;
++	int ret;
++
++	/* each direction is its own AFE port */
++	ret = snd_soc_dai_set_fmt(cpu_dai, fmt | SND_SOC_DAIFMT_BP_FP);
++	if (ret)
++		return ret;
++
++	guard(mutex)(&data->lock);
++	if (data->mi2s_users) {
++		data->mi2s_users++;
++		return 0;
++	}
++
++	ret = snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT,
++				     DOHA_BCLK_RATE, substream->stream);
++	if (ret)
++		return ret;
++
++	/* ASP1 follows the MI2S clocks */
++	ret = snd_soc_dai_set_fmt(codec_dai, fmt | SND_SOC_DAIFMT_BC_FC);
++	if (ret)
++		return ret;
++
++	data->mi2s_users = 1;
++	return 0;
++}
++
++static void doha_mi2s_shutdown(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct doha_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++
++	guard(mutex)(&data->lock);
++	if (!data->mi2s_users || --data->mi2s_users)
++		return;
++
++	snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, 0,
++			       substream->stream);
++}
++
++static const struct snd_soc_ops doha_mi2s_ops = {
++	.startup = doha_mi2s_startup,
++	.shutdown = doha_mi2s_shutdown,
++};
++
++/*
++ * CS48L32 ASP2 -> CS35L41. As on the stock firmware, the receiver amp
++ * plays the left slot and the speaker amp the right one.
++ */
++static int doha_amp_init(struct snd_soc_pcm_runtime *rtd)
++{
++	static const unsigned int right_slot = 1;
++	struct snd_soc_dai *asp2 = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *amp_dai;
++	const char *prefix;
++	int i, ret;
++
++	ret = snd_soc_dai_set_sysclk(asp2, CS48L32_CLK_SYSCLK_1, 0, 0);
++	if (ret)
++		return ret;
++
++	for_each_rtd_codec_dais(rtd, i, amp_dai) {
++		ret = snd_soc_component_set_sysclk(amp_dai->component,
++						   CS35L41_CLKID_SCLK, 0,
++						   DOHA_BCLK_RATE, 0);
++		if (ret)
++			return ret;
++
++		ret = snd_soc_dai_set_sysclk(amp_dai, 0, DOHA_BCLK_RATE, 0);
++		if (ret)
++			return ret;
++
++		prefix = amp_dai->component->name_prefix;
++		if (prefix && !strcmp(prefix, "SPK")) {
++			ret = snd_soc_dai_set_channel_map(amp_dai, 0, NULL, 1,
++							  &right_slot);
++			if (ret)
++				return ret;
++		}
++	}
++
++	return 0;
++}
++
++static int doha_platform_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct snd_soc_dai_link *link;
++	struct doha_snd_data *data;
++	struct snd_soc_card *card;
++	int i, ret;
++
++	card = devm_kzalloc(dev, sizeof(*card), GFP_KERNEL);
++	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
++	if (!card || !data)
++		return -ENOMEM;
++
++	ret = devm_mutex_init(dev, &data->lock);
++	if (ret)
++		return ret;
++
++	card->owner = THIS_MODULE;
++	card->dev = dev;
++	card->driver_name = "sm6125";
++	dev_set_drvdata(dev, card);
++	snd_soc_card_set_drvdata(card, data);
++
++	ret = qcom_snd_parse_of(card);
++	if (ret)
++		return ret;
++
++	for_each_card_prelinks(card, i, link) {
++		if (link->no_pcm) {
++			/*
++			 * DPCM back end: the MI2S port to the codec. The
++			 * codec set-up (clocks, FLL widget) is done once.
++			 */
++			if (link->id == PRIMARY_MI2S_RX)
++				link->init = doha_mi2s_init;
++			link->be_hw_params_fixup = doha_be_hw_params_fixup;
++			link->ops = &doha_mi2s_ops;
++		} else if (!link->dynamic) {
++			/*
++			 * Codec-to-codec link (no platform, a codec as CPU);
++			 * qcom_snd_parse_of() set the CPU as platform.
++			 */
++			link->num_platforms = 0;
++			link->platforms = NULL;
++			link->c2c_params = &doha_amp_params;
++			link->num_c2c_params = 1;
++			link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
++					SND_SOC_DAIFMT_CBC_CFC;
++			link->init = doha_amp_init;
++			link->ignore_pmdown_time = 1;
++		}
++	}
++
++	return devm_snd_soc_register_card(dev, card);
++}
++
++static const struct of_device_id doha_snd_of_match[] = {
++	{ .compatible = "motorola,doha-sndcard" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, doha_snd_of_match);
++
++static struct platform_driver doha_snd_driver = {
++	.probe = doha_platform_probe,
++	.driver = {
++		.name = "snd-motorola-doha",
++		.of_match_table = doha_snd_of_match,
++	},
++};
++module_platform_driver(doha_snd_driver);
++
++MODULE_DESCRIPTION("Motorola Moto G8 Plus (doha) ASoC machine driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

@@ -1,0 +1,505 @@
+From 7d9c026b6f9529564a93de7c10444020518a2b58 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 06:44:16 +0000
+Subject: [PATCH 42/44] regulator: add Qualcomm PMI632 LCDB driver
+
+Mainline has no driver for the PMI632 LCDB (LCD bias) block, so boards
+with PMI632 panels describe the bias as a dummy fixed regulator and
+depend on the bootloader leaving it on. A panel power cycle then never
+cycles the bias, and the bias stays on while the panel is off.
+
+Add a minimal driver ported from the downstream qpnp-lcdb-regulator.c
+(PMI632 only): two regulators (ldo, ncp) sharing the module enable,
+4.0-6.0 V, the boost kept 150 mV above the higher output, the
+downstream soft ramp at enable (4.5 V, then 500 mV steps after
+VREG_OK) and PMI632's forced LDO pull-down at disable. The probe checks
+the peripheral type and adopts a module left on by the bootloader
+without touching it, so a splash screen survives into the kernel.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/regulator/Kconfig               |   9 +
+ drivers/regulator/Makefile              |   1 +
+ drivers/regulator/qcom-lcdb-regulator.c | 440 ++++++++++++++++++++++++
+ 3 files changed, 450 insertions(+)
+ create mode 100644 drivers/regulator/qcom-lcdb-regulator.c
+
+diff --git a/drivers/regulator/Kconfig b/drivers/regulator/Kconfig
+index 83a76b78e..fc7d5c4c9 100644
+--- a/drivers/regulator/Kconfig
++++ b/drivers/regulator/Kconfig
+@@ -1916,4 +1916,13 @@ config REGULATOR_QCOM_LABIBB
+ 	  boost regulator and IBB can be used as a negative boost regulator
+ 	  for LCD display panel.
+ 
++config REGULATOR_QCOM_LCDB
++	tristate "Qualcomm PMI632 LCDB regulator support"
++	depends on SPMI || COMPILE_TEST
++	depends on MFD_SPMI_PMIC || COMPILE_TEST
++	help
++	  This driver supports the LCDB block of Qualcomm's PMI632 PMIC,
++	  which makes the positive (LDO) and negative (NCP) bias supplies
++	  of an LCD panel from one boost converter.
++
+ endif
+diff --git a/drivers/regulator/Makefile b/drivers/regulator/Makefile
+index 6aabcc543..84164d2b6 100644
+--- a/drivers/regulator/Makefile
++++ b/drivers/regulator/Makefile
+@@ -123,6 +123,7 @@ obj-$(CONFIG_REGULATOR_MT6397)	+= mt6397-regulator.o
+ obj-$(CONFIG_REGULATOR_MTK_DVFSRC) += mtk-dvfsrc-regulator.o
+ obj-$(CONFIG_REGULATOR_NEX10000UB) += nex10000ub-regulator.o
+ obj-$(CONFIG_REGULATOR_QCOM_LABIBB) += qcom-labibb-regulator.o
++obj-$(CONFIG_REGULATOR_QCOM_LCDB) += qcom-lcdb-regulator.o
+ obj-$(CONFIG_REGULATOR_QCOM_PM8008) += qcom-pm8008-regulator.o
+ obj-$(CONFIG_REGULATOR_QCOM_REFGEN) += qcom-refgen-regulator.o
+ obj-$(CONFIG_REGULATOR_QCOM_RPM) += qcom_rpm-regulator.o
+diff --git a/drivers/regulator/qcom-lcdb-regulator.c b/drivers/regulator/qcom-lcdb-regulator.c
+new file mode 100644
+index 000000000..b302a5c95
+--- /dev/null
++++ b/drivers/regulator/qcom-lcdb-regulator.c
+@@ -0,0 +1,440 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm PMI632 LCDB (LCD bias) regulator
++ *
++ * The LCDB block makes the positive (LDO) and negative (NCP) bias of an
++ * LCD panel from one boost converter. Both outputs share one module
++ * enable, so the module is on while either regulator is enabled.
++ *
++ * Register layout and power sequences follow the downstream
++ * qpnp-lcdb-regulator.c, Copyright (c) 2016-2020, The Linux Foundation.
++ * Only the PMI632 (PMIC5) variant is supported; PM660L has a different
++ * boost voltage field and secure-access registers.
++ */
++
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/ktime.h>
++#include <linux/minmax.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/regulator/driver.h>
++
++#define LCDB_PERPH_TYPE			0x04
++#define  LCDB_PERPH_TYPE_LCDB		0x2d
++#define LCDB_STS1			0x08
++#define LCDB_INT_RT_STS			0x10
++#define  LCDB_INT_VREG_OK		BIT(0)
++#define LCDB_BST_OUTPUT_VOLTAGE		0x41
++#define  LCDB_BST_VOLTAGE_MASK		GENMASK(5, 0)
++#define LCDB_MODULE_RDY			0x45
++#define  LCDB_MODULE_RDY_BIT		BIT(7)
++#define LCDB_ENABLE_CTL1		0x46
++#define  LCDB_MODULE_EN			BIT(7)
++#define LCDB_LDO_OUTPUT_VOLTAGE		0x71
++#define LCDB_LDO_FORCE_PD_CTL		0x79
++#define  LCDB_LDO_FORCE_PD_EN		BIT(0)
++#define  LCDB_LDO_FORCE_PD_MODE		BIT(7)
++#define LCDB_NCP_OUTPUT_VOLTAGE		0x81
++#define  LCDB_OUTPUT_VOLTAGE_MASK	GENMASK(4, 0)
++
++/* LDO and NCP: 4.0-4.9 V in 100 mV steps, then 4.95-6.0 V in 50 mV steps */
++#define LCDB_N_VOLTAGES			32
++#define LCDB_SEL_50MV			10
++
++/* Boost: 4.7-6.275 V in 25 mV steps, 150 mV above the higher output */
++#define LCDB_BST_MIN_UV			4700000
++#define LCDB_BST_MAX_UV			6275000
++#define LCDB_BST_STEP_UV		25000
++#define LCDB_BST_HEADROOM_UV		150000
++
++/* Soft ramp at enable ("qcom,voltage-step-ramp" in downstream's pmi632.dtsi) */
++#define LCDB_RAMP_START_UV		4500000
++#define LCDB_RAMP_STEP_UV		500000
++
++/*
++ * PMIC5 LCDB needs 20 ms between off and on. Kept per module here, not
++ * with desc.off_on_delay: that is per regulator, and LDO and NCP share
++ * the module enable.
++ */
++#define LCDB_OFF_ON_DELAY_US		20000
++
++enum { LCDB_LDO, LCDB_NCP, LCDB_NUM };
++
++static const u8 lcdb_out_reg[LCDB_NUM] = {
++	[LCDB_LDO] = LCDB_LDO_OUTPUT_VOLTAGE,
++	[LCDB_NCP] = LCDB_NCP_OUTPUT_VOLTAGE,
++};
++
++struct qcom_lcdb {
++	struct device *dev;
++	struct regmap *regmap;
++	u16 base;
++	struct mutex lock;		/* module enable shared by LDO and NCP */
++	bool module_on;
++	ktime_t last_off;		/* module switched off */
++	bool on[LCDB_NUM];		/* consumer view of each output */
++	unsigned int sel[LCDB_NUM];	/* target voltage selectors */
++};
++
++static const struct linear_range lcdb_ranges[] = {
++	REGULATOR_LINEAR_RANGE(4000000, 0, LCDB_SEL_50MV - 1, 100000),
++	REGULATOR_LINEAR_RANGE(4950000, LCDB_SEL_50MV, LCDB_N_VOLTAGES - 1, 50000),
++};
++
++static int lcdb_sel_to_uv(unsigned int sel)
++{
++	if (sel < LCDB_SEL_50MV)
++		return 4000000 + sel * 100000;
++	return 4950000 + (sel - LCDB_SEL_50MV) * 50000;
++}
++
++/* Lowest selector at or above @uv */
++static unsigned int lcdb_uv_to_sel(int uv)
++{
++	if (uv <= 4000000)
++		return 0;
++	if (uv <= 4900000)
++		return DIV_ROUND_UP(uv - 4000000, 100000);
++	return min(LCDB_SEL_50MV + DIV_ROUND_UP(uv - 4950000, 50000),
++		   LCDB_N_VOLTAGES - 1);
++}
++
++static int lcdb_read(struct qcom_lcdb *lcdb, u8 reg, unsigned int *val)
++{
++	return regmap_read(lcdb->regmap, lcdb->base + reg, val);
++}
++
++static int lcdb_write(struct qcom_lcdb *lcdb, u8 reg, unsigned int val)
++{
++	return regmap_write(lcdb->regmap, lcdb->base + reg, val);
++}
++
++static int lcdb_write_out(struct qcom_lcdb *lcdb, int id, unsigned int sel)
++{
++	return regmap_update_bits(lcdb->regmap, lcdb->base + lcdb_out_reg[id],
++				  LCDB_OUTPUT_VOLTAGE_MASK, sel);
++}
++
++/* The boost must stay above both outputs: headroom + the higher target */
++static int lcdb_set_boost(struct qcom_lcdb *lcdb, unsigned int ldo_sel,
++			  unsigned int ncp_sel)
++{
++	int uv = max(lcdb_sel_to_uv(ldo_sel), lcdb_sel_to_uv(ncp_sel));
++	unsigned int val;
++
++	uv = clamp(uv + LCDB_BST_HEADROOM_UV, LCDB_BST_MIN_UV, LCDB_BST_MAX_UV);
++	val = DIV_ROUND_UP(uv - LCDB_BST_MIN_UV, LCDB_BST_STEP_UV);
++
++	return regmap_update_bits(lcdb->regmap,
++				  lcdb->base + LCDB_BST_OUTPUT_VOLTAGE,
++				  LCDB_BST_VOLTAGE_MASK, val);
++}
++
++static void lcdb_dump_status(struct qcom_lcdb *lcdb, const char *what)
++{
++	unsigned int sts1 = 0, rt = 0, en = 0;
++
++	lcdb_read(lcdb, LCDB_STS1, &sts1);
++	lcdb_read(lcdb, LCDB_INT_RT_STS, &rt);
++	lcdb_read(lcdb, LCDB_ENABLE_CTL1, &en);
++	dev_err(lcdb->dev, "%s: STS1 %#04x INT_RT_STS %#04x ENABLE_CTL1 %#04x\n",
++		what, sts1, rt, en);
++}
++
++static int lcdb_module_disable(struct qcom_lcdb *lcdb)
++{
++	int ret, ret2, ret3;
++
++	/*
++	 * PMI632: force the LDO pull-down so the output discharges quickly.
++	 * Switch the module off even if that write fails.
++	 */
++	ret = lcdb_write(lcdb, LCDB_LDO_FORCE_PD_CTL,
++			 LCDB_LDO_FORCE_PD_EN | LCDB_LDO_FORCE_PD_MODE);
++	ret2 = lcdb_write(lcdb, LCDB_ENABLE_CTL1, 0);
++	lcdb->last_off = ktime_get();
++
++	usleep_range(10000, 11000);
++	ret3 = lcdb_write(lcdb, LCDB_LDO_FORCE_PD_CTL, 0);
++
++	if (ret || ret3)
++		dev_warn(lcdb->dev, "LDO pull-down control failed: %d\n", ret ?: ret3);
++
++	return ret2;
++}
++
++static int lcdb_module_enable(struct qcom_lcdb *lcdb)
++{
++	unsigned int start = lcdb_uv_to_sel(LCDB_RAMP_START_UV), val, s;
++	s64 since_off;
++	bool done;
++	int ret, i, uv;
++
++	/*
++	 * Downstream brings PMI632's outputs up at 4.5 V (or the target, if
++	 * lower) and steps them to the target in 500 mV steps once the
++	 * module reports VREG_OK, to limit the inrush current.
++	 */
++	ret = lcdb_set_boost(lcdb, lcdb->sel[LCDB_LDO], lcdb->sel[LCDB_NCP]);
++	for (i = 0; i < LCDB_NUM && !ret; i++)
++		ret = lcdb_write_out(lcdb, i, min(lcdb->sel[i], start));
++	if (ret)
++		return ret;
++
++	since_off = ktime_us_delta(ktime_get(), lcdb->last_off);
++	if (since_off < LCDB_OFF_ON_DELAY_US)
++		fsleep(LCDB_OFF_ON_DELAY_US - since_off);
++
++	ret = lcdb_write(lcdb, LCDB_ENABLE_CTL1, LCDB_MODULE_EN);
++	if (ret)
++		goto err_off;
++
++	ret = regmap_read_poll_timeout(lcdb->regmap,
++				       lcdb->base + LCDB_INT_RT_STS, val,
++				       val & LCDB_INT_VREG_OK, 500, 20000);
++	if (ret) {
++		lcdb_dump_status(lcdb, "no VREG_OK after enable");
++		goto err_off;
++	}
++
++	usleep_range(10000, 11000);
++	for (uv = LCDB_RAMP_START_UV + LCDB_RAMP_STEP_UV; ; uv += LCDB_RAMP_STEP_UV) {
++		done = true;
++		for (i = 0; i < LCDB_NUM; i++) {
++			s = min(lcdb->sel[i], lcdb_uv_to_sel(uv));
++			ret = lcdb_write_out(lcdb, i, s);
++			if (ret)
++				goto err_off;
++			if (s < lcdb->sel[i])
++				done = false;
++		}
++		if (done)
++			break;
++		usleep_range(1000, 1100);
++	}
++
++	return 0;
++
++err_off:
++	/* Don't leave the bias on at an unknown voltage */
++	lcdb_module_disable(lcdb);
++	return ret;
++}
++
++static int lcdb_enable(struct regulator_dev *rdev)
++{
++	struct qcom_lcdb *lcdb = rdev_get_drvdata(rdev);
++	int ret = 0;
++
++	mutex_lock(&lcdb->lock);
++	if (!lcdb->module_on) {
++		ret = lcdb_module_enable(lcdb);
++		if (ret)
++			dev_err(lcdb->dev, "failed to enable: %d\n", ret);
++		else
++			lcdb->module_on = true;
++	}
++	if (!ret)
++		lcdb->on[rdev_get_id(rdev)] = true;
++	mutex_unlock(&lcdb->lock);
++
++	return ret;
++}
++
++static int lcdb_disable(struct regulator_dev *rdev)
++{
++	struct qcom_lcdb *lcdb = rdev_get_drvdata(rdev);
++	int id = rdev_get_id(rdev);
++	int ret = 0;
++
++	mutex_lock(&lcdb->lock);
++	lcdb->on[id] = false;
++	if (lcdb->module_on && !lcdb->on[LCDB_LDO] && !lcdb->on[LCDB_NCP]) {
++		ret = lcdb_module_disable(lcdb);
++		if (ret) {
++			dev_err(lcdb->dev, "failed to disable: %d\n", ret);
++			lcdb->on[id] = true;
++		} else {
++			lcdb->module_on = false;
++		}
++	}
++	mutex_unlock(&lcdb->lock);
++
++	return ret;
++}
++
++static int lcdb_is_enabled(struct regulator_dev *rdev)
++{
++	struct qcom_lcdb *lcdb = rdev_get_drvdata(rdev);
++	int ret;
++
++	mutex_lock(&lcdb->lock);
++	ret = lcdb->on[rdev_get_id(rdev)];
++	mutex_unlock(&lcdb->lock);
++
++	return ret;
++}
++
++static int lcdb_get_voltage_sel(struct regulator_dev *rdev)
++{
++	struct qcom_lcdb *lcdb = rdev_get_drvdata(rdev);
++	int ret;
++
++	mutex_lock(&lcdb->lock);
++	ret = lcdb->sel[rdev_get_id(rdev)];
++	mutex_unlock(&lcdb->lock);
++
++	return ret;
++}
++
++static int lcdb_set_voltage_sel(struct regulator_dev *rdev, unsigned int sel)
++{
++	struct qcom_lcdb *lcdb = rdev_get_drvdata(rdev);
++	int id = rdev_get_id(rdev);
++	unsigned int new[LCDB_NUM];
++	bool up;
++	int ret;
++
++	mutex_lock(&lcdb->lock);
++	memcpy(new, lcdb->sel, sizeof(new));
++	new[id] = sel;
++	up = sel > lcdb->sel[id];
++
++	/* Raise the boost before an output, lower it after */
++	ret = up ? lcdb_set_boost(lcdb, new[LCDB_LDO], new[LCDB_NCP]) : 0;
++	if (!ret)
++		ret = lcdb_write_out(lcdb, id, sel);
++	if (!ret && !up)
++		ret = lcdb_set_boost(lcdb, new[LCDB_LDO], new[LCDB_NCP]);
++	if (!ret)
++		lcdb->sel[id] = sel;
++	mutex_unlock(&lcdb->lock);
++
++	return ret;
++}
++
++static const struct regulator_ops lcdb_ops = {
++	.enable			= lcdb_enable,
++	.disable		= lcdb_disable,
++	.is_enabled		= lcdb_is_enabled,
++	.list_voltage		= regulator_list_voltage_linear_range,
++	.map_voltage		= regulator_map_voltage_linear_range,
++	.get_voltage_sel	= lcdb_get_voltage_sel,
++	.set_voltage_sel	= lcdb_set_voltage_sel,
++};
++
++#define LCDB_DESC(_id, _name)					\
++	[_id] = {						\
++		.name		= _name,			\
++		.of_match	= _name,			\
++		.id		= _id,				\
++		.type		= REGULATOR_VOLTAGE,		\
++		.owner		= THIS_MODULE,			\
++		.ops		= &lcdb_ops,			\
++		.n_voltages	= LCDB_N_VOLTAGES,		\
++		.linear_ranges	= lcdb_ranges,			\
++		.n_linear_ranges = ARRAY_SIZE(lcdb_ranges),	\
++	}
++
++static const struct regulator_desc lcdb_desc[LCDB_NUM] = {
++	LCDB_DESC(LCDB_LDO, "ldo"),
++	LCDB_DESC(LCDB_NCP, "ncp"),
++};
++
++static int qcom_lcdb_probe(struct platform_device *pdev)
++{
++	struct regulator_config config = {};
++	struct device *dev = &pdev->dev;
++	struct regulator_dev *rdev;
++	struct qcom_lcdb *lcdb;
++	unsigned int val;
++	u32 base;
++	int ret, i;
++
++	lcdb = devm_kzalloc(dev, sizeof(*lcdb), GFP_KERNEL);
++	if (!lcdb)
++		return -ENOMEM;
++
++	lcdb->dev = dev;
++	lcdb->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!lcdb->regmap)
++		return dev_err_probe(dev, -ENODEV, "no regmap\n");
++
++	ret = device_property_read_u32(dev, "reg", &base);
++	if (ret)
++		return dev_err_probe(dev, ret, "no base address\n");
++	lcdb->base = base;
++
++	ret = devm_mutex_init(dev, &lcdb->lock);
++	if (ret)
++		return ret;
++
++	/* Refuse to drive anything that isn't an LCDB peripheral */
++	ret = lcdb_read(lcdb, LCDB_PERPH_TYPE, &val);
++	if (ret)
++		return ret;
++	if (val != LCDB_PERPH_TYPE_LCDB)
++		return dev_err_probe(dev, -ENODEV,
++				     "peripheral type %#x is not LCDB\n", val);
++
++	ret = lcdb_read(lcdb, LCDB_ENABLE_CTL1, &val);
++	if (ret)
++		return ret;
++	lcdb->module_on = val & LCDB_MODULE_EN;
++	/* Left on by the bootloader for its splash: both outputs are up */
++	lcdb->on[LCDB_LDO] = lcdb->module_on;
++	lcdb->on[LCDB_NCP] = lcdb->module_on;
++
++	if (!lcdb->module_on) {
++		ret = regmap_update_bits(lcdb->regmap,
++					 lcdb->base + LCDB_MODULE_RDY,
++					 LCDB_MODULE_RDY_BIT,
++					 LCDB_MODULE_RDY_BIT);
++		if (ret)
++			return ret;
++	}
++
++	for (i = 0; i < LCDB_NUM; i++) {
++		ret = lcdb_read(lcdb, lcdb_out_reg[i], &val);
++		if (ret)
++			return ret;
++		lcdb->sel[i] = val & LCDB_OUTPUT_VOLTAGE_MASK;
++	}
++
++	config.dev = dev;
++	config.driver_data = lcdb;
++	config.regmap = lcdb->regmap;
++
++	for (i = 0; i < LCDB_NUM; i++) {
++		rdev = devm_regulator_register(dev, &lcdb_desc[i], &config);
++		if (IS_ERR(rdev))
++			return dev_err_probe(dev, PTR_ERR(rdev),
++					     "failed to register %s\n",
++					     lcdb_desc[i].name);
++	}
++
++	return 0;
++}
++
++static const struct of_device_id qcom_lcdb_match[] = {
++	{ .compatible = "qcom,pmi632-lcdb" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, qcom_lcdb_match);
++
++static struct platform_driver qcom_lcdb_driver = {
++	.driver = {
++		.name = "qcom-lcdb-regulator",
++		.of_match_table = qcom_lcdb_match,
++	},
++	.probe = qcom_lcdb_probe,
++};
++module_platform_driver(qcom_lcdb_driver);
++
++MODULE_DESCRIPTION("Qualcomm PMI632 LCDB regulator driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

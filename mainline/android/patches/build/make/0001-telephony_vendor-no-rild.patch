@@ -1,0 +1,16 @@
+From: doha mainline
+Subject: telephony_vendor: don't install AOSP's rild
+
+The mainline product has no vendor RIL for rild to load; the radio AIDL
+service is radio-hal-open (doha_android#222). PRODUCT_PACKAGES of the
+product's own makefile can't remove what an inherited makefile adds, so
+the entry goes here.
+
+diff --git a/target/product/telephony_vendor.mk b/target/product/telephony_vendor.mk
+--- a/target/product/telephony_vendor.mk
++++ b/target/product/telephony_vendor.mk
+@@ -19,3 +19,2 @@
+ # /vendor packages
+-PRODUCT_PACKAGES := \
+-    rild \
++PRODUCT_PACKAGES :=

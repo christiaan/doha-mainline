@@ -1,0 +1,301 @@
+From 39e34eaab4aa9c93c0618e0f3bb5b645e0c377cc Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 12:34:13 +0000
+Subject: [PATCH 51/52] firmware: qcom: scm: add QSEECOM app and library load,
+ unload and phys sends
+
+Mainline wraps only the QSEECOM version, app lookup and app send calls,
+enough for uefisecapp, which the boot loader has already loaded. Phones
+of the SM6125 generation load their trusted apps (fingerprint,
+keymaster) from Linux through the same legacy QSEECOM interface, so a
+driver for them needs the app start and shutdown calls, the services
+image load for the 32-bit common library, and sends whose buffers are
+not qcom_tzmem memory (a carveout, as the downstream ion heap), plus
+the send variant with a buffer table that QSEE versions with whitelist
+support use when the request carries buffer addresses.
+
+The calls and their arguments follow the downstream qseecom driver
+(TZ_OS_APP_START_ID, TZ_OS_APP_SHUTDOWN_ID,
+TZ_OS_LOAD_SERVICES_IMAGE_ID, TZ_APP_QSAPP_SEND_DATA_ID and
+TZ_APP_QSAPP_SEND_DATA_WITH_WHITELIST_ID). qcom_scm_qseecom_app_send()
+becomes a wrapper around the new phys variant. Listener (incomplete or
+blocked) replies to a load come back as -EPROTO with the raw reply
+logged; they are not served.
+
+For the Motorola Moto G8 Plus (doha) out-of-tree work, doha_android
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/firmware/qcom/qcom_scm.c       | 213 ++++++++++++++++++++++++-
+ include/linux/firmware/qcom/qcom_scm.h |  12 ++
+ 2 files changed, 219 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index b1a821d3b..62d3b08ba 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -117,6 +117,14 @@ enum qcom_scm_qseecom_tz_svc {
+ enum qcom_scm_qseecom_tz_cmd_app {
+ 	QSEECOM_TZ_CMD_APP_SEND			= 1,
+ 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
++	QSEECOM_TZ_CMD_APP_SEND_WHITELIST	= 6,
++};
++
++/* QSEE_OS owner, APP_MGR service */
++enum qcom_scm_qseecom_tz_cmd_app_mgr {
++	QSEECOM_TZ_CMD_APP_START		= 1,
++	QSEECOM_TZ_CMD_APP_SHUTDOWN		= 2,
++	QSEECOM_TZ_CMD_LOAD_SERVICES_IMAGE	= 7,
+ };
+ 
+ enum qcom_scm_qseecom_tz_cmd_info {
+@@ -2186,16 +2194,35 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
+  */
+ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 			      void *rsp, size_t rsp_size)
++{
++	return qcom_scm_qseecom_app_send_phys(app_id, qcom_tzmem_to_phys(req),
++					      req_size, qcom_tzmem_to_phys(rsp),
++					      rsp_size);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
++
++/**
++ * qcom_scm_qseecom_app_send_phys() - qcom_scm_qseecom_app_send() for buffers
++ * given by physical address.
++ * @app_id:   The ID of the target app.
++ * @req_phys: Physical address of the request buffer.
++ * @req_size: Size of the request buffer.
++ * @rsp_phys: Physical address of the response buffer.
++ * @rsp_size: Size of the response buffer.
++ *
++ * For callers whose buffers are not qcom_tzmem memory, e.g. a reserved
++ * carveout. The caller handles cache maintenance.
++ *
++ * Return: Zero on success, nonzero on failure.
++ */
++int qcom_scm_qseecom_app_send_phys(u32 app_id, phys_addr_t req_phys,
++				   size_t req_size, phys_addr_t rsp_phys,
++				   size_t rsp_size)
+ {
+ 	struct qcom_scm_qseecom_resp res = {};
+ 	struct qcom_scm_desc desc = {};
+-	phys_addr_t req_phys;
+-	phys_addr_t rsp_phys;
+ 	int status;
+ 
+-	req_phys = qcom_tzmem_to_phys(req);
+-	rsp_phys = qcom_tzmem_to_phys(rsp);
+-
+ 	desc.owner = QSEECOM_TZ_OWNER_TZ_APPS;
+ 	desc.svc = QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER;
+ 	desc.cmd = QSEECOM_TZ_CMD_APP_SEND;
+@@ -2218,7 +2245,181 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send_phys);
++
++/**
++ * qcom_scm_qseecom_app_send_whitelist() - Send to a QSEE app, granting it
++ * access to further buffers.
++ * @app_id:     The ID of the target app.
++ * @req_phys:   Physical address of the request buffer.
++ * @req_size:   Size of the request buffer.
++ * @rsp_phys:   Physical address of the response buffer.
++ * @rsp_size:   Size of the response buffer.
++ * @table_phys: Physical address of the buffer table: up to four
++ *              little-endian {index_and_flags, size} u32 pairs, one per
++ *              buffer whose physical address the request carries
++ *              (bit 31: contiguous, bits 29-0: offset of the address in
++ *              the request).
++ * @table_size: Size of the table in bytes.
++ *
++ * Same as qcom_scm_qseecom_app_send_phys(), with the buffer table that
++ * QSEE versions with whitelist support use to let the app map those
++ * buffers.
++ *
++ * Return: Zero on success, nonzero on failure.
++ */
++int qcom_scm_qseecom_app_send_whitelist(u32 app_id, phys_addr_t req_phys,
++					size_t req_size, phys_addr_t rsp_phys,
++					size_t rsp_size, phys_addr_t table_phys,
++					size_t table_size)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	struct qcom_scm_desc desc = {
++		.owner = QSEECOM_TZ_OWNER_TZ_APPS,
++		.svc = QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER,
++		.cmd = QSEECOM_TZ_CMD_APP_SEND_WHITELIST,
++		.arginfo = QCOM_SCM_ARGS(7, QCOM_SCM_VAL,
++					 QCOM_SCM_RW, QCOM_SCM_VAL,
++					 QCOM_SCM_RW, QCOM_SCM_VAL,
++					 QCOM_SCM_RW, QCOM_SCM_VAL),
++		.args = { app_id, req_phys, req_size, rsp_phys, rsp_size,
++			  table_phys, table_size },
++	};
++	int status;
++
++	status = qcom_scm_qseecom_call(&desc, &res);
++	if (status)
++		return status;
++
++	if (res.result != QSEECOM_RESULT_SUCCESS)
++		return -EIO;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send_whitelist);
++
++static int qcom_scm_qseecom_load(u32 cmd, size_t mdt_len, size_t img_len,
++				 phys_addr_t img_phys, u32 *app_id)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	struct qcom_scm_desc desc = {
++		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
++		.svc = QSEECOM_TZ_SVC_APP_MGR,
++		.cmd = cmd,
++		.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL,
++					 QCOM_SCM_VAL),
++		.args = { mdt_len, img_len, img_phys },
++	};
++	int status;
++
++	status = qcom_scm_qseecom_call(&desc, &res);
++	if (status)
++		return status;
++
++	if (res.result != QSEECOM_RESULT_SUCCESS)
++		dev_warn(__scm->dev, "qseecom: load cmd %u: result %#llx type %#llx data %#llx\n",
++			 cmd, res.result, res.resp_type, res.data);
++
++	switch (res.result) {
++	case QSEECOM_RESULT_SUCCESS:
++		break;
++	case QSEECOM_RESULT_FAILURE:
++		return -EIO;
++	default:
++		/*
++		 * Incomplete or blocked on a listener: not supported. QSEE now
++		 * waits for a listener response, so retrying cannot help.
++		 */
++		return -EPROTO;
++	}
++
++	if (app_id) {
++		/*
++		 * Downstream qseecom never checks resp_type on app start; the
++		 * app is running either way, so hand back the id (the caller
++		 * needs it to shut the app down) and only warn.
++		 */
++		if (res.resp_type != QSEECOM_SCM_RES_APP_ID)
++			dev_warn(__scm->dev, "qseecom: app start: resp_type %#llx, data %#llx\n",
++				 res.resp_type, res.data);
++		*app_id = res.data;
++	}
++
++	return 0;
++}
++
++/**
++ * qcom_scm_qseecom_app_load() - Load and start a QSEE app.
++ * @mdt_len:  Size of the image's .mdt part (ELF and program headers).
++ * @img_len:  Size of the whole image: the .mdt followed by every .bNN
++ *            segment file, in order.
++ * @img_phys: Physical address of the image. The memory must be visible to
++ *            the TrustZone (e.g. the qseecom carveout), physically
++ *            contiguous and not dirty in the CPU caches.
++ * @app_id:   The returned app ID.
++ *
++ * QSEE copies the image into its own app region, authenticates and starts
++ * it. 32-bit apps need the common library (qcom_scm_qseecom_lib_load())
++ * loaded first.
++ *
++ * Return: Zero on success, -EIO if QSEE refused the image, -EPROTO if it
++ * asked for a listener (not supported; QSEE then stays blocked on that
++ * request until the next reboot), other nonzero values on failure.
++ */
++int qcom_scm_qseecom_app_load(size_t mdt_len, size_t img_len,
++			      phys_addr_t img_phys, u32 *app_id)
++{
++	return qcom_scm_qseecom_load(QSEECOM_TZ_CMD_APP_START, mdt_len,
++				     img_len, img_phys, app_id);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_load);
++
++/**
++ * qcom_scm_qseecom_lib_load() - Load the QSEE common library ("services
++ * image") that 32-bit apps link against.
++ * @mdt_len:  As for qcom_scm_qseecom_app_load().
++ * @img_len:  As for qcom_scm_qseecom_app_load().
++ * @img_phys: As for qcom_scm_qseecom_app_load().
++ *
++ * Return: Zero on success, nonzero on failure (as for
++ * qcom_scm_qseecom_app_load()).
++ */
++int qcom_scm_qseecom_lib_load(size_t mdt_len, size_t img_len,
++			      phys_addr_t img_phys)
++{
++	return qcom_scm_qseecom_load(QSEECOM_TZ_CMD_LOAD_SERVICES_IMAGE,
++				     mdt_len, img_len, img_phys, NULL);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_lib_load);
++
++/**
++ * qcom_scm_qseecom_app_unload() - Shut down a QSEE app.
++ * @app_id: The ID of the app.
++ *
++ * Return: Zero on success, nonzero on failure.
++ */
++int qcom_scm_qseecom_app_unload(u32 app_id)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	struct qcom_scm_desc desc = {
++		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
++		.svc = QSEECOM_TZ_SVC_APP_MGR,
++		.cmd = QSEECOM_TZ_CMD_APP_SHUTDOWN,
++		.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL),
++		.args = { app_id },
++	};
++	int status;
++
++	status = qcom_scm_qseecom_call(&desc, &res);
++	if (status)
++		return status;
++
++	if (res.result != QSEECOM_RESULT_SUCCESS)
++		return -EIO;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_unload);
+ 
+ /*
+  * We do not yet support re-entrant calls via the qseecom interface. To prevent
+diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
+index a0a6bc022..5583f0440 100644
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -143,6 +143,18 @@ int qcom_scm_shm_bridge_delete(u64 handle);
+ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
+ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 			      void *rsp, size_t rsp_size);
++int qcom_scm_qseecom_app_send_phys(u32 app_id, phys_addr_t req_phys,
++				   size_t req_size, phys_addr_t rsp_phys,
++				   size_t rsp_size);
++int qcom_scm_qseecom_app_send_whitelist(u32 app_id, phys_addr_t req_phys,
++					size_t req_size, phys_addr_t rsp_phys,
++					size_t rsp_size, phys_addr_t table_phys,
++					size_t table_size);
++int qcom_scm_qseecom_app_load(size_t mdt_len, size_t img_len,
++			      phys_addr_t img_phys, u32 *app_id);
++int qcom_scm_qseecom_lib_load(size_t mdt_len, size_t img_len,
++			      phys_addr_t img_phys);
++int qcom_scm_qseecom_app_unload(u32 app_id);
+ 
+ #else /* CONFIG_QCOM_QSEECOM */
+ 
+-- 
+2.53.0
+

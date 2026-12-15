@@ -1,0 +1,45 @@
+From 9d661f6b76b32b41a32e95f73997f976847e1b97 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 11:45:42 +0000
+Subject: [PATCH 45/50] ASoC: cs48l32: accept the CS48L31 silicon ID
+
+The Moto G8 Plus (doha) carries a part that reads back device ID
+0x48a31, a CS48L31, so the probe stopped with "Unknown device ID".
+Cirrus' own downstream tacna MFD driver handles the CS48L31 ID exactly
+like the CS48L32: same register map, same hardware patch, same child
+devices. Accept it here too; the revision line already prints the part
+number from the ID ("CS48L31 revision A0 OTP4" on doha).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/codecs/cs48l32.c | 1 +
+ sound/soc/codecs/cs48l32.h | 1 +
+ 2 files changed, 2 insertions(+)
+
+diff --git a/sound/soc/codecs/cs48l32.c b/sound/soc/codecs/cs48l32.c
+index 72c4bf9e8..cb094e64e 100644
+--- a/sound/soc/codecs/cs48l32.c
++++ b/sound/soc/codecs/cs48l32.c
+@@ -3984,6 +3984,7 @@ static int cs48l32_spi_probe(struct spi_device *spi)
+ 	hwid &= CS48L32_DEVID_MASK;
+ 
+ 	switch (hwid) {
++	case CS48L31_SILICON_ID:	/* same register map and patch as CS48L32 */
+ 	case CS48L32_SILICON_ID:
+ 		break;
+ 	default:
+diff --git a/sound/soc/codecs/cs48l32.h b/sound/soc/codecs/cs48l32.h
+index c1b4e13fe..58e583bf0 100644
+--- a/sound/soc/codecs/cs48l32.h
++++ b/sound/soc/codecs/cs48l32.h
+@@ -12,6 +12,7 @@
+ #include <sound/soc.h>
+ #include "wm_adsp.h"
+ 
++#define CS48L31_SILICON_ID	0x48a31
+ #define CS48L32_SILICON_ID	0x48a32
+ 
+ #define CS48L32_32K_MCLK1		0
+-- 
+2.53.0
+

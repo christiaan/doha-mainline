@@ -1,0 +1,572 @@
+From d4031de834ae188069796a4d5738d8bc97c736c8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 15:38:19 +0000
+Subject: [PATCH 1/2] Input: add Awinic AW8695 haptic driver
+
+---
+ .../bindings/input/awinic,aw8695.yaml         |  48 ++
+ drivers/input/misc/Kconfig                    |  13 +
+ drivers/input/misc/Makefile                   |   1 +
+ drivers/input/misc/aw8695.c                   | 459 ++++++++++++++++++
+ 4 files changed, 521 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/input/awinic,aw8695.yaml
+ create mode 100644 drivers/input/misc/aw8695.c
+
+diff --git a/Documentation/devicetree/bindings/input/awinic,aw8695.yaml b/Documentation/devicetree/bindings/input/awinic,aw8695.yaml
+new file mode 100644
+index 000000000..e7d0ce59b
+--- /dev/null
++++ b/Documentation/devicetree/bindings/input/awinic,aw8695.yaml
+@@ -0,0 +1,48 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/input/awinic,aw8695.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Awinic AW8695 LRA Haptic IC
++
++maintainers:
++  - Christiaan <christiaan@baartse.nl>
++
++properties:
++  compatible:
++    const: awinic,aw8695
++
++  reg:
++    maxItems: 1
++
++  reset-gpios:
++    maxItems: 1
++
++  firmware-name:
++    maxItems: 1
++    description: RAM waveform image (waveform 1 click, 2 loopable long).
++
++required:
++  - compatible
++  - reg
++  - reset-gpios
++  - firmware-name
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/gpio/gpio.h>
++
++    i2c {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        vibrator@5a {
++            compatible = "awinic,aw8695";
++            reg = <0x5a>;
++            reset-gpios = <&gpio 4 GPIO_ACTIVE_LOW>;
++            firmware-name = "aw8695_haptic_doha.bin";
++        };
++    };
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index 169768e3d..b0a568f95 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -137,6 +137,19 @@ config INPUT_AW86927
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called aw86927.
+ 
++config INPUT_AW8695
++	tristate "Awinic AW8695 Haptic Driver Support"
++	depends on I2C && INPUT
++	select INPUT_FF_MEMLESS
++	select REGMAP_I2C
++	help
++	  Say Y here if you have an Awinic AW8695 (or AW8697) haptic chip,
++	  as in the Motorola Moto G8 Plus. It needs the RAM waveform
++	  firmware named in the device tree.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called aw8695.
++
+ config INPUT_BBNSM_PWRKEY
+ 	tristate "NXP BBNSM Power Key Driver"
+ 	depends on ARCH_MXC || COMPILE_TEST
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index 1339619f0..5e3b1ec02 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -23,6 +23,7 @@ obj-$(CONFIG_INPUT_ATC260X_ONKEY)	+= atc260x-onkey.o
+ obj-$(CONFIG_INPUT_ATI_REMOTE2)		+= ati_remote2.o
+ obj-$(CONFIG_INPUT_ATLAS_BTNS)		+= atlas_btns.o
+ obj-$(CONFIG_INPUT_ATMEL_CAPTOUCH)	+= atmel_captouch.o
++obj-$(CONFIG_INPUT_AW8695)		+= aw8695.o
+ obj-$(CONFIG_INPUT_AW86927)		+= aw86927.o
+ obj-$(CONFIG_INPUT_BBNSM_PWRKEY)	+= nxp-bbnsm-pwrkey.o
+ obj-$(CONFIG_INPUT_BMA150)		+= bma150.o
+diff --git a/drivers/input/misc/aw8695.c b/drivers/input/misc/aw8695.c
+new file mode 100644
+index 000000000..7fbbd23c7
+--- /dev/null
++++ b/drivers/input/misc/aw8695.c
+@@ -0,0 +1,459 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Awinic AW8695 LRA haptic driver (force feedback, RAM waveforms)
++ *
++ * Register map and init values are taken from Motorola's GPL 4.14 driver
++ * (drivers/misc/awinic/aw8695) as a specification. Only the RAM mode is
++ * used: the vendor firmware blob holds the waveforms, waveform 1 is the
++ * short click and waveform 2 the loopable long vibration (as in the
++ * Moto G8 Plus firmware). No f0 calibration, no RTP and no CONT mode.
++ *
++ * Hardware status: probes on a Moto G8 Plus and accepts force feedback plays;
++ * vibration has not been felt yet.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/regmap.h>
++#include <linux/spinlock.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++
++#define AW8695_ID			0x00
++#define AW8695_ID_SOFTRESET		0xaa
++#define AW8695_CHIPID_AW8695		0x95
++#define AW8695_CHIPID_AW8697		0x97
++#define AW8695_SYSINT			0x02
++#define AW8695_SYSINTM			0x03
++#define AW8695_SYSINTM_ALL_OFF		0xff
++#define AW8695_SYSCTRL			0x04
++#define AW8695_SYSCTRL_STANDBY		BIT(0)
++#define AW8695_SYSCTRL_BST_BOOST	BIT(1)
++#define AW8695_SYSCTRL_PLAY_MASK	GENMASK(3, 2)	/* 0 = RAM */
++#define AW8695_SYSCTRL_RAMINIT		BIT(5)
++#define AW8695_GO			0x05
++#define AW8695_GO_GO			BIT(0)
++#define AW8695_WAVSEQ1			0x07
++#define AW8695_WAVSEQ2			0x08
++#define AW8695_WAVLOOP1			0x0f
++#define AW8695_WAVLOOP1_SEQ1_MASK	GENMASK(7, 4)
++#define AW8695_WAVLOOP_INFINITE		0xf
++#define AW8695_BASE_ADDRH		0x21
++#define AW8695_BASE_ADDRL		0x22
++#define AW8695_FIFO_AEH			0x23
++#define AW8695_FIFO_AEL			0x24
++#define AW8695_FIFO_AFH			0x25
++#define AW8695_FIFO_AFL			0x26
++#define AW8695_PWMDBG			0x2e
++#define AW8695_PWMDBG_MODE_MASK		GENMASK(6, 5)
++#define AW8695_PWMDBG_24K		2
++#define AW8695_BSTDBG1			0x31
++#define AW8695_BSTDBG2			0x32
++#define AW8695_BSTDBG3			0x33
++#define AW8695_BSTCFG			0x34
++#define AW8695_BSTCFG_PEAKCUR_MASK	GENMASK(2, 0)
++#define AW8695_BSTCFG_PEAKCUR_2A	1
++#define AW8695_ANADBG			0x35
++#define AW8695_ANADBG_IOC_MASK		GENMASK(3, 2)
++#define AW8695_ANADBG_IOC_4P65A		3
++#define AW8695_DATDBG			0x39	/* playback gain */
++#define AW8695_RAMADDRH			0x40
++#define AW8695_RAMADDRL			0x41
++#define AW8695_RAMDATA			0x42
++#define AW8695_GLB_STATE		0x46
++#define AW8695_GLB_STATE_MASK		GENMASK(3, 0)	/* 0 = standby */
++#define AW8695_TSET			0x4d
++#define AW8695_R_SPARE			0x5d
++#define AW8695_DETCTRL			0x5f
++#define AW8695_DETCTRL_PROTECT_OFF	BIT(5)
++#define AW8695_DETCTRL_DIAG_GO		BIT(0)
++
++#define AW8695_GAIN_MAX			0x80	/* what the vendor driver uses */
++#define AW8695_WAV_LONG			2	/* loopable */
++
++struct aw8695 {
++	struct device *dev;
++	struct regmap *regmap;
++	struct gpio_desc *reset_gpio;
++	struct input_dev *input;
++	const char *fw_name;
++	struct mutex lock;		/* serialises chip access */
++	struct work_struct work;
++	spinlock_t req_lock;		/* protects the request below */
++	u16 req_mag;
++	bool active;			/* opened, under req_lock */
++	bool fw_loaded;		/* under lock */
++};
++
++static const struct regmap_config aw8695_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0x7f,
++	.cache_type = REGCACHE_NONE,
++};
++
++static int aw8695_stop(struct aw8695 *h)
++{
++	unsigned int state;
++	int err;
++
++	err = regmap_clear_bits(h->regmap, AW8695_GO, AW8695_GO_GO);
++	if (err)
++		return err;
++	/* The vendor driver waits for the state machine to reach standby */
++	err = regmap_read_poll_timeout(h->regmap, AW8695_GLB_STATE, state,
++				       !FIELD_GET(AW8695_GLB_STATE_MASK, state),
++				       1000, 20000);
++	if (err)
++		dev_warn(h->dev, "did not reach standby: %d\n", err);
++	return regmap_set_bits(h->regmap, AW8695_SYSCTRL, AW8695_SYSCTRL_STANDBY);
++}
++
++static int aw8695_do_play(struct aw8695 *h, u16 mag)
++{
++	int err;
++
++	err = aw8695_stop(h);
++	if (err || !mag)
++		return err;
++
++	err = regmap_write(h->regmap, AW8695_DATDBG,
++			   max(1, mag * AW8695_GAIN_MAX / 0xffff));
++	if (err)
++		return err;
++	err = regmap_write(h->regmap, AW8695_WAVSEQ1,
++			   AW8695_WAV_LONG);
++	if (err)
++		return err;
++	err = regmap_update_bits(h->regmap, AW8695_WAVLOOP1,
++				 AW8695_WAVLOOP1_SEQ1_MASK,
++				 FIELD_PREP(AW8695_WAVLOOP1_SEQ1_MASK,
++					    AW8695_WAVLOOP_INFINITE));
++	if (err)
++		return err;
++	/* WAVSEQ2 = 0 ends the sequence after waveform 2 */
++	err = regmap_write(h->regmap, AW8695_WAVSEQ2, 0);
++	if (err)
++		return err;
++	/* RAM mode, boost on, active, then go (the vendor driver waits 3 ms) */
++	err = regmap_update_bits(h->regmap, AW8695_SYSCTRL,
++				 AW8695_SYSCTRL_PLAY_MASK | AW8695_SYSCTRL_BST_BOOST |
++				 AW8695_SYSCTRL_STANDBY,
++				 AW8695_SYSCTRL_BST_BOOST);
++	if (err)
++		return err;
++	usleep_range(3000, 4000);
++	return regmap_set_bits(h->regmap, AW8695_GO, AW8695_GO_GO);
++}
++
++static void aw8695_work(struct work_struct *work)
++{
++	struct aw8695 *h = container_of(work, struct aw8695, work);
++	unsigned long flags;
++	bool active;
++	u16 mag;
++
++	spin_lock_irqsave(&h->req_lock, flags);
++	mag = h->req_mag;
++	active = h->active;
++	spin_unlock_irqrestore(&h->req_lock, flags);
++
++	/* After close() the chip stays stopped, a late work must not restart it */
++	mutex_lock(&h->lock);
++	if (active && h->fw_loaded && aw8695_do_play(h, mag))
++		dev_warn(h->dev, "play failed\n");
++	mutex_unlock(&h->lock);
++}
++
++/*
++ * ff-memless calls this from a timer: no sleeping, so hand over to a work item.
++ * It passes a combined effect with only the summed rumble magnitudes (no
++ * replay length): ff-memless itself ends an effect after its replay.length
++ * by calling here again with magnitude 0. So the magnitude drives start and
++ * stop, and the loopable waveform runs until the 0 arrives.
++ */
++static int aw8695_play(struct input_dev *dev, void *data, struct ff_effect *effect)
++{
++	struct aw8695 *h = input_get_drvdata(dev);
++	unsigned long flags;
++
++	spin_lock_irqsave(&h->req_lock, flags);
++	if (h->active) {
++		h->req_mag = max(effect->u.rumble.strong_magnitude,
++				 effect->u.rumble.weak_magnitude);
++		schedule_work(&h->work);
++	}
++	spin_unlock_irqrestore(&h->req_lock, flags);
++	return 0;
++}
++
++/*
++ * Firmware: u16 BE checksum of bytes 2.., u16 BE RAM base address, then the
++ * RAM image. The base address splits the RAM into the waveform area and the
++ * FIFO (unused here, but the vendor driver programs the FIFO thresholds).
++ */
++static int aw8695_load_firmware(struct aw8695 *h)
++{
++	const struct firmware *fw;
++	u16 sum = 0, base;
++	size_t i;
++	int err, ret;
++
++	err = request_firmware(&fw, h->fw_name, h->dev);
++	if (err)
++		return dev_err_probe(h->dev, err, "firmware %s\n", h->fw_name);
++	if (fw->size < 5) {
++		err = -EINVAL;
++		goto out;
++	}
++	for (i = 2; i < fw->size; i++)
++		sum += fw->data[i];
++	if (sum != get_unaligned_be16(fw->data)) {
++		dev_err(h->dev, "firmware checksum mismatch\n");
++		err = -EINVAL;
++		goto out;
++	}
++	base = get_unaligned_be16(fw->data + 2);
++
++	err = regmap_set_bits(h->regmap, AW8695_SYSCTRL, AW8695_SYSCTRL_RAMINIT);
++	if (err)
++		goto out;
++	err = regmap_write(h->regmap, AW8695_BASE_ADDRH, base >> 8);
++	if (!err)
++		err = regmap_write(h->regmap, AW8695_BASE_ADDRL, base & 0xff);
++	if (!err)
++		err = regmap_write(h->regmap, AW8695_FIFO_AEH, (base >> 2) >> 8);
++	if (!err)
++		err = regmap_write(h->regmap, AW8695_FIFO_AEL, (base >> 2) & 0xff);
++	if (!err)
++		err = regmap_write(h->regmap, AW8695_FIFO_AFH,
++				   (base - (base >> 2)) >> 8);
++	if (!err)
++		err = regmap_write(h->regmap, AW8695_FIFO_AFL,
++				   (base - (base >> 2)) & 0xff);
++	if (!err)
++		err = regmap_write(h->regmap, AW8695_RAMADDRH, base >> 8);
++	if (!err)
++		err = regmap_write(h->regmap, AW8695_RAMADDRL, base & 0xff);
++	if (!err)
++		err = regmap_noinc_write(h->regmap, AW8695_RAMDATA, fw->data + 4,
++					 fw->size - 4);
++	ret = regmap_clear_bits(h->regmap, AW8695_SYSCTRL, AW8695_SYSCTRL_RAMINIT);
++	if (!err)
++		err = ret;
++out:
++	release_firmware(fw);
++	return err;
++}
++
++/*
++ * The firmware is loaded on the first open, not at probe: built in, the
++ * driver probes before /vendor (where Android keeps the file) is mounted.
++ */
++static int aw8695_open(struct input_dev *dev)
++{
++	struct aw8695 *h = input_get_drvdata(dev);
++	unsigned long flags;
++	int err = 0;
++
++	mutex_lock(&h->lock);
++	if (!h->fw_loaded) {
++		err = aw8695_load_firmware(h);
++		h->fw_loaded = !err;
++	}
++	mutex_unlock(&h->lock);
++	if (err)
++		return err;
++
++	spin_lock_irqsave(&h->req_lock, flags);
++	h->req_mag = 0;
++	h->active = true;
++	spin_unlock_irqrestore(&h->req_lock, flags);
++	return 0;
++}
++
++static void aw8695_close(struct input_dev *dev)
++{
++	struct aw8695 *h = input_get_drvdata(dev);
++	unsigned long flags;
++
++	/* No new plays and no restart by a work already queued */
++	spin_lock_irqsave(&h->req_lock, flags);
++	h->active = false;
++	h->req_mag = 0;
++	spin_unlock_irqrestore(&h->req_lock, flags);
++	cancel_work_sync(&h->work);
++	mutex_lock(&h->lock);
++	aw8695_stop(h);
++	mutex_unlock(&h->lock);
++}
++
++static const struct {
++	u8 reg;
++	u8 val;
++} aw8695_init_regs[] = {
++	{ AW8695_BSTDBG1, 0x30 },
++	{ AW8695_BSTDBG2, 0xeb },
++	{ AW8695_BSTDBG3, 0xd4 },
++	{ AW8695_TSET, 0x12 },
++	{ AW8695_R_SPARE, 0x68 },
++};
++
++static int aw8695_hw_init(struct aw8695 *h)
++{
++	unsigned int id = 0, val;
++	int err, ret, i;
++
++	for (i = 0; i < 5; i++) {
++		gpiod_set_value_cansleep(h->reset_gpio, 1);
++		msleep(1);
++		gpiod_set_value_cansleep(h->reset_gpio, 0);
++		msleep(2);
++		if (!regmap_read(h->regmap, AW8695_ID, &id) &&
++		    (id == AW8695_CHIPID_AW8695 || id == AW8695_CHIPID_AW8697))
++			break;
++		msleep(2);
++	}
++	if (i == 5)
++		return dev_err_probe(h->dev, -ENODEV, "unknown chip id 0x%x\n", id);
++
++	err = regmap_write(h->regmap, AW8695_ID, AW8695_ID_SOFTRESET);
++	if (err)
++		return err;
++	msleep(1);
++
++	/* No interrupt line is used: mask everything */
++	err = regmap_write(h->regmap, AW8695_SYSINTM, AW8695_SYSINTM_ALL_OFF);
++	if (err)
++		return err;
++	err = regmap_read(h->regmap, AW8695_SYSINT, &val);	/* clears it */
++	if (err)
++		return err;
++
++	err = regmap_set_bits(h->regmap, AW8695_SYSCTRL, AW8695_SYSCTRL_STANDBY);
++	if (err)
++		return err;
++	err = regmap_update_bits(h->regmap, AW8695_PWMDBG, AW8695_PWMDBG_MODE_MASK,
++				 FIELD_PREP(AW8695_PWMDBG_MODE_MASK, AW8695_PWMDBG_24K));
++	if (err)
++		return err;
++	for (i = 0; i < ARRAY_SIZE(aw8695_init_regs); i++) {
++		err = regmap_write(h->regmap, aw8695_init_regs[i].reg,
++				   aw8695_init_regs[i].val);
++		if (err)
++			return err;
++	}
++	err = regmap_update_bits(h->regmap, AW8695_ANADBG, AW8695_ANADBG_IOC_MASK,
++				 FIELD_PREP(AW8695_ANADBG_IOC_MASK, AW8695_ANADBG_IOC_4P65A));
++	if (err)
++		return err;
++	err = regmap_update_bits(h->regmap, AW8695_BSTCFG, AW8695_BSTCFG_PEAKCUR_MASK,
++				 AW8695_BSTCFG_PEAKCUR_2A);
++	if (err)
++		return err;
++	/* Motor protection off, as the vendor driver's default */
++	err = regmap_set_bits(h->regmap, AW8695_DETCTRL, AW8695_DETCTRL_PROTECT_OFF);
++	if (err)
++		return err;
++
++	/* Offset calibration: RAMINIT + DIAG_GO, wait for DIAG_GO to clear */
++	err = regmap_set_bits(h->regmap, AW8695_SYSCTRL, AW8695_SYSCTRL_RAMINIT);
++	if (err)
++		return err;
++	err = regmap_set_bits(h->regmap, AW8695_DETCTRL, AW8695_DETCTRL_DIAG_GO);
++	if (!err)
++		err = regmap_read_poll_timeout(h->regmap, AW8695_DETCTRL, val,
++					       !(val & AW8695_DETCTRL_DIAG_GO), 100, 20000);
++	ret = regmap_clear_bits(h->regmap, AW8695_SYSCTRL, AW8695_SYSCTRL_RAMINIT);
++	if (ret)
++		return ret;
++	if (err)
++		dev_warn(h->dev, "offset calibration failed: %d\n", err);
++	return 0;
++}
++
++static void aw8695_cancel_work(void *work)
++{
++	cancel_work_sync(work);
++}
++
++static int aw8695_probe(struct i2c_client *client)
++{
++	struct aw8695 *h;
++	int err;
++
++	h = devm_kzalloc(&client->dev, sizeof(*h), GFP_KERNEL);
++	if (!h)
++		return -ENOMEM;
++	h->dev = &client->dev;
++	mutex_init(&h->lock);
++	spin_lock_init(&h->req_lock);
++	INIT_WORK(&h->work, aw8695_work);
++	err = devm_add_action_or_reset(h->dev, aw8695_cancel_work, &h->work);
++	if (err)
++		return err;
++
++	h->regmap = devm_regmap_init_i2c(client, &aw8695_regmap_config);
++	if (IS_ERR(h->regmap))
++		return dev_err_probe(h->dev, PTR_ERR(h->regmap), "regmap\n");
++
++	/* Active low reset line: logical 1 = in reset (as aw86927) */
++	h->reset_gpio = devm_gpiod_get(h->dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(h->reset_gpio))
++		return dev_err_probe(h->dev, PTR_ERR(h->reset_gpio), "reset gpio\n");
++
++	err = device_property_read_string(h->dev, "firmware-name", &h->fw_name);
++	if (err)
++		return dev_err_probe(h->dev, err, "firmware-name\n");
++
++	err = aw8695_hw_init(h);
++	if (err)
++		return err;
++
++	h->input = devm_input_allocate_device(h->dev);
++	if (!h->input)
++		return -ENOMEM;
++	h->input->name = "aw8695-haptics";
++	h->input->id.bustype = BUS_I2C;
++	h->input->open = aw8695_open;
++	h->input->close = aw8695_close;
++	input_set_drvdata(h->input, h);
++	input_set_capability(h->input, EV_FF, FF_RUMBLE);
++
++	err = input_ff_create_memless(h->input, NULL, aw8695_play);
++	if (err)
++		return dev_err_probe(h->dev, err, "ff memless\n");
++	return input_register_device(h->input);
++}
++
++static const struct of_device_id aw8695_of_match[] = {
++	{ .compatible = "awinic,aw8695" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, aw8695_of_match);
++
++static const struct i2c_device_id aw8695_id[] = {
++	{ "aw8695" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, aw8695_id);
++
++static struct i2c_driver aw8695_driver = {
++	.driver = {
++		.name = "aw8695-haptics",
++		.of_match_table = aw8695_of_match,
++	},
++	.probe = aw8695_probe,
++	.id_table = aw8695_id,
++};
++module_i2c_driver(aw8695_driver);
++
++MODULE_DESCRIPTION("Awinic AW8695 haptic driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

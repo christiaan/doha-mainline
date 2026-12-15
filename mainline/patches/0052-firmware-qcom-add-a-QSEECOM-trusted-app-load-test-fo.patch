@@ -1,0 +1,411 @@
+From d0779bff8027f4de71ebedf7a9c30eaf7dd3ae64 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 12:34:14 +0000
+Subject: [PATCH 52/52] firmware: qcom: add a QSEECOM trusted app load test for
+ doha
+
+Whether the Moto G8 Plus's TrustZone loads and runs the FPC
+fingerprint trusted app through the legacy QSEECOM calls on a mainline
+kernel decides whether fingerprint can work there at all (doha_android
+#130). This built-in test answers it on hardware: with doha.tatest=1
+it loads cmnlib, then fpctzapp, cross-checks the app id with a lookup,
+sends the app's read-only build-info command (whitelist send as on
+4.14, then a plain send) and unloads it, logging every step with a
+"TATEST:" prefix for the console ramoops record. It runs in a kthread
+so a stuck call cannot hold up the boot, uses the qseecom carveout
+(below 4 GiB, write-combined) for the image and shared buffers, and
+does nothing without the command-line flag.
+
+The lookup tries both the file name "fpctzapp" and "fingerprint", the
+name in the image's metadata segment ("n=fingerprint"): QSEE registers
+the app under the latter, so a lookup by file name says -ENOENT even
+with the app loaded (first hardware run).
+
+Out of tree, test only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/firmware/qcom/Kconfig        |  12 +
+ drivers/firmware/qcom/Makefile       |   1 +
+ drivers/firmware/qcom/doha_ta_test.c | 337 +++++++++++++++++++++++++++
+ 3 files changed, 350 insertions(+)
+ create mode 100644 drivers/firmware/qcom/doha_ta_test.c
+
+diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
+index 3ad22f8fc..fc8ec8a4a 100644
+--- a/drivers/firmware/qcom/Kconfig
++++ b/drivers/firmware/qcom/Kconfig
+@@ -79,4 +79,16 @@ config QCOM_QSEECOM_UEFISECAPP
+ 	  Select Y here to provide access to EFI variables on the aforementioned
+ 	  platforms.
+ 
++config QCOM_DOHA_TA_TEST
++	bool "Motorola doha: QSEECOM trusted app load test"
++	depends on QCOM_QSEECOM && FW_LOADER
++	help
++	  Out-of-tree hardware test for the Motorola Moto G8 Plus (doha).
++	  With doha.tatest=1 on the command line it loads the fingerprint
++	  trusted app through the legacy QSEECOM calls, sends it one
++	  read-only command, unloads it and logs each step with a
++	  "TATEST:" prefix. Without that parameter it does nothing.
++
++	  If unsure, say N.
++
+ endmenu
+diff --git a/drivers/firmware/qcom/Makefile b/drivers/firmware/qcom/Makefile
+index 88ce74d74..c973c618b 100644
+--- a/drivers/firmware/qcom/Makefile
++++ b/drivers/firmware/qcom/Makefile
+@@ -9,5 +9,6 @@ CFLAGS_qcom_scm-smc.o := -I$(src)
+ obj-$(CONFIG_QCOM_TZMEM)	+= qcom_tzmem.o
+ obj-$(CONFIG_QCOM_QSEECOM)	+= qcom_qseecom.o
+ obj-$(CONFIG_QCOM_QSEECOM_UEFISECAPP) += qcom_qseecom_uefisecapp.o
++obj-$(CONFIG_QCOM_DOHA_TA_TEST) += doha_ta_test.o
+ obj-$(CONFIG_QCOM_PAS)		+= qcom_pas.o
+ obj-$(CONFIG_QCOM_PAS_TEE)	+= qcom_pas_tee.o
+diff --git a/drivers/firmware/qcom/doha_ta_test.c b/drivers/firmware/qcom/doha_ta_test.c
+new file mode 100644
+index 000000000..1da0ff141
+--- /dev/null
++++ b/drivers/firmware/qcom/doha_ta_test.c
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * One-shot hardware test for the Motorola Moto G8 Plus (doha, SM6125):
++ * can the TrustZone load and run the FPC fingerprint trusted app through
++ * the legacy QSEECOM SCM calls on mainline? (doha_android #130)
++ *
++ * Does nothing unless "doha.tatest=1" is on the kernel command line. Then,
++ * in a kthread (a stuck SMC must not hold up the boot):
++ *  1. loads the 32-bit common library "cmnlib" (QSEE needs it before the
++ *     first 32-bit app; cmnlib64 was loaded by the boot loader),
++ *  2. loads "fpctzapp" and cross-checks its app id with an app lookup,
++ *  3. sends the TA's read-only "get build info" command (group 0x0C,
++ *     command 1) with the whitelist send that 4.14 uses on this QSEE,
++ *     then once more with the plain send, and logs the replies,
++ *  4. shuts the app down and checks that a lookup no longer finds it.
++ * Every step is logged with a "TATEST:" prefix before and after it, so
++ * the console ramoops record shows how far it got.
++ *
++ * Images come from /lib/firmware/qcom/sm6125/motorola/doha/ (staged into
++ * the initramfs at build time, never committed). Image and shared buffers
++ * live in the qseecom carveout at 0x5e400000, which the downstream kernel
++ * uses as the ion heap for the same purpose; it is below 4 GiB, so its
++ * addresses fit the 32-bit app's command words, and it is mapped
++ * write-combined, so no cache maintenance is needed.
++ *
++ * Deliberately absent: any other FPC command, listeners, key provisioning,
++ * RPMB, partition hash or fuse calls, other apps, unloading cmnlib.
++ */
++
++#define pr_fmt(fmt) "TATEST: " fmt
++
++#include <linux/delay.h>
++#include <linux/elf.h>
++#include <linux/firmware.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kthread.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/sizes.h>
++
++#define FW_DIR		"qcom/sm6125/motorola/doha/"
++#define TA_NAME		"fpctzapp"	/* file name */
++/*
++ * The name QSEE registers the app under comes from the image's metadata
++ * segment ("n=fingerprint"), apparently not from the file name: in run 1
++ * a lookup of "fpctzapp" right after a successful load said -ENOENT.
++ * Look up both.
++ */
++#define TA_TZ_NAME	"fingerprint"
++#define LIB_NAME	"cmnlib"
++
++/* layout inside the carveout */
++#define LIB_OFF		0
++#define APP_OFF		SZ_4M
++#define SHARED_OFF	(SZ_16M)
++#define MSG_LEN		0x40		/* request and response, fpc transport */
++#define CMD_OFF		(SHARED_OFF + SZ_4K)
++#define CMD_LEN		SZ_4K
++#define TABLE_OFF	(SHARED_OFF + 2 * SZ_4K)
++#define TABLE_LEN	32		/* 4 x {index_and_flags, size} */
++
++#define FPC_GROUP_BUILD_INFO	0x0c
++#define FPC_CMD_BUILD_INFO	1
++#define FPC_BUILD_INFO_SPACE	0x400
++#define FPC_BUILD_INFO_TEXT	(6 * 4)
++
++static bool tatest;
++
++static int __init tatest_setup(char *s)
++{
++	tatest = s && !strcmp(s, "1");	/* exactly as init matches it */
++	return 1;
++}
++__setup("doha.tatest=", tatest_setup);
++
++/* Concatenate NAME.mdt and NAME.b00.. (one per ELF program header). */
++static int load_split(struct device *dev, const char *name, void *dst,
++		      size_t max, size_t *mdt_len, size_t *img_len)
++{
++	const struct firmware *fw;
++	char path[64];
++	size_t off;
++	int ret, i, phnum;
++
++	snprintf(path, sizeof(path), FW_DIR "%s.mdt", name);
++	ret = request_firmware(&fw, path, dev);
++	if (ret) {
++		pr_err("%s: %d\n", path, ret);
++		return ret;
++	}
++	if (fw->size < EI_NIDENT || fw->size > max ||
++	    memcmp(fw->data, ELFMAG, SELFMAG)) {
++		pr_err("%s: not an ELF file (%zu bytes)\n", path, fw->size);
++		release_firmware(fw);
++		return -EINVAL;
++	}
++	if (fw->data[EI_CLASS] == ELFCLASS32 && fw->size >= sizeof(struct elf32_hdr))
++		phnum = ((const struct elf32_hdr *)fw->data)->e_phnum;
++	else if (fw->data[EI_CLASS] == ELFCLASS64 && fw->size >= sizeof(struct elf64_hdr))
++		phnum = ((const struct elf64_hdr *)fw->data)->e_phnum;
++	else
++		phnum = -1;
++	if (phnum < 1 || phnum > 100) {
++		pr_err("%s: bad ELF header\n", path);
++		release_firmware(fw);
++		return -EINVAL;
++	}
++	memcpy(dst, fw->data, fw->size);
++	off = *mdt_len = fw->size;
++	pr_info("%s: %zu bytes, ELF%d, %d segments\n", path, fw->size,
++		fw->data[EI_CLASS] == ELFCLASS32 ? 32 : 64, phnum);
++	release_firmware(fw);
++
++	for (i = 0; i < phnum; i++) {
++		snprintf(path, sizeof(path), FW_DIR "%s.b%02d", name, i);
++		ret = request_firmware(&fw, path, dev);
++		if (ret) {
++			pr_err("%s: %d\n", path, ret);
++			return ret;
++		}
++		if (off + fw->size > max) {
++			release_firmware(fw);
++			return -E2BIG;
++		}
++		memcpy(dst + off, fw->data, fw->size);
++		off += fw->size;
++		release_firmware(fw);
++	}
++	*img_len = off;
++	pr_info("%s: image %zu bytes (mdt %zu)\n", name, *img_len, *mdt_len);
++	return 0;
++}
++
++static void put_words(void *p, const u32 *w, int n)
++{
++	__le32 *d = p;
++	int i;
++
++	for (i = 0; i < n; i++)
++		d[i] = cpu_to_le32(w[i]);
++}
++
++static u32 word(const void *p, int i)
++{
++	return le32_to_cpu(((const __le32 *)p)[i]);
++}
++
++static void dump_reply(const char *how, void *va)
++{
++	const char *text = va + CMD_OFF + FPC_BUILD_INFO_TEXT;
++	void *rsp = va + SHARED_OFF + MSG_LEN;
++	u32 len = word(va + CMD_OFF, 5);
++	int i;
++
++	pr_info("%s: response %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
++		how, word(rsp, 0), word(rsp, 1), word(rsp, 2), word(rsp, 3),
++		word(rsp, 4), word(rsp, 5), word(rsp, 6), word(rsp, 7),
++		word(rsp, 8), word(rsp, 9), word(rsp, 10), word(rsp, 11),
++		word(rsp, 12), word(rsp, 13), word(rsp, 14), word(rsp, 15));
++	pr_info("%s: build info group %#x cmd %u features %#x log buffer %u max templates %u text length %#x\n",
++		how, word(va + CMD_OFF, 0), word(va + CMD_OFF, 1),
++		word(va + CMD_OFF, 2), word(va + CMD_OFF, 3),
++		word(va + CMD_OFF, 4), len);
++	if (len > FPC_BUILD_INFO_SPACE) {
++		pr_info("%s: text length out of range\n", how);
++		return;
++	}
++	len = strnlen(text, len);
++	for (i = 0; i < len; i += 160)
++		pr_info("%s: text+%03x: %.*s\n", how, i, (int)min_t(u32, 160, len - i), text + i);
++}
++
++/* Fresh build-info request: 64-byte transport request, zeroed response,
++ * command words in their own 4 KiB buffer. */
++static void build_info_request(void *va, phys_addr_t pa)
++{
++	const u32 cmd[] = { FPC_GROUP_BUILD_INFO, FPC_CMD_BUILD_INFO, 0, 0, 0,
++			    FPC_BUILD_INFO_SPACE };
++	const u32 req[] = { CMD_LEN, lower_32_bits(pa + CMD_OFF) };
++
++	memset(va + SHARED_OFF, 0, 3 * SZ_4K);
++	put_words(va + CMD_OFF, cmd, ARRAY_SIZE(cmd));
++	put_words(va + SHARED_OFF, req, ARRAY_SIZE(req));
++	wmb();
++}
++
++/*
++ * Look the app up by its file name and by its metadata name. Returns
++ * -ENOENT only if every lookup said -ENOENT, 0 if one found it, else the
++ * first other error. With @want non-zero, says whether the id matches.
++ */
++static int lookup_both(const char *when, u32 want)
++{
++	static const char * const names[] = { TA_NAME, TA_TZ_NAME };
++	int i, ret, res = -ENOENT;
++	u32 id;
++
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		id = 0;
++		ret = qcom_scm_qseecom_app_get_id(names[i], &id);
++		pr_info("lookup %s \"%s\": ret %d app_id %u%s\n", when, names[i],
++			ret, id, !want ? "" : !ret && id == want ? " (match)" : " (MISMATCH)");
++		if (!ret)
++			res = 0;
++		else if (ret != -ENOENT && res == -ENOENT)
++			res = ret;
++	}
++	return res;
++}
++
++static int ta_thread(void *data)
++{
++	struct platform_device *pdev = data;
++	struct device_node *np;
++	struct resource r;
++	size_t mdt_len, img_len;
++	u32 app_id = 0;
++	phys_addr_t pa;
++	void *va;
++	int ret, i;
++
++	pr_info("start\n");
++	for (i = 0; i < 100 && !qcom_scm_is_available(); i++)
++		msleep(100);
++	if (!qcom_scm_is_available()) {
++		pr_err("no SCM\n");
++		goto out;
++	}
++
++	np = of_find_node_by_path("/reserved-memory/memory@5e400000");
++	if (!np || of_address_to_resource(np, 0, &r)) {
++		pr_err("qseecom_mem not found\n");
++		of_node_put(np);
++		goto out;
++	}
++	of_node_put(np);
++	if (resource_size(&r) < SHARED_OFF + 3 * SZ_4K || r.end > U32_MAX) {
++		pr_err("qseecom_mem %pR too small or above 4 GiB\n", &r);
++		goto out;
++	}
++	pa = r.start;
++	va = memremap(pa, resource_size(&r), MEMREMAP_WC);
++	if (!va) {
++		pr_err("memremap %pR failed\n", &r);
++		goto out;
++	}
++	pr_info("qseecom_mem %pR\n", &r);
++
++	ret = lookup_both("before load", 0);
++	if (ret != -ENOENT) {
++		pr_err("%s loaded already or lookup failed (%d), not touching it\n",
++		       TA_NAME, ret);
++		goto unmap;
++	}
++
++	ret = load_split(&pdev->dev, LIB_NAME, va + LIB_OFF, APP_OFF - LIB_OFF, &mdt_len, &img_len);
++	if (ret)
++		goto unmap;
++	wmb();
++	pr_info("lib load %s...\n", LIB_NAME);
++	ret = qcom_scm_qseecom_lib_load(mdt_len, img_len, pa + LIB_OFF);
++	pr_info("lib load ret %d\n", ret);
++	/* if QSEE reports it loaded already or refuses, go on: the app load says more */
++
++	ret = load_split(&pdev->dev, TA_NAME, va + APP_OFF, SHARED_OFF - APP_OFF, &mdt_len, &img_len);
++	if (ret)
++		goto unmap;
++	wmb();
++	pr_info("app load %s...\n", TA_NAME);
++	ret = qcom_scm_qseecom_app_load(mdt_len, img_len, pa + APP_OFF, &app_id);
++	pr_info("app load ret %d app_id %u\n", ret, app_id);
++	if (ret)
++		goto unmap;
++
++	lookup_both("after load", app_id);
++
++	/* build info, whitelist send: the buffer at request offset 4 */
++	build_info_request(va, pa);
++	{
++		const u32 table[] = { BIT(31) | 4, CMD_LEN, 0, 0, 0, 0, 0, 0 };
++
++		put_words(va + TABLE_OFF, table, ARRAY_SIZE(table));
++		wmb();
++	}
++	pr_info("send build info (whitelist)...\n");
++	ret = qcom_scm_qseecom_app_send_whitelist(app_id, pa + SHARED_OFF, MSG_LEN,
++						  pa + SHARED_OFF + MSG_LEN, MSG_LEN,
++						  pa + TABLE_OFF, TABLE_LEN);
++	rmb();
++	pr_info("send (whitelist) ret %d\n", ret);
++	if (!ret)
++		dump_reply("whitelist", va);
++
++	/* the same command with the plain send, for the driver design */
++	build_info_request(va, pa);
++	pr_info("send build info (plain)...\n");
++	ret = qcom_scm_qseecom_app_send_phys(app_id, pa + SHARED_OFF, MSG_LEN,
++					     pa + SHARED_OFF + MSG_LEN, MSG_LEN);
++	rmb();
++	pr_info("send (plain) ret %d\n", ret);
++	if (!ret)
++		dump_reply("plain", va);
++
++	pr_info("app unload %u...\n", app_id);
++	ret = qcom_scm_qseecom_app_unload(app_id);
++	pr_info("app unload ret %d\n", ret);
++	lookup_both("after unload (expect -2)", 0);
++
++unmap:
++	memunmap(va);
++out:
++	pr_info("done\n");
++	return 0;
++}
++
++static int __init doha_ta_test_init(void)
++{
++	struct platform_device *pdev;
++	struct task_struct *t;
++
++	if (!tatest || !of_machine_is_compatible("motorola,doha"))
++		return 0;
++
++	pdev = platform_device_register_simple("doha-ta-test", -1, NULL, 0);
++	if (IS_ERR(pdev))
++		return PTR_ERR(pdev);
++	t = kthread_run(ta_thread, pdev, "doha-ta-test");
++	if (IS_ERR(t)) {
++		platform_device_unregister(pdev);
++		return PTR_ERR(t);
++	}
++	return 0;
++}
++late_initcall_sync(doha_ta_test_init);
+-- 
+2.53.0
+

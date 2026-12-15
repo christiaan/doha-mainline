@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    doha on a mainline kernel (doha_android#189, M8a): the primary module
+    of AOSP's example AIDL audio HAL on the real sound card. Its streams
+    do tinyalsa I/O on card 0 ("Motorola-doha"): playback on device 1
+    (MultiMedia2), capture on device 0 (MultiMedia1). The card only runs 48 kHz, 2 x 16 bit: the
+    machine driver clocks primary MI2S at a fixed 1.536 MHz
+    (docs/mainline/AUDIO.md, section 0), so both mix ports offer exactly
+    that and AudioFlinger resamples and remixes everything else. No fast,
+    deep-buffer, MMAP or offload ports: the example HAL has stubs for
+    those, and any other rate would fail hw_params.
+    The HAL does no routing: doha-audio-init sets the mixer once at boot
+    (speaker, capture). Earpiece, headset and voice come later (M8b, M11).
+    Playback and capture need two front ends: mainline's q6routing keeps
+    one back-end port per front-end session, so routing MultiMedia1 to
+    both PRI_MI2S_RX and PRI_MI2S_TX leaves only the last one set, and
+    playback then failed in the ADSP (run m8a-189a-run1). The HAL takes
+    card and device from a "CARD_<n>_DEV_<m>" device address, but forces
+    the built-in mic's address to "bottom", so the mic keeps the default
+    (device 0, MultiMedia1 capture) and the speaker gets device 1
+    (MultiMedia2 playback).
+    The Built-In Mic records silence for now: the mics are recorded by
+    the WCD937x, not over primary MI2S TX (AUDIO.md 2.2; M8b). It stays
+    in the policy so the framework's capture path can be tested.
+    Replaces frameworks/av's primary_audio_policy_configuration_7_0.xml
+    (44.1 kHz out, 8/16 kHz mono in).
+-->
+<module name="primary" halVersion="2.0">
+    <attachedDevices>
+        <item>Speaker</item>
+        <item>Built-In Mic</item>
+    </attachedDevices>
+    <defaultOutputDevice>Speaker</defaultOutputDevice>
+    <mixPorts>
+        <mixPort name="primary output" role="source" flags="AUDIO_OUTPUT_FLAG_PRIMARY">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </mixPort>
+        <mixPort name="primary input" role="sink">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
+        </mixPort>
+    </mixPorts>
+    <devicePorts>
+        <devicePort tagName="Speaker" type="AUDIO_DEVICE_OUT_SPEAKER" role="sink"
+                    address="CARD_0_DEV_1">
+        </devicePort>
+        <devicePort tagName="Built-In Mic" type="AUDIO_DEVICE_IN_BUILTIN_MIC" role="source">
+        </devicePort>
+    </devicePorts>
+    <routes>
+        <route type="mix" sink="Speaker"
+               sources="primary output"/>
+        <route type="mix" sink="primary input"
+               sources="Built-In Mic"/>
+    </routes>
+</module>

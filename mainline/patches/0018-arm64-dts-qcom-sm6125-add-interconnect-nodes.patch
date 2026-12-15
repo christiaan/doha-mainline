@@ -1,0 +1,77 @@
+From 3b245c9faf5469cf0703d7ceec062466276a4a6a Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:42:47 +0000
+Subject: [PATCH 18/25] arm64: dts: qcom: sm6125: add interconnect nodes
+
+Describe the BIMC, config NoC and system NoC (with its QUP, MMRT and
+MMNRT virtual children) so consumers can vote for bandwidth. Register
+ranges are those of the vendor trinket-bus.dtsi.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 35 ++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 21a270c47..091e288c3 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -10,6 +10,8 @@
+ #include <dt-bindings/clock/qcom,rpmcc.h>
+ #include <dt-bindings/dma/qcom-gpi.h>
+ #include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/interconnect/qcom,rpm-icc.h>
++#include <dt-bindings/interconnect/qcom,sm6125.h>
+ #include <dt-bindings/interrupt-controller/arm-gic.h>
+ #include <dt-bindings/power/qcom-rpmpd.h>
+ #include <dt-bindings/thermal/thermal.h>
+@@ -792,6 +794,33 @@ hsusb_phy1: phy@1613000 {
+ 			status = "disabled";
+ 		};
+ 
++		system_noc: interconnect@1880000 {
++			compatible = "qcom,sm6125-snoc";
++			reg = <0x0 0x01880000 0x0 0x60200>;
++			#interconnect-cells = <2>;
++
++			clk_virt: interconnect-clk {
++				compatible = "qcom,sm6125-clk-virt";
++				#interconnect-cells = <2>;
++			};
++
++			mmrt_virt: interconnect-mmrt {
++				compatible = "qcom,sm6125-mmrt-virt";
++				#interconnect-cells = <2>;
++			};
++
++			mmnrt_virt: interconnect-mmnrt {
++				compatible = "qcom,sm6125-mmnrt-virt";
++				#interconnect-cells = <2>;
++			};
++		};
++
++		config_noc: interconnect@1900000 {
++			compatible = "qcom,sm6125-cnoc";
++			reg = <0x0 0x01900000 0x0 0x8200>;
++			#interconnect-cells = <2>;
++		};
++
+ 		rng: rng@1b53000 {
+ 			compatible = "qcom,prng-ee";
+ 			reg = <0x0 0x01b53000 0x0 0x1000>;
+@@ -829,6 +858,12 @@ tsens0: thermal-sensor@4411000 {
+ 			#thermal-sensor-cells = <1>;
+ 		};
+ 
++		bimc: interconnect@4480000 {
++			compatible = "qcom,sm6125-bimc";
++			reg = <0x0 0x04480000 0x0 0x80000>;
++			#interconnect-cells = <2>;
++		};
++
+ 		rpm_msg_ram: sram@45f0000 {
+ 			compatible = "qcom,rpm-msg-ram";
+ 			reg = <0x0 0x045f0000 0x0 0x7000>;
+-- 
+2.53.0
+

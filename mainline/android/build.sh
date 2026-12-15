@@ -1,0 +1,323 @@
+#!/bin/bash
+# Build the Android 17 (LineageOS 24.0) userspace for doha on a mainline
+# kernel: product lineage_amogus_doha_mainline, milestone M0 of
+# docs/mainline/ANDROID-USERSPACE.md (doha_android#158).
+#
+# Usage: mainline/android/build.sh [tree|sync|build|all]
+#   tree   make $TREE, a reflink copy of $BASE (~/android layout rule:
+#          trees are cp -a --reflink=always copies, never fresh syncs).
+#          $BASE's out/ comes along, so most of it is reused.
+#   sync   copy device/motorola/amogus_doha_mainline from this repo into
+#          $TREE, the kernel from mainline/build.sh ($KOUT: Image.gz
+#          and the doha DTB) into $TREE/device/motorola/amogus_doha_mainline-kernel,
+#          Mesa from mesa/build-mesa.sh ($MESA_OUT/lib64) into ...-mesa,
+#          the GPU, Bluetooth, modem and Wi-Fi firmware (SQE from the
+#          vendor tree; zap shader, modem and WLAN files from the modem
+#          image; the ADSP image (M8a) from the modem image too;
+#          qca/cm* from the bluetooth partition image, by
+#          ../firmware/stage-firmware.sh, without EFS) into ...-firmware,
+#          cfg80211's regulatory.db (../firmware/fetch-regdb.sh, upstream
+#          wireless-regdb) into the same place,
+#          patches/<project>/*.patch into $TREE's AOSP projects
+#          (once; a removed or edited patch is undone first, see
+#          apply_patches),
+#          and modem/ plus the linux-msm sources (qrtr, rmtfs, tqftpserv
+#          at the commits in ../userspace/pins.txt, cloned into
+#          $USERSPACE_SRC if missing) into ...-modem.
+#          Since M5 the images therefore carry Qualcomm/Motorola firmware
+#          (and the zap shader of the phone whose modem image was used):
+#          never publish them.
+#   build  build boot.img and the retrofit super images in a container,
+#          copy them to $OUTDIR/$NAME/
+#   all    tree (if missing), sync, build
+#
+# Run ANDROID=1 mainline/build.sh config kernel (same KOUT) first; this script takes its
+# Image.gz and DTB as they are. ADB_KEY=<adbkey.pub> (for sync and
+# build) adds a trusted adb key, as doha-lineage's build.sh does for test
+# builds (vendor/extra): the output gets an -adbkey suffix and the build
+# number starts with adbkey.; never publish such a build.
+#
+# Nothing here flashes anything. Long output goes to $LOGDIR.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+MAINLINE=$(dirname "$HERE")
+BASE=${BASE:-$HOME/android/doha-24.0}
+TREE=${TREE:-$HOME/android/doha-24.0-mainline}
+KOUT=${KOUT:-$HOME/android/doha-mainline-kernel-out-m1}
+MESA_OUT=${MESA_OUT:-$HOME/android/doha-mesa-out}
+USERSPACE_SRC=${USERSPACE_SRC:-$HOME/android/doha-userspace-src}
+# cfg80211's regulatory database, fetched by ../firmware/fetch-regdb.sh
+# (upstream wireless-regdb at a pinned version and sha256)
+REGDB_CACHE=${REGDB_CACHE:-$HOME/android/wireless-regdb}
+CCACHE=${CCACHE:-$HOME/android/ccache/doha}
+OUTDIR=${OUTDIR:-$HOME/doha/mainline/android}
+LOGDIR=${LOGDIR:-$OUTDIR/logs}
+NAME=${NAME:-m0-$(date +%Y%m%d-%H%M)}
+# Builds with a trusted adb key are marked like doha-lineage's (#64, #95)
+[ -z "${ADB_KEY:-}" ] || case $NAME in *-adbkey) ;; *) NAME=$NAME-adbkey ;; esac
+# Same default as mainline/build.sh: appended to cmdline-doha.txt.
+CMDLINE_EXTRA=${CMDLINE_EXTRA-msm.separate_gpu_kms=1}
+CONTAINER=doha-mainline-build
+DEVICE=amogus_doha_mainline
+
+die() { echo "android/build.sh: $*" >&2; exit 1; }
+
+# Disk space allows one Android build at a time.
+check_idle() {
+	local running
+	running=$(docker ps --format '{{.Names}}' | grep -E '^doha-(lineage|24|eos|mainline)-build$' || true)
+	[ -z "$running" ] || die "$running is still running"
+}
+
+do_tree() {
+	if [ -d "$TREE" ]; then
+		echo "ok: tree $TREE exists"
+		return
+	fi
+	[ -d "$BASE/.repo" ] || die "no source tree at $BASE"
+	check_idle
+	echo "copying $BASE to $TREE (reflink)"
+	cp -a --reflink=always "$BASE" "$TREE"
+	echo "ok: tree $TREE"
+}
+
+# Changes to AOSP projects (M8a, #189): patches/<project path>/*.patch,
+# applied to $TREE's working tree. $TREE is our own reflink copy, so the
+# 4.14 tree never sees these. The series applied to each project is kept
+# in $TREE/.doha-mainline-patches/<project>/ (#194): when patches/
+# changes (a patch removed, edited or added), the recorded series is
+# undone, newest first, and the current one applied, so the tree always
+# matches this repo. A patch already in without a record (trees from
+# before #194) is taken as applied.
+apply_patches() {
+	local st=$TREE/.doha-mainline-patches proj want had p top
+	while IFS= read -r proj; do
+		want=$HERE/patches/$proj had=$st/$proj
+		if [ -d "$had" ] && diff -r "$want" "$had" > /dev/null 2>&1; then
+			top=$(find "$had" -maxdepth 1 -name '*.patch' | sort | tail -1)
+			git -C "$TREE/$proj" apply --reverse --check "$top" 2>/dev/null && continue
+			echo "$proj: its recorded patches are gone (project reset?); applying again"
+			rm -rf "$had"
+		fi
+		if [ -d "$had" ]; then
+			while IFS= read -r p; do
+				# one that is no longer in (project reset by hand) is skipped;
+				# a tree in neither state fails when the new series applies
+				if git -C "$TREE/$proj" apply --reverse --check "$p" 2>/dev/null; then
+					git -C "$TREE/$proj" apply --reverse "$p"
+					echo "undid $proj: $(basename "$p")"
+				else
+					echo "$proj: $(basename "$p") was no longer in"
+				fi
+			done < <(find "$had" -maxdepth 1 -name '*.patch' | sort -r)
+			rm -rf "$had"
+		fi
+		[ -d "$want" ] || continue
+		while IFS= read -r p; do
+			if git -C "$TREE/$proj" apply --check "$p" 2>/dev/null; then
+				git -C "$TREE/$proj" apply "$p"
+				echo "applied $proj: $(basename "$p")"
+			elif git -C "$TREE/$proj" apply --reverse --check "$p" 2>/dev/null; then
+				echo "$proj: $(basename "$p") is already in"
+			else
+				die "patch $p applies neither way to $TREE/$proj; reset the project (git -C $TREE/$proj checkout -- .) and sync again"
+			fi
+		done < <(find "$want" -maxdepth 1 -name '*.patch' | sort)
+		mkdir -p "$had"
+		cp "$want"/*.patch "$had/"
+	done < <({
+		find "$HERE/patches" -name '*.patch' -printf '%h\n' | sed "s|^$HERE/patches/||"
+		[ ! -d "$st" ] || find "$st" -name '*.patch' -printf '%h\n' | sed "s|^$st/||"
+	} | sort -u)
+}
+
+do_sync() {
+	[ -d "$TREE/.repo" ] || die "no source tree at $TREE (run: $0 tree)"
+	check_idle
+	local img=$KOUT/arch/arm64/boot/Image.gz
+	local dtb=$KOUT/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dtb
+	[ -f "$img" ] && [ -f "$dtb" ] || die "no kernel in $KOUT (run: ANDROID=1 mainline/build.sh config kernel)"
+	[ -f "$MESA_OUT/lib64/libEGL_mesa.so" ] || die "no Mesa in $MESA_OUT (run: $HERE/mesa/build-mesa.sh)"
+	# The test-init kernel (built without ANDROID=1) has no binder or SELinux
+	grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' "$KOUT/.config" ||
+		die "$KOUT is not an Android kernel (run: ANDROID=1 KOUT=$KOUT mainline/build.sh config kernel)"
+
+	rsync -a --delete "$HERE/device/motorola/$DEVICE/" "$TREE/device/motorola/$DEVICE/"
+
+	apply_patches
+
+	local k=$TREE/device/motorola/$DEVICE-kernel
+	rm -rf "$k"; mkdir -p "$k/dtbs"
+	# Same kernel layout as mainline/build.sh's do_bootimg
+	cat "$img" "$dtb" > "$k/Image.gz-dtb"
+	cp "$dtb" "$k/dtbs/"
+	local cmdline
+	cmdline="$(cat "$MAINLINE/cmdline-doha.txt")${CMDLINE_EXTRA:+ $CMDLINE_EXTRA}"
+	cat > "$k/kernel.mk" <<-EOF
+	# Written by doha_android mainline/android/build.sh, do not edit.
+	# Kernel: $(cat "$KOUT/include/config/kernel.release") from $KOUT
+	# Image.gz sha256 $(sha256sum < "$img" | cut -d' ' -f1)
+	BOARD_KERNEL_CMDLINE := $cmdline
+	EOF
+
+	# Mesa freedreno (M5, #180): prebuilts built by mesa/build-mesa.sh
+	local m=$TREE/device/motorola/$DEVICE-mesa
+	rm -rf "$m"; mkdir -p "$m/lib64"
+	cp "$HERE/mesa/Android.bp" "$m/"
+	cp "$MESA_OUT"/lib64/*.so "$MESA_OUT/lib64/MESA_VERSION" "$m/lib64/"
+
+	# Firmware for /vendor/firmware, staged the way the boot 5 initramfs
+	# gets it (same script): the A6xx SQE microcode
+	# and the A610 zap shader (M5, #180; the zap shader comes from the
+	# modem image, MODEM_IMG), and the WCN3950 Bluetooth patch and NVM
+	# files qca/cm* (M7a, #182; from the bluetooth partition image,
+	# BT_IMG). Both default to the test unit's backup; never committed.
+	# Since M7b (#184) also the modem firmware (modem.mdt/.bNN, the
+	# files tqftpserv serves: mcfg, wlanmdsp.mbn) and the ath10k files
+	# (firmware-5.bin, board-2.bin), but never the EFS copies (FW_EFS=0):
+	# rmtfs reads each phone's own EFS partitions.
+	# Since M7c (#186) also cfg80211's regulatory.db(.p7s), open data
+	# from upstream wireless-regdb (REGDB_CACHE).
+	# Since M8a (#189) also the DSP images (adsp.*, cdsp.*; device.mk
+	# installs only the ADSP's, which runs the audio services), without
+	# the sensors PD's file tree (FW_SENSORS=0).
+	local fw=$TREE/device/motorola/$DEVICE-firmware regdb
+	regdb=$("$MAINLINE/firmware/fetch-regdb.sh" "$REGDB_CACHE") || die "fetch-regdb.sh failed"
+	FW_DSP=1 FW_SENSORS=0 FW_BT=1 FW_MODEM=1 FW_EFS=0 FW_WIFI=1 REGDB_DIR="$regdb" VENDOR="$TREE/vendor/motorola" \
+		"$MAINLINE/firmware/stage-firmware.sh" "$fw" > /dev/null
+	[ ! -e "$fw/efs" ] || die "$fw/efs exists: EFS copies must not go into the Android images"
+
+	# Modem services (M7b, #184): rmtfs, tqftpserv, qrtr-lookup from
+	# linux-msm, built by Soong with modem/Android.bp. The sources come
+	# from the pinned commits (git archive, so a dirty clone doesn't
+	# matter); their own Android.bp files are dropped for ours.
+	local md=$TREE/device/motorola/$DEVICE-modem name url commit
+	rm -rf "$md"; mkdir -p "$md"
+	cp "$HERE"/modem/* "$md/"
+	: > "$md/VERSIONS"
+	while read -r name url commit; do
+		case $name in qrtr|rmtfs|tqftpserv) ;; *) continue ;; esac
+		[ -d "$USERSPACE_SRC/$name/.git" ] || git clone -q "$url" "$USERSPACE_SRC/$name"
+		git -C "$USERSPACE_SRC/$name" cat-file -e "$commit^{commit}" 2>/dev/null ||
+			git -C "$USERSPACE_SRC/$name" fetch -q origin
+		git -C "$USERSPACE_SRC/$name" archive --prefix="$name/" "$commit" | tar -x -C "$md"
+		rm -f "$md/$name/Android.bp"
+		echo "$name $url $(git -C "$USERSPACE_SRC/$name" rev-parse "$commit^{commit}")" >> "$md/VERSIONS"
+	done < "$MAINLINE/userspace/pins.txt"
+	[ "$(wc -l < "$md/VERSIONS")" = 3 ] || die "qrtr, rmtfs or tqftpserv missing from userspace/pins.txt"
+	# tqftpserv serves /readonly/vendor/fsg/ from the fsg mount (#222).
+	patch -s -p1 -d "$md/tqftpserv" < "$HERE/modem/tqftpserv-fsg.patch" ||
+		die "modem/tqftpserv-fsg.patch does not apply to the pinned tqftpserv"
+
+	# Sensors (#225, S3): hexagonrpcd from linux-msm/hexagonrpc at its
+	# pinned commit, with our ssc-list and ssc-stream, in
+	# device/motorola/$DEVICE-sensors (sensors/Android.bp; hexagonrpc's
+	# own Android.bp files are dropped, as for the modem sources).
+	local sd=$TREE/device/motorola/$DEVICE-sensors hrurl hrcommit
+	read -r _ hrurl hrcommit < <(grep '^hexagonrpc ' "$MAINLINE/userspace/pins.txt") ||
+		die "hexagonrpc missing from userspace/pins.txt"
+	[ -d "$USERSPACE_SRC/hexagonrpc/.git" ] || git clone -q "$hrurl" "$USERSPACE_SRC/hexagonrpc"
+	git -C "$USERSPACE_SRC/hexagonrpc" cat-file -e "$hrcommit^{commit}" 2>/dev/null ||
+		git -C "$USERSPACE_SRC/hexagonrpc" fetch -q origin
+	rm -rf "$sd"; mkdir -p "$sd"
+	cp "$HERE"/sensors/* "$MAINLINE/sensors/ssc-list.c" "$MAINLINE/sensors/ssc-stream.c" \
+		"$MAINLINE/sensors/ssc-common.h" "$sd/"
+	git -C "$USERSPACE_SRC/hexagonrpc" archive --prefix=hexagonrpc/ "$hrcommit" | tar -x -C "$sd"
+	find "$sd/hexagonrpc" -name Android.bp -delete
+	echo "hexagonrpc $hrurl $(git -C "$USERSPACE_SRC/hexagonrpc" rev-parse "$hrcommit^{commit}")" > "$sd/VERSIONS"
+
+	# Clean-room radio HAL (#222): qcom-open-daemons at its pinned commit
+	# (git archive of tracked files) in vendor/open/qcom-daemons, where the
+	# base tree's (older, no .git) copy already is: a second copy would
+	# define every module twice. Soong sees it through that path.
+	local od=$TREE/vendor/open/qcom-daemons odurl odcommit
+	read -r _ odurl odcommit < <(grep '^qcom-open-daemons ' "$MAINLINE/userspace/pins.txt") ||
+		die "qcom-open-daemons missing from userspace/pins.txt"
+	[ -d "$USERSPACE_SRC/qcom-open-daemons/.git" ] || git clone -q "$odurl" "$USERSPACE_SRC/qcom-open-daemons"
+	git -C "$USERSPACE_SRC/qcom-open-daemons" cat-file -e "$odcommit^{commit}" 2>/dev/null ||
+		git -C "$USERSPACE_SRC/qcom-open-daemons" fetch -q origin
+	rm -rf "$od"; mkdir -p "$od"
+	git -C "$USERSPACE_SRC/qcom-open-daemons" archive "$odcommit" | tar -x -C "$od"
+	# netmgrd's Android.bp uses a property this Soong doesn't know; the
+	# mainline product doesn't build it.
+	rm -rf "$od/daemons/netmgrd"
+	echo "qcom-open-daemons $odurl $(git -C "$USERSPACE_SRC/qcom-open-daemons" rev-parse "$odcommit^{commit}")" > "$od/VERSIONS"
+
+	# Test builds only: trust an adb key (doha_android#64). The copy in
+	# out/ outlives its rule, so an unkeyed build must delete it.
+	rm -rf "$TREE/vendor/extra"
+	rm -f "$TREE/out/target/product/$DEVICE/product/etc/security/adb_keys" \
+		"$TREE/out/target/product/$DEVICE/product/etc/init/doha-adbroot.rc"
+	if [ -n "${ADB_KEY:-}" ]; then
+		case $(cat "$ADB_KEY") in QAAAA*) ;; *) die "ADB_KEY must be an adbkey.pub" ;; esac
+		mkdir -p "$TREE/vendor/extra"
+		cp "$ADB_KEY" "$TREE/vendor/extra/adb_keys"
+		cat > "$TREE/vendor/extra/product.mk" <<-'EOF'
+		# Written by doha_android mainline/android/build.sh (ADB_KEY set).
+		PRODUCT_COPY_FILES += \
+		    vendor/extra/adb_keys:$(TARGET_COPY_OUT_PRODUCT)/etc/security/adb_keys \
+		    vendor/extra/doha-adbroot.rc:$(TARGET_COPY_OUT_PRODUCT)/etc/init/doha-adbroot.rc
+		PRODUCT_SYSTEM_DEFAULT_PROPERTIES += persist.sys.usb.config=adb
+		# Test hooks such as doha-audio-init's test_cap_fail (#194): the
+		# build is `user`, so ro.debuggable can't tell a test build.
+		PRODUCT_VENDOR_PROPERTIES += ro.vendor.doha.adbkey_build=1
+		EOF
+		# LineageOS's adb_root service only lets `adb root` through when
+		# /data/adbroot/enabled holds 1 (the developer-options switch),
+		# and every test boot starts from an erased /data (M2, #172).
+		cat > "$TREE/vendor/extra/doha-adbroot.rc" <<-'EOF'
+		# Written by doha_android mainline/android/build.sh (ADB_KEY set):
+		# test builds allow `adb root` on a fresh /data.
+		on post-fs-data
+		    mkdir /data/adbroot 0700 root root
+		    write /data/adbroot/enabled 1
+		EOF
+	fi
+	echo "ok: sync ($(cat "$KOUT/include/config/kernel.release"), Mesa $(cat "$m/lib64/MESA_VERSION"))"
+}
+
+do_build() {
+	[ -d "$TREE/device/motorola/$DEVICE" ] || die "device tree not in $TREE (run: $0 sync)"
+	check_idle
+	[ ! -e "$OUTDIR/$NAME" ] || die "$OUTDIR/$NAME exists; pick another NAME"
+	# The key is set up by sync; the build must be marked the same way.
+	if [ -e "$TREE/vendor/extra/adb_keys" ]; then
+		case $NAME in *-adbkey) ;; *) die "the tree has an adb key (vendor/extra): set ADB_KEY, or run sync without it" ;; esac
+	else
+		case $NAME in *-adbkey) die "NAME ends in -adbkey but the tree has no adb key" ;; esac
+	fi
+	local bn=
+	case $NAME in *-adbkey) bn=adbkey.$(date +%s) ;; esac
+	docker rm "$CONTAINER" >/dev/null 2>&1 || true
+	mkdir -p "$CCACHE" "$OUTDIR/$NAME" "$LOGDIR"
+	local log=$LOGDIR/$NAME-android.log
+	echo "building in container $CONTAINER, log $log"
+	if ! docker run --rm --name "$CONTAINER" --user "$(id -u):$(id -g)" \
+		-e CCACHE_DIR=/ccache -e HOME=/tmp -e DEVICE="$DEVICE" \
+		${bn:+-e BUILD_NUMBER="$bn"} \
+		-v "$TREE":/src \
+		-v "$CCACHE":/ccache \
+		-v "$HERE/container-build.sh":/container-build.sh:ro \
+		-v "$OUTDIR/$NAME":/images \
+		--entrypoint /bin/bash \
+		lineageos4microg/docker-lineage-cicd:latest /container-build.sh \
+		> "$log" 2>&1; then
+		grep -E 'FAILED:|error:|Error' "$log" | tail -20
+		tail -15 "$log"
+		# an empty output folder would block the next try with the same NAME
+		rmdir "$OUTDIR/$NAME" 2>/dev/null || true
+		die "build failed (log $log)"
+	fi
+	tail -12 "$log"
+	(cd "$OUTDIR/$NAME" && sha256sum ./*.img > SHA256SUMS)
+	echo "ok: images in $OUTDIR/$NAME"
+}
+
+case ${1:-all} in
+tree) do_tree ;;
+sync) do_sync ;;
+build) do_build ;;
+all) do_tree; do_sync; do_build ;;
+*) echo "usage: $0 [tree|sync|build|all]"; exit 2 ;;
+esac

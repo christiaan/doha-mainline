@@ -1,0 +1,242 @@
+From f4fdd7bd031c2b92647ede3a0e193cd54d0cecce Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:42:47 +0000
+Subject: [PATCH 16/25] dt-bindings: interconnect: add Qualcomm SM6125 NoC
+
+Add bindings for the RPM-based interconnect providers of the Qualcomm
+SM6125 (trinket): the BIMC, the config NoC and the system NoC, with the
+QUP, real-time and non-real-time multimedia virtual NoCs as children of
+the system NoC that share its register space.
+
+The topology resembles SM6115's, but the node sets differ (two QUP
+wrappers, three TLMM tiles, a CDSP throttle and PRNG slave, camera
+CPP/JPEG/VFE masters instead of a CAMNOC, no display config slave), so
+SM6125 gets its own ID header. Unlike SM6115 the NoCs need no interface
+clocks: the vendor kernel programs the NoC QoS without any.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/interconnect/qcom,sm6125.yaml    | 101 +++++++++++++++++
+ .../dt-bindings/interconnect/qcom,sm6125.h    | 102 ++++++++++++++++++
+ 2 files changed, 203 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/interconnect/qcom,sm6125.yaml
+ create mode 100644 include/dt-bindings/interconnect/qcom,sm6125.h
+
+diff --git a/Documentation/devicetree/bindings/interconnect/qcom,sm6125.yaml b/Documentation/devicetree/bindings/interconnect/qcom,sm6125.yaml
+new file mode 100644
+index 000000000..9ccfd8187
+--- /dev/null
++++ b/Documentation/devicetree/bindings/interconnect/qcom,sm6125.yaml
+@@ -0,0 +1,101 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/interconnect/qcom,sm6125.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Qualcomm SM6125 Network-On-Chip interconnect
++
++maintainers:
++  - Christiaan <christiaan@baartse.nl>
++
++description: |
++  The Qualcomm SM6125 interconnect providers support adjusting the
++  bandwidth requirements between the various NoC fabrics.
++
++  See also: include/dt-bindings/interconnect/qcom,sm6125.h
++
++properties:
++  compatible:
++    enum:
++      - qcom,sm6125-bimc
++      - qcom,sm6125-cnoc
++      - qcom,sm6125-snoc
++
++  reg:
++    maxItems: 1
++
++# Child node's properties
++patternProperties:
++  '^interconnect-[a-z0-9]+$':
++    type: object
++    description:
++      The interconnect providers do not have a separate QoS register space,
++      but share parent's space.
++
++    $ref: qcom,rpm-common.yaml#
++
++    properties:
++      compatible:
++        enum:
++          - qcom,sm6125-clk-virt
++          - qcom,sm6125-mmrt-virt
++          - qcom,sm6125-mmnrt-virt
++
++    required:
++      - compatible
++
++    unevaluatedProperties: false
++
++required:
++  - compatible
++  - reg
++
++allOf:
++  - $ref: qcom,rpm-common.yaml#
++  - if:
++      properties:
++        compatible:
++          enum:
++            - qcom,sm6125-bimc
++            - qcom,sm6125-cnoc
++    then:
++      patternProperties:
++        '^interconnect-[a-z0-9]+$': false
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    snoc: interconnect@1880000 {
++        compatible = "qcom,sm6125-snoc";
++        reg = <0x01880000 0x60200>;
++        #interconnect-cells = <2>;
++
++        qup_virt: interconnect-clk {
++            compatible = "qcom,sm6125-clk-virt";
++            #interconnect-cells = <2>;
++        };
++
++        mmnrt_virt: interconnect-mmnrt {
++            compatible = "qcom,sm6125-mmnrt-virt";
++            #interconnect-cells = <2>;
++        };
++
++        mmrt_virt: interconnect-mmrt {
++            compatible = "qcom,sm6125-mmrt-virt";
++            #interconnect-cells = <2>;
++        };
++    };
++
++    cnoc: interconnect@1900000 {
++        compatible = "qcom,sm6125-cnoc";
++        reg = <0x01900000 0x8200>;
++        #interconnect-cells = <2>;
++    };
++
++    bimc: interconnect@4480000 {
++        compatible = "qcom,sm6125-bimc";
++        reg = <0x04480000 0x80000>;
++        #interconnect-cells = <2>;
++    };
+diff --git a/include/dt-bindings/interconnect/qcom,sm6125.h b/include/dt-bindings/interconnect/qcom,sm6125.h
+new file mode 100644
+index 000000000..b6b7095d3
+--- /dev/null
++++ b/include/dt-bindings/interconnect/qcom,sm6125.h
+@@ -0,0 +1,102 @@
++/* SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause */
++/*
++ * Qualcomm SM6125 interconnect IDs
++ */
++
++#ifndef __DT_BINDINGS_INTERCONNECT_QCOM_SM6125_H
++#define __DT_BINDINGS_INTERCONNECT_QCOM_SM6125_H
++
++/* BIMC */
++#define MASTER_AMPSS_M0				0
++#define MASTER_SNOC_BIMC_RT			1
++#define MASTER_SNOC_BIMC_NRT			2
++#define SNOC_BIMC_MAS				3
++#define MASTER_GRAPHICS_3D			4
++#define MASTER_TCU_0				5
++#define SLAVE_EBI_CH0				6
++#define BIMC_SNOC_SLV				7
++
++/* CNOC */
++#define SNOC_CNOC_MAS				0
++#define SLAVE_BIMC_CFG				1
++#define SLAVE_CAMERA_NRT_THROTTLE_CFG		2
++#define SLAVE_CAMERA_RT_THROTTLE_CFG		3
++#define SLAVE_CAMERA_CFG			4
++#define SLAVE_CDSP_THROTTLE_CFG			5
++#define SLAVE_CLK_CTL				6
++#define SLAVE_CRYPTO_0_CFG			7
++#define SLAVE_DISPLAY_THROTTLE_CFG		8
++#define SLAVE_GPU_CFG				9
++#define SLAVE_IMEM_CFG				10
++#define SLAVE_IPA_CFG				11
++#define SLAVE_LPASS				12
++#define SLAVE_MESSAGE_RAM			13
++#define SLAVE_PDM				14
++#define SLAVE_PIMEM_CFG				15
++#define SLAVE_PMIC_ARB				16
++#define SLAVE_PRNG				17
++#define SLAVE_QDSS_CFG				18
++#define SLAVE_QM_CFG				19
++#define SLAVE_QM_MPU_CFG			20
++#define SLAVE_QUP_0				21
++#define SLAVE_QUP_1				22
++#define SLAVE_SDCC_1				23
++#define SLAVE_SDCC_2				24
++#define SLAVE_SNOC_CFG				25
++#define SLAVE_TCSR				26
++#define SLAVE_TLMM_EAST				27
++#define SLAVE_TLMM_SOUTH			28
++#define SLAVE_TLMM_WEST				29
++#define SLAVE_UFS_MEM_CFG			30
++#define SLAVE_USB3				31
++#define SLAVE_VENUS_CFG				32
++#define SLAVE_VENUS_THROTTLE_CFG		33
++#define SLAVE_VSENSE_CTRL_CFG			34
++#define SLAVE_SERVICE_CNOC			35
++
++/* SNOC */
++#define MASTER_CRYPTO_CORE0			0
++#define MASTER_SNOC_CFG				1
++#define MASTER_ANOC_SNOC			2
++#define BIMC_SNOC_MAS				3
++#define MASTER_PIMEM				4
++#define MASTER_QDSS_BAM				5
++#define MASTER_QUP_0				6
++#define MASTER_QUP_1				7
++#define MASTER_SPDM				8
++#define MASTER_IPA				9
++#define MASTER_QDSS_DAP				10
++#define MASTER_QDSS_ETR				11
++#define MASTER_SDCC_1				12
++#define MASTER_SDCC_2				13
++#define MASTER_UFS_MEM				14
++#define MASTER_USB3				15
++#define SLAVE_APPSS				16
++#define SNOC_CNOC_SLV				17
++#define SLAVE_OCIMEM				18
++#define SLAVE_PIMEM				19
++#define SNOC_BIMC_SLV				20
++#define SLAVE_SERVICE_SNOC			21
++#define SLAVE_QDSS_STM				22
++#define SLAVE_TCU				23
++#define SLAVE_ANOC_SNOC				24
++
++/* CLK Virtual */
++#define MASTER_QUP_CORE_0			0
++#define MASTER_QUP_CORE_1			1
++#define SLAVE_QUP_CORE_0			2
++#define SLAVE_QUP_CORE_1			3
++
++/* MMRT Virtual */
++#define MASTER_MDP_PORT0			0
++#define MASTER_VFE0				1
++#define SLAVE_SNOC_BIMC_RT			2
++
++/* MMNRT Virtual */
++#define MASTER_CPP				0
++#define MASTER_JPEG				1
++#define MASTER_VIDEO_P0				2
++#define MASTER_VIDEO_PROC			3
++#define SLAVE_SNOC_BIMC_NRT			4
++
++#endif
+-- 
+2.53.0
+

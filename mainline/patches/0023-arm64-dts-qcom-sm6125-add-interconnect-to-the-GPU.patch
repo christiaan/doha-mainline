@@ -1,0 +1,79 @@
+From 4c5edb71853392c450f63b4c6696ea54cb86d8cb Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:44:39 +0000
+Subject: [PATCH 23/25] arm64: dts: qcom: sm6125: add interconnect to the GPU
+
+Give the Adreno 610 its path to DDR and a peak bandwidth per OPP, so
+DDR is scaled with the GPU clock. The values are the vendor "grp3d"
+bus table entries that trinket-gpu.dtsi assigns to each power level
+(qcom,bus-freq): 320 MHz gets the 681 MHz DDR level, 465 MHz 768 MHz,
+600 MHz 1017 MHz, 745 MHz 1353 MHz, 820 MHz 1555 MHz, and 900 and
+950 MHz the 1804 MHz level.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index f7dd129a4..6bc945197 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -1621,6 +1621,10 @@ gpu: gpu@5900000 {
+ 				      "gmu",
+ 				      "xo";
+ 
++			interconnects = <&bimc MASTER_GRAPHICS_3D RPM_ALWAYS_TAG
++					 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>;
++			interconnect-names = "gfx-mem";
++
+ 			interrupts = <GIC_SPI 177 IRQ_TYPE_LEVEL_HIGH>;
+ 
+ 			iommus = <&adreno_smmu 0 1>;
+@@ -1642,36 +1646,43 @@ gpu_opp_table: opp-table {
+ 				opp-320000000 {
+ 					opp-hz = /bits/ 64 <320000000>;
+ 					required-opps = <&rpmpd_opp_low_svs>;
++					opp-peak-kBps = <5448000>;
+ 				};
+ 
+ 				opp-465000000 {
+ 					opp-hz = /bits/ 64 <465000000>;
+ 					required-opps = <&rpmpd_opp_svs>;
++					opp-peak-kBps = <6144000>;
+ 				};
+ 
+ 				opp-600000000 {
+ 					opp-hz = /bits/ 64 <600000000>;
+ 					required-opps = <&rpmpd_opp_svs_plus>;
++					opp-peak-kBps = <8136000>;
+ 				};
+ 
+ 				opp-745000000 {
+ 					opp-hz = /bits/ 64 <745000000>;
+ 					required-opps = <&rpmpd_opp_nom>;
++					opp-peak-kBps = <10824000>;
+ 				};
+ 
+ 				opp-820000000 {
+ 					opp-hz = /bits/ 64 <820000000>;
+ 					required-opps = <&rpmpd_opp_nom_plus>;
++					opp-peak-kBps = <12440000>;
+ 				};
+ 
+ 				opp-900000000 {
+ 					opp-hz = /bits/ 64 <900000000>;
+ 					required-opps = <&rpmpd_opp_turbo>;
++					opp-peak-kBps = <14432000>;
+ 				};
+ 
+ 				opp-950000000 {
+ 					opp-hz = /bits/ 64 <950000000>;
+ 					required-opps = <&rpmpd_opp_turbo_no_cpr>;
++					opp-peak-kBps = <14432000>;
+ 				};
+ 			};
+ 		};
+-- 
+2.53.0
+

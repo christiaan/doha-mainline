@@ -1,0 +1,49 @@
+freedreno/drm/msm: don't read a modifier from empty BO metadata
+
+Backport of upstream Mesa main's msm_common_get_metadata() behaviour
+to 26.1 (doha_android#180). MSM_INFO_GET_METADATA on a buffer that
+nobody set metadata on succeeds and copies 0 bytes, and
+msm_bo_get_metadata() returned 0 without looking at the length. So
+fd6_layout_resource_for_handle() took uninitialised stack bytes for
+the modifier of every imported buffer that came without one (minigbm
+buffers through the fallback gralloc), hit the default case and failed
+the import: SurfaceFlinger aborted in RenderEngine with "Failed to
+create a valid texture" and bootanimation logged "failed to create DRI
+image from FD".
+
+--- a/src/freedreno/drm/msm/msm_bo.c
++++ b/src/freedreno/drm/msm/msm_bo.c
+@@ -138,6 +138,11 @@
+ static int
+ msm_bo_get_metadata(struct fd_bo *bo, void *metadata, uint32_t metadata_size)
+ {
++   /* Zero the caller's buffer: bytes the kernel does not fill (no metadata
++    * was ever set on this BO) must not be read as a modifier.
++    */
++   memset(metadata, 0, metadata_size);
++
+    struct drm_msm_gem_info req = {
+       .handle = bo->handle,
+       .info = MSM_INFO_GET_METADATA,
+@@ -145,13 +150,19 @@
+       .len = metadata_size,
+    };
+ 
+-   int ret = drmCommandWrite(bo->dev->fd, DRM_MSM_GEM_INFO, &req, sizeof(req));
++   /* WriteRead, so that req.len (the stored metadata's length) comes back */
++   int ret = drmCommandWriteRead(bo->dev->fd, DRM_MSM_GEM_INFO, &req, sizeof(req));
+    if (ret) {
+       mesa_logw_once("Failed to get BO metadata with DRM_MSM_GEM_INFO: %d",
+                      ret);
++      return ret;
+    }
+ 
+-   return ret;
++   /* No (or short) metadata stored: let the caller use its defaults */
++   if (req.len < metadata_size)
++      return -ENODATA;
++
++   return 0;
+ }
+ 
+ static const struct fd_bo_funcs funcs = {

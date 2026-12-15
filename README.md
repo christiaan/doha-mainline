@@ -1,0 +1,137 @@
+# doha-mainline
+
+Work in progress: a **mainline Linux kernel** with **Android 17 (LineageOS 24.0)
+and open HALs** on the Motorola Moto G8 Plus (codename `doha`, SM6125 /
+"trinket", XT2019-1/-2).
+
+This is a private snapshot of the `mainline/` and `docs/mainline/` folders of
+the development repo. The development repo and its issue tracker are not
+public, so ticket numbers like `#225` in the docs refer to issues you can't
+open; the docs themselves carry what was found. Serial numbers in the docs
+are replaced by `<test-unit>` (XT2019-1, Tianma FT8719 panel with FocalTech
+touch, FPC fingerprint) and `<himax-unit>` (Dongshan HX83112A panel with Himax
+touch).
+
+## Where things stand (2026-12-15)
+
+Reached, on the Tianma/FocalTech unit:
+
+- Kernel: mainline with 81 of our patches (`mainline/patches/`): SM6125
+  interconnect, DSI panels, SPI touch (FocalTech and Himax), PMI632 charger,
+  remoteprocs (ADSP, CDSP, modem), Wi-Fi fixes, and more.
+- Android boots to the home screen: SurfaceFlinger on drm_hwcomposer, Mesa
+  freedreno on the Adreno 610, touch and keys, Bluetooth, Wi-Fi, the modem,
+  speaker playback, USB adb/MTP, and the sensors over the ADSP (accelerometer,
+  light, proximity, ...).
+
+Open (rough order of the work):
+
+- Calls (voice audio on the ADSP, QMI Voice), SMS, mobile data
+- Microphones, earpiece, headset jack (WCD937x)
+- Battery fuel gauge (PMI632 QG), thermal, suspend and battery drain
+- GNSS, NFC, haptics (AW8695), notification LED, camera flash
+- Fingerprint and hardware KeyMint (needs the TrustZone path)
+- Camera and video codecs (later)
+- **HX83112A (Himax) panel and touch: written, but never tested on Android**,
+  because our only Himax phone is someone's daily phone
+- SELinux enforcing, packaging/OTA
+
+Start with:
+
+- `docs/mainline/ANDROID-USERSPACE.md`: the Android side, milestone by
+  milestone (section 9 has the milestone table, sections 12 onward the
+  results)
+- `docs/mainline/SM6125-STATUS.md`: kernel subsystem status
+- `docs/mainline/FIRST-BOOT.md`: how the kernel and boot image are built
+- one doc per subsystem: `TOUCH.md`, `PANEL-SELECT.md`, `AUDIO.md`,
+  `MODEM.md`, `WIFI.md`, `SENSORS.md`, `PMI632-CHARGER.md`, ...
+
+## How you can help
+
+### 1. Tell us which variant you have
+
+doha shipped with different panels, touch controllers and fingerprint
+sensors. On your phone's current ROM, with adb:
+
+```
+adb shell getprop ro.boot.hardware.sku
+adb shell getprop ro.boot.radio
+adb shell cat /proc/cmdline | tr ' ' '\n' | grep -i -E 'panel|mdss'
+adb shell getevent -p | grep -A1 -i name
+adb shell ls /dev | grep -i -E 'fpc|goodix|fingerprint'
+```
+
+Or from fastboot: `fastboot getvar all 2>&1 | grep -i -E 'sku|hw|carrier'`.
+
+A Himax (HX83112A, "dsi_hx83112a_ds_video") unit is the most valuable,
+because that path has never run on Android.
+
+### 2. Review and research
+
+Useful without touching the phone:
+
+- read the patches in `mainline/patches/` against upstream Linux and point
+  out bugs or upstream work we missed
+- the open items above: find existing upstream or postmarketOS work for
+  SM6125/SM6115 (voice on q6voice, PMI632 QG gauge, WCD937x on SM6125, AW8695
+  haptics, NQ-NCI NFC)
+
+### 3. Test on the phone
+
+There are no prebuilt test images, and there won't be while the images
+carry Qualcomm/Motorola firmware: that firmware isn't ours to share. Phone
+tests have to wait until the image loads the firmware from the phone's own
+partitions (as stock Android does), or until you build it yourself with
+`mainline/firmware/extract.sh` on your own phone. For reference, a mainline test run currently **erases userdata and
+flashes the B slot's system and vendor**, then `fastboot boot`s the mainline
+kernel; the active slot stays A, so a plain reboot returns to your installed
+ROM (whose data is gone). Only do this on a phone whose data you don't need.
+
+### Using an AI assistant (Gemini etc.)
+
+The docs are plain markdown and were written to be self-contained: upload
+`docs/mainline/ANDROID-USERSPACE.md` plus the subsystem doc for the area you
+look at, and the relevant patches. Statements marked **guess** were not
+verified; everything else was checked on hardware or in source. Please say
+in a report what was tested on the phone and what came from the assistant.
+
+## Reporting back
+
+Open an issue in this repo with: your variant (step 1), what you did, and the
+logs as attachments (`dmesg`, `adb logcat -b all -d`, `/sys/fs/pstore/*`
+after a failed boot).
+
+## Layout
+
+- `mainline/patches/`: kernel patches, applied on top of Linux (see
+  `mainline/build.sh`)
+- `mainline/config-*.fragment`, `cmdline-doha.txt`: kernel config and
+  command line
+- `mainline/initramfs/`: the small initramfs used for kernel-only test boots
+- `mainline/firmware/`: scripts that extract the firmware from your own
+  phone's partitions (no firmware is in this repo)
+- `mainline/android/`: the Android product (`device/`), patches to AOSP
+  projects, Mesa build, the modem and sensor services, and the test scripts
+- `mainline/userspace/pins.txt`: pinned userspace sources;
+  `qcom-open-daemons` (clean-room radio, GNSS, sensors and other
+  services) is at github.com/christiaan/qcom-open-daemons, pinned commit
+  on its `combo-1214` branch
+
+Build scripts assume our build host's layout (`~/android/...`, containers);
+expect to adapt paths.
+
+## License
+
+- Kernel patches (`mainline/patches/`), kernel config fragments and the
+  initramfs (`mainline/initramfs/`): GPL-2.0, like the Linux kernel
+  (`LICENSES/GPL-2.0.txt`). Individual patches keep the license stated in
+  the files they touch.
+- The Android product, AOSP patches, services and scripts under
+  `mainline/android/`, `mainline/firmware/` and `mainline/userspace/`, and
+  the other scripts: Apache-2.0, like AOSP (`LICENSES/Apache-2.0.txt`).
+  Patches to AOSP or other projects keep that project's license.
+- Documentation (`docs/`, this README): CC-BY-4.0
+  (`LICENSES/CC-BY-4.0.txt`).
+
+No firmware is included; it stays under its owners' terms and is extracted
+from your own phone.

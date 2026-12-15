@@ -1,0 +1,61 @@
+From 24a7714332ee68785698ac8fb2e0b88ac3b01db2 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 14:23:44 +0000
+Subject: [PATCH 56/57] arm64: dts: qcom: pmi632: add the battery thermistor
+ channel and the charger
+
+The battery thermistor (ADC5_BAT_THERM_100K_PU, ratiometric with the
+internal 100k pull-up, as downstream) was the one battery channel
+pmi632.dtsi lacked; the charger and any fuel gauge need it for their
+temperature limits. Add it, and a disabled node for the SMB5 charger
+at 0x1000 with the five ADC channels it reads.
+
+For the Motorola Moto G8 Plus (doha) out-of-tree work, doha_android #153
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/pmi632.dtsi | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/pmi632.dtsi b/arch/arm64/boot/dts/qcom/pmi632.dtsi
+index b0ed35094..65114c216 100644
+--- a/arch/arm64/boot/dts/qcom/pmi632.dtsi
++++ b/arch/arm64/boot/dts/qcom/pmi632.dtsi
+@@ -44,6 +44,19 @@ pmic@2 {
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;
+ 
++		pmi632_charger: charger@1000 {
++			compatible = "qcom,pmi632-charger";
++			reg = <0x1000>;
++			io-channels = <&pmi632_adc ADC5_BAT_THERM_100K_PU>,
++				      <&pmi632_adc ADC5_VBAT_SNS>,
++				      <&pmi632_adc ADC5_USB_IN_V_16>,
++				      <&pmi632_adc ADC5_USB_IN_I>,
++				      <&pmi632_adc ADC5_CHG_TEMP>;
++			io-channel-names = "bat_therm", "vbat", "usbin_v",
++					   "usbin_i", "chg_temp";
++			status = "disabled";
++		};
++
+ 		pmi632_vbus: usb-vbus-regulator@1100 {
+ 			compatible = "qcom,pmi632-vbus-reg", "qcom,pm8150b-vbus-reg";
+ 			reg = <0x1100>;
+@@ -124,6 +137,14 @@ channel@9 {
+ 				label = "chg_temp";
+ 			};
+ 
++			channel@4a {
++				reg = <ADC5_BAT_THERM_100K_PU>;
++				qcom,hw-settle-time = <200>;
++				qcom,pre-scaling = <1 1>;
++				qcom,ratiometric;
++				label = "bat_therm";
++			};
++
+ 			channel@4b {
+ 				reg = <ADC5_BAT_ID_100K_PU>;
+ 				qcom,hw-settle-time = <200>;
+-- 
+2.53.0
+

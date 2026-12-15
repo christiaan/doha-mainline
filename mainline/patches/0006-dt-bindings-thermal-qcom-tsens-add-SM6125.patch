@@ -1,0 +1,29 @@
+From 007b0115d7c6dcfdda0084a40314283cf0179c23 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:17:14 +0000
+Subject: [PATCH 06/15] dt-bindings: thermal: qcom-tsens: add SM6125
+
+SM6125 has a TSENS v2 block with 16 sensors at the same addresses and
+interrupts as SM6115 (downstream trinket.dtsi: SROT 0x4410000,
+TM 0x4411000, uplow SPI 275, critical SPI 190). Document its compatible.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Documentation/devicetree/bindings/thermal/qcom-tsens.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/thermal/qcom-tsens.yaml b/Documentation/devicetree/bindings/thermal/qcom-tsens.yaml
+index c78074fbc..f585a40c0 100644
+--- a/Documentation/devicetree/bindings/thermal/qcom-tsens.yaml
++++ b/Documentation/devicetree/bindings/thermal/qcom-tsens.yaml
+@@ -80,6 +80,7 @@ properties:
+               - qcom,sdm845-tsens
+               - qcom,shikra-tsens
+               - qcom,sm6115-tsens
++              - qcom,sm6125-tsens
+               - qcom,sm6350-tsens
+               - qcom,sm6375-tsens
+               - qcom,sm8150-tsens
+-- 
+2.53.0
+

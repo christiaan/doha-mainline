@@ -1,0 +1,196 @@
+From d8252343797a52af8961ed1dbb22a63f05ecd10f Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 11 Dec 2026 16:40:43 +0000
+Subject: [PATCH] wifi: ath10k: start WCN3990 station vdevs after the BSS peer
+
+On the Moto G8 Plus (doha, SM6125) the WCN3950 firmware
+(WLAN.HL.3.0.2-00467) rejects every station vdev start with status -1
+("vdev-start-response reports status error: -1"), in every phymode from
+11g/11a to VHT80, so mac80211 never sends an authentication frame and
+connecting fails ("SME: Authentication request to the driver failed").
+AP and monitor vdevs start fine on the same firmware.
+
+mac80211 assigns a station's channel context, which makes ath10k start
+the vdev, before it adds the BSS station, which makes ath10k create the
+peer. qcacld, the vendor driver for this firmware, does it the other
+way round: lim_process_mlm_post_join_suspend_link() creates the BSS peer
+(wma_add_bss_peer_sta()) and only then sends the vdev start. With the
+same order in ath10k the firmware accepts the start and the station
+authenticates, associates and passes traffic, on 2.4 GHz (HT20) and on
+5 GHz (VHT80).
+
+Add hw_params.start_sta_vdev_after_peer, set for WCN3990: assigning a
+station's channel context only marks the vdev start as pending, and
+ath10k_sta_state() starts it right after the BSS peer has been created
+(TDLS peers excluded). A context unassigned while the start is pending
+has nothing to stop. ath11k does the same for its HL-family chips
+(hw_params.vdev_start_delay).
+
+Only tested with doha's firmware; the flag covers the whole WCN3990
+family because qcacld uses this order with all of it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/core.c |  1 +
+ drivers/net/wireless/ath/ath10k/core.h |  2 +
+ drivers/net/wireless/ath/ath10k/hw.h   |  5 ++
+ drivers/net/wireless/ath/ath10k/mac.c  | 77 +++++++++++++++++++++++++-
+ 4 files changed, 84 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/ath/ath10k/core.c b/drivers/net/wireless/ath/ath10k/core.c
+index 7c2939cbd..0748fa08d 100644
+--- a/drivers/net/wireless/ath/ath10k/core.c
++++ b/drivers/net/wireless/ath/ath10k/core.c
+@@ -746,6 +746,7 @@ static const struct ath10k_hw_params ath10k_hw_params_list[] = {
+ 		.use_fw_tx_credits = false,
+ 		.delay_unmap_buffer = true,
+ 		.mcast_frame_registration = false,
++		.start_sta_vdev_after_peer = true,
+ 	},
+ };
+ 
+diff --git a/drivers/net/wireless/ath/ath10k/core.h b/drivers/net/wireless/ath/ath10k/core.h
+index dfee43261..78010788e 100644
+--- a/drivers/net/wireless/ath/ath10k/core.h
++++ b/drivers/net/wireless/ath/ath10k/core.h
+@@ -591,6 +591,8 @@ struct ath10k_vif {
+ 	struct ieee80211_vif *vif;
+ 
+ 	bool is_started;
++	/* station vdev waits for its BSS peer (start_sta_vdev_after_peer) */
++	bool start_pending;
+ 	bool is_up;
+ 	bool spectral_enabled;
+ 	bool ps;
+diff --git a/drivers/net/wireless/ath/ath10k/hw.h b/drivers/net/wireless/ath/ath10k/hw.h
+index cd468b24b..783b89171 100644
+--- a/drivers/net/wireless/ath/ath10k/hw.h
++++ b/drivers/net/wireless/ath/ath10k/hw.h
+@@ -638,6 +638,11 @@ struct ath10k_hw_params {
+ 
+ 	/* The hardware support multicast frame registrations */
+ 	bool mcast_frame_registration;
++
++	/* The firmware refuses to start a station vdev before the peer of
++	 * its BSS exists, as qcacld creates it first
++	 */
++	bool start_sta_vdev_after_peer;
+ };
+ 
+ struct htt_resp;
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+index 8e604697d..a18ad066d 100644
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -7490,6 +7490,53 @@ static void ath10k_mac_vif_stations_tid_conf(void *data,
+ 	ieee80211_queue_work(iter_data->ar->hw, &arsta->tid_config_wk);
+ }
+ 
++/* Start a station vdev whose start ath10k_mac_op_assign_vif_chanctx()
++ * held back until the BSS peer was created (start_sta_vdev_after_peer).
++ */
++static int ath10k_mac_vif_start_pending(struct ath10k_vif *arvif)
++{
++	struct ath10k *ar = arvif->ar;
++	struct cfg80211_chan_def def;
++	int ret;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	ret = ath10k_mac_vif_chan(arvif->vif, &def);
++	if (ret)
++		return ret;
++
++	ret = ath10k_vdev_start(arvif, &def);
++	if (ret) {
++		ath10k_warn(ar, "failed to start vdev %i addr %pM on freq %d: %d\n",
++			    arvif->vdev_id, arvif->vif->addr,
++			    def.chan->center_freq, ret);
++		return ret;
++	}
++
++	arvif->start_pending = false;
++	arvif->is_started = true;
++
++	ret = ath10k_mac_vif_setup_ps(arvif);
++	if (ret) {
++		ath10k_warn(ar, "failed to update vdev %i ps: %d\n",
++			    arvif->vdev_id, ret);
++		ath10k_vdev_stop(arvif);
++		arvif->is_started = false;
++		arvif->start_pending = true;
++		ath10k_mac_vif_setup_ps(arvif);
++		return ret;
++	}
++
++	if (ath10k_mac_can_set_cts_prot(arvif)) {
++		ret = ath10k_mac_set_cts_prot(arvif);
++		if (ret)
++			ath10k_warn(ar, "failed to set cts protection for vdev %d: %d\n",
++				    arvif->vdev_id, ret);
++	}
++
++	return 0;
++}
++
+ static int ath10k_sta_state(struct ieee80211_hw *hw,
+ 			    struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta,
+@@ -7596,6 +7643,16 @@ static int ath10k_sta_state(struct ieee80211_hw *hw,
+ 
+ 		spin_unlock_bh(&ar->data_lock);
+ 
++		if (arvif->start_pending && !sta->tdls) {
++			ret = ath10k_mac_vif_start_pending(arvif);
++			if (ret) {
++				ath10k_peer_delete(ar, arvif->vdev_id, sta->addr);
++				ath10k_mac_dec_num_stations(arvif, sta);
++				kfree(arsta->tx_stats);
++				goto exit;
++			}
++		}
++
+ 		if (!sta->tdls)
+ 			goto exit;
+ 
+@@ -8996,11 +9053,22 @@ ath10k_mac_op_assign_vif_chanctx(struct ieee80211_hw *hw,
+ 		   "mac chanctx assign ptr %p vdev_id %i\n",
+ 		   ctx, arvif->vdev_id);
+ 
+-	if (WARN_ON(arvif->is_started)) {
++	if (WARN_ON(arvif->is_started || arvif->start_pending)) {
+ 		mutex_unlock(&ar->conf_mutex);
+ 		return -EBUSY;
+ 	}
+ 
++	/* mac80211 assigns a station's channel before it adds the BSS
++	 * peer; firmware that wants the peer first gets the vdev start
++	 * from ath10k_sta_state() instead.
++	 */
++	if (ar->hw_params.start_sta_vdev_after_peer &&
++	    vif->type == NL80211_IFTYPE_STATION) {
++		arvif->start_pending = true;
++		mutex_unlock(&ar->conf_mutex);
++		return 0;
++	}
++
+ 	ret = ath10k_vdev_start(arvif, &ctx->def);
+ 	if (ret) {
+ 		ath10k_warn(ar, "failed to start vdev %i addr %pM on freq %d: %d\n",
+@@ -9076,6 +9144,13 @@ ath10k_mac_op_unassign_vif_chanctx(struct ieee80211_hw *hw,
+ 		   "mac chanctx unassign ptr %p vdev_id %i\n",
+ 		   ctx, arvif->vdev_id);
+ 
++	if (arvif->start_pending) {
++		/* the BSS peer never came, so the vdev never started */
++		arvif->start_pending = false;
++		mutex_unlock(&ar->conf_mutex);
++		return;
++	}
++
+ 	WARN_ON(!arvif->is_started);
+ 
+ 	if (vif->type == NL80211_IFTYPE_MONITOR) {
+-- 
+2.53.0
+

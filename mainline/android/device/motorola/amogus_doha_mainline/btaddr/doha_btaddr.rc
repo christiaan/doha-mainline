@@ -1,0 +1,15 @@
+# doha on a mainline kernel (doha_android#182): hci0 is unconfigured until
+# it has a BD address, and the generic Bluetooth HAL only sees configured
+# controllers. Run once, early; the HAL re-reads the controller list every
+# 500 ms, so the order doesn't matter beyond that. user bluetooth with
+# NET_ADMIN: the mgmt socket only accepts SET_PUBLIC_ADDRESS from a
+# process with that capability.
+service doha_btaddr /vendor/bin/doha_btaddr
+    user bluetooth
+    group bluetooth
+    capabilities NET_ADMIN
+    oneshot
+    disabled
+
+on early-boot
+    start doha_btaddr

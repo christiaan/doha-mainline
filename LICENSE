@@ -1,0 +1,6 @@
+This repository holds work under several licenses; see "License" in
+README.md for which applies where. Full texts are in LICENSES/:
+
+  GPL-2.0     LICENSES/GPL-2.0.txt     kernel patches, config, initramfs
+  Apache-2.0  LICENSES/Apache-2.0.txt  Android product, services, scripts
+  CC-BY-4.0   LICENSES/CC-BY-4.0.txt   documentation

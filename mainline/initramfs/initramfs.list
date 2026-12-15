@@ -1,0 +1,7 @@
+# gen_init_cpio list for doha's first-boot initramfs (mainline/build.sh)
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+dir /proc 0755 0 0
+dir /sys 0755 0 0
+dir /config 0755 0 0
+file /init @INIT@ 0755 0 0

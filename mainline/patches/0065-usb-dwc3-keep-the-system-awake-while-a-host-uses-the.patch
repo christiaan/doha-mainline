@@ -1,0 +1,341 @@
+From 19912f492aea16ada2e26d6819a674bc9e27be45 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 13 Dec 2026 15:51:58 +0000
+Subject: [PATCH] usb: dwc3: keep the system awake while a host uses the device
+ link
+
+A device-mode link doesn't survive system suspend: dwc3_gadget_suspend()
+soft-disconnects, and the host has to enumerate the device again after
+resume. On Android, which suspends as soon as no wakelock is held, that
+means the system goes back to sleep 0.1-6 s after each resume, often
+while the host is still enumerating, and USB is gone for good while the
+cable stays in (Moto G8 Plus, SM6125, dwc3-qcom-legacy with the PMI632
+type-C port as role source: the host logs -71 / "device not accepting
+address"). Vendor kernels avoid this in their glue: Qualcomm's dwc3-msm
+holds a wakeup source whenever the controller is out of low power mode
+in peripheral mode with VBUS present, i.e. until the host suspends the
+bus or the cable is pulled.
+
+Do the same in the core, with the information mainline has: the role
+switch tells when a host's VBUS is there (USB_ROLE_DEVICE from a type-C
+port, which only attaches as a sink with VBUS present), and the gadget
+events tell whether a host is actually using the link.
+
+- Hold a "dwc3-link" wakeup source from bus reset (and from bus resume)
+  until disconnect, U3/L2 bus suspend (the host suspended the port, or
+  the cable was pulled while VBUS is overridden in the glue), or a role
+  change away from device. A charger without data lines never resets
+  the bus, so it doesn't keep the system awake.
+- While the role is device, give the host 5 s to enumerate after the
+  role switch, after a system resume (the gadget soft-connects again)
+  and after a pullup change, so a fresh enumeration isn't cut short by
+  an immediate suspend.
+
+- With USB_ROLE_NONE the controller stays in device mode with VBUS
+  overridden, so a host can reset and address the gadget before the
+  type-C driver reports the device role: on a plug-in that wakes the
+  system from s2idle the host had the gadget configured 2.4 s after
+  resume, the bus reset was skipped (role still NONE), and the system
+  suspended again when the 5 s grace from the later role switch ran out.
+  Remember that a host addressed or resumed the link since the source
+  was last released, take the source at SetAddress too, and take it
+  when the role becomes device if a host was seen. Only a host sends
+  SetAddress; a late reset event after an unplug, or a wall charger
+  attached next, doesn't count.
+
+The wakeup source is only registered with a role switch, so platforms
+without one keep their current behaviour.
+
+The source is held while a host has the gadget configured, so a forced
+"echo mem > /sys/power/state" with the cable in aborts with a pending
+wakeup (intended). The policy helpers in core.h are local to this tree,
+not an upstream proposal.
+
+Link: Forgejo christiaan/doha_android#195
+Link: Forgejo christiaan/doha_android#244
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/usb/dwc3/core.h   | 59 +++++++++++++++++++++++++++++++++++++++
+ drivers/usb/dwc3/drd.c    | 37 +++++++++++++++++++++++-
+ drivers/usb/dwc3/ep0.c    | 11 ++++++--
+ drivers/usb/dwc3/gadget.c | 24 ++++++++++++++++
+ 4 files changed, 128 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/usb/dwc3/core.h b/drivers/usb/dwc3/core.h
+index 267c922ca..9f234cdee 100644
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -32,6 +32,7 @@
+ #include <linux/phy/phy.h>
+ 
+ #include <linux/power_supply.h>
++#include <linux/pm_wakeup.h>
+ 
+ /*
+  * DWC3 Multiport controllers support up to 15 High-Speed PHYs
+@@ -1067,6 +1068,13 @@ struct dwc3_glue_ops {
+  * @role_sw: usb_role_switch handle
+  * @role_switch_default_mode: default operation mode of controller while
+  *			usb role is USB_ROLE_NONE.
++ * @role_sw_role: last role set through the role switch
++ * @link_ws: wakeup source held while a host is using the device link
++ * @link_ws_held: @link_ws is held (not just a timed event); protected by
++ *		  @lock
++ * @link_host_seen: a host addressed or resumed the link since @link_ws was
++ *		    last released, maybe before the role switch to device;
++ *		    protected by @lock
+  * @usb_psy: pointer to power supply interface.
+  * @usb_psy_name: name of the USB power supply
+  * @psy_nb: power supply notifier block
+@@ -1267,6 +1275,10 @@ struct dwc3 {
+ 	enum usb_phy_interface	hsphy_mode;
+ 	struct usb_role_switch	*role_sw;
+ 	enum usb_dr_mode	role_switch_default_mode;
++	enum usb_role		role_sw_role;
++	struct wakeup_source	*link_ws;
++	bool			link_ws_held;
++	bool			link_host_seen;
+ 
+ 	struct power_supply	*usb_psy;
+ 	const char		*usb_psy_name;
+@@ -1663,6 +1675,53 @@ void dwc3_event_buffers_cleanup(struct dwc3 *dwc);
+ int dwc3_core_soft_reset(struct dwc3 *dwc);
+ void dwc3_enable_susphy(struct dwc3 *dwc, bool enable);
+ 
++/*
++ * Keep the system awake while a USB host uses the device link, as a
++ * device-mode link can't survive system suspend: dwc3_gadget_suspend()
++ * soft-disconnects, and the host has to enumerate the device again after
++ * resume. If userspace suspends again right away, the host never gets
++ * the time to do that and the link is lost for good while the cable
++ * stays in. Held from bus reset or SetAddress (or from the role switch
++ * to device, if the host addressed the link before it) until disconnect, bus suspend (the
++ * host suspended the port or the cable was pulled) or a role change away
++ * from device. Callers hold dwc->lock.
++ */
++#define DWC3_LINK_WAKE_GRACE_MS	5000
++
++static inline void dwc3_link_stay_awake(struct dwc3 *dwc)
++{
++	if (!dwc->link_ws || dwc->link_ws_held)
++		return;
++	/* A late event after a switch away from device mustn't re-take it */
++	if (dwc->role_sw_role != USB_ROLE_DEVICE)
++		return;
++	__pm_stay_awake(dwc->link_ws);
++	dwc->link_ws_held = true;
++}
++
++static inline void dwc3_link_relax(struct dwc3 *dwc)
++{
++	if (!dwc->link_ws)
++		return;
++	__pm_relax(dwc->link_ws);
++	dwc->link_ws_held = false;
++	dwc->link_host_seen = false;
++}
++
++/*
++ * Give a host DWC3_LINK_WAKE_GRACE_MS to (re)enumerate the device, e.g.
++ * after the cable was plugged in or the system resumed with it in.
++ * Doesn't shorten a held wakeup source.
++ */
++static inline void dwc3_link_wake_grace(struct dwc3 *dwc)
++{
++	if (!dwc->link_ws || dwc->link_ws_held)
++		return;
++	if (dwc->role_sw_role != USB_ROLE_DEVICE)
++		return;
++	__pm_wakeup_event(dwc->link_ws, DWC3_LINK_WAKE_GRACE_MS);
++}
++
+ static inline void dwc3_pre_set_role(struct dwc3 *dwc, enum usb_role role)
+ {
+ 	if (dwc->glue_ops && dwc->glue_ops->pre_set_role)
+diff --git a/drivers/usb/dwc3/drd.c b/drivers/usb/dwc3/drd.c
+index f3e37d383..1a344aa92 100644
+--- a/drivers/usb/dwc3/drd.c
++++ b/drivers/usb/dwc3/drd.c
+@@ -451,6 +451,7 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
+ 				    enum usb_role role)
+ {
+ 	struct dwc3 *dwc = usb_role_switch_get_drvdata(sw);
++	unsigned long flags;
+ 	u32 mode;
+ 
+ 	switch (role) {
+@@ -468,6 +469,28 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
+ 		break;
+ 	}
+ 
++	spin_lock_irqsave(&dwc->lock, flags);
++	dwc->role_sw_role = role;
++	if (role == USB_ROLE_DEVICE) {
++		/*
++		 * With USB_ROLE_NONE the controller stays in device mode with
++		 * VBUS overridden (role_switch_default_mode), so a host can
++		 * reset and enumerate the gadget before the type-C driver
++		 * reports the device role, e.g. on a plug-in that woke the
++		 * system. dwc3_link_stay_awake() skipped those events; take
++		 * it now if a host has addressed or resumed the link since it
++		 * was last released. Not dwc->connected or the gadget state:
++		 * with VBUS overridden they stay set after an unplug, and the
++		 * next attach can be a wall charger.
++		 */
++		if (dwc->link_host_seen)
++			dwc3_link_stay_awake(dwc);
++		dwc3_link_wake_grace(dwc);
++	} else {
++		dwc3_link_relax(dwc);
++	}
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
+ 	dwc3_pre_set_role(dwc, role);
+ 	dwc3_set_mode(dwc, mode);
+ 	return 0;
+@@ -520,9 +543,16 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
+ 	dwc3_role_switch.get = dwc3_usb_role_switch_get;
+ 	dwc3_role_switch.driver_data = dwc;
+ 	dwc3_role_switch.allow_userspace_control = true;
++
++	/* Only the role switch tells when VBUS from a host is present */
++	dwc->link_ws = wakeup_source_register(dwc->dev, "dwc3-link");
++
+ 	dwc->role_sw = usb_role_switch_register(dwc->dev, &dwc3_role_switch);
+-	if (IS_ERR(dwc->role_sw))
++	if (IS_ERR(dwc->role_sw)) {
++		wakeup_source_unregister(dwc->link_ws);
++		dwc->link_ws = NULL;
+ 		return PTR_ERR(dwc->role_sw);
++	}
+ 
+ 	if (dwc->dev->of_node) {
+ 		/* populate connector entry */
+@@ -531,6 +561,8 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
+ 		if (ret) {
+ 			usb_role_switch_unregister(dwc->role_sw);
+ 			dwc->role_sw = NULL;
++			wakeup_source_unregister(dwc->link_ws);
++			dwc->link_ws = NULL;
+ 			dev_err(dwc->dev, "DWC3 platform devices creation failed: %i\n", ret);
+ 			return ret;
+ 		}
+@@ -628,4 +660,7 @@ void dwc3_drd_exit(struct dwc3 *dwc)
+ 
+ 	if (dwc->otg_irq)
+ 		free_irq(dwc->otg_irq, dwc);
++
++	wakeup_source_unregister(dwc->link_ws);
++	dwc->link_ws = NULL;
+ }
+diff --git a/drivers/usb/dwc3/ep0.c b/drivers/usb/dwc3/ep0.c
+index cf5a47b71..c12a98087 100644
+--- a/drivers/usb/dwc3/ep0.c
++++ b/drivers/usb/dwc3/ep0.c
+@@ -626,9 +626,16 @@ static int dwc3_ep0_set_address(struct dwc3 *dwc, struct usb_ctrlrequest *ctrl)
+ 	reg |= DWC3_DCFG_DEVADDR(addr);
+ 	dwc3_writel(dwc, DWC3_DCFG, reg);
+ 
+-	if (addr)
++	if (addr) {
+ 		usb_gadget_set_state(dwc->gadget, USB_STATE_ADDRESS);
+-	else
++		/*
++		 * Only a host sends SetAddress, unlike a bus reset, which a
++		 * late event after an unplug or a charger can look like.
++		 * Also covers a role switch to device between reset and now.
++		 */
++		dwc->link_host_seen = true;
++		dwc3_link_stay_awake(dwc);
++	} else
+ 		usb_gadget_set_state(dwc->gadget, USB_STATE_DEFAULT);
+ 
+ 	return 0;
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+index c7d82a255..0ce86161f 100644
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -2766,6 +2766,7 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
+ 	}
+ 
+ 	dwc->connected = false;
++	dwc->link_host_seen = false;
+ 
+ 	/*
+ 	 * Attempt to end pending SETUP status phase, and not wait for the
+@@ -2850,12 +2851,23 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
+ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
+ {
+ 	struct dwc3		*dwc = gadget_to_dwc(g);
++	unsigned long		flags;
+ 	int			ret;
+ 
+ 	is_on = !!is_on;
+ 
+ 	dwc->softconnect = is_on;
+ 
++	/*
++	 * A pullup change (e.g. userspace rebinding the gadget) means the
++	 * host has to enumerate again; give it the time to.
++	 */
++	spin_lock_irqsave(&dwc->lock, flags);
++	dwc3_link_relax(dwc);
++	if (is_on)
++		dwc3_link_wake_grace(dwc);
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
+ 	/*
+ 	 * Avoid issuing a runtime resume if the device is already in the
+ 	 * suspended state during gadget disconnect.  DWC3 gadget was already
+@@ -4205,6 +4217,7 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
+ 	dwc3_gadget_dctl_write_safe(dwc, reg);
+ 
+ 	dwc->connected = false;
++	dwc3_link_relax(dwc);
+ 
+ 	dwc3_disconnect_gadget(dwc);
+ 
+@@ -4229,6 +4242,7 @@ static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
+ 	u32			reg;
+ 
+ 	dwc->suspended = false;
++	dwc3_link_stay_awake(dwc);
+ 
+ 	/* The controller is recovered. */
+ 	if (dwc->err_state == DWC3_ERR_NONE)
+@@ -4455,6 +4469,8 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
+ static void dwc3_gadget_wakeup_interrupt(struct dwc3 *dwc, unsigned int evtinfo)
+ {
+ 	dwc->suspended = false;
++	dwc->link_host_seen = true;
++	dwc3_link_stay_awake(dwc);
+ 
+ 	/*
+ 	 * TODO take core out of low power mode when that's
+@@ -4596,6 +4612,7 @@ static void dwc3_gadget_suspend_interrupt(struct dwc3 *dwc,
+ 
+ 	if (!dwc->suspended && next == DWC3_LINK_STATE_U3) {
+ 		dwc->suspended = true;
++		dwc3_link_relax(dwc);
+ 		dwc3_suspend_gadget(dwc);
+ 	}
+ 
+@@ -5060,8 +5077,15 @@ int dwc3_gadget_suspend(struct dwc3 *dwc)
+ 
+ int dwc3_gadget_resume(struct dwc3 *dwc)
+ {
++	unsigned long flags;
++
+ 	if (!dwc->gadget_driver || !dwc->softconnect)
+ 		return 0;
+ 
++	/* The host has to enumerate again after the soft-disconnect */
++	spin_lock_irqsave(&dwc->lock, flags);
++	dwc3_link_wake_grace(dwc);
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
+ 	return dwc3_gadget_soft_connect(dwc);
+ }
+-- 
+2.53.0
+

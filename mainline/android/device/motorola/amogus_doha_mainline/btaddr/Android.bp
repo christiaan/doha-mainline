@@ -1,0 +1,21 @@
+// doha on a mainline kernel (doha_android#182): sets hci0's BD address
+// from ro.boot.btmacaddr before the generic Bluetooth HAL looks for it.
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "doha_btaddr",
+    vendor: true,
+    srcs: ["doha_btaddr.c"],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    init_rc: ["doha_btaddr.rc"],
+}

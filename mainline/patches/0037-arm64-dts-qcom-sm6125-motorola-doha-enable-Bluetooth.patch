@@ -1,0 +1,91 @@
+From 3f8afd415a4388b88165962f84955fd54d21fde7 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 4 Dec 2026 17:55:19 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: enable Bluetooth
+
+doha's Bluetooth core sits on uart9 (QUP wrap1 SE4), as on the trinket
+reference design. The downstream node (bt_wcn3990, "qca,wcn3990") has
+no GPIO at all: no BT_EN and no SW_CTRL, only four PM6125 LDOs, which
+it shares with the Wi-Fi core: l9 (I/O), l16 (XO), l17 (RFA) and l23
+(chain 0). hci_qca drives those supplies directly when the node has
+neither enable-gpios nor a power sequencer.
+
+The chip is a WCN3950, not a WCN3990, despite the downstream node
+name: it reports SoC version 0x40070120, ROM 0x102, and Motorola's
+Bluetooth HAL maps exactly that version to cmbtfw12.tlv and
+cmnv12.bin, the WCN3950 file names that hci_qca uses for
+"qcom,wcn3950-bt". With "qcom,wcn3990-bt" the driver asks for
+crbtfw12.tlv, which doesn't exist.
+
+l17 becomes a fixed 1.304 V. Both downstream consumers of l17, the
+WLAN driver (icnss "vdd-1.3-rfa") and the Bluetooth power driver
+(qca,bt-vdd-core-voltage-level), ask for exactly 1.304 V; with the
+1.248-1.304 V range the regulator core applied the minimum, 1.248 V,
+and neither ath10k nor hci_qca sets a voltage.
+
+The BD address is not in the DT: Motorola's bootloader passes it as
+androidboot.btmacaddr= on the command line, and the controller comes
+up with the NVM file's default address, so it registers unconfigured
+until userspace sets the public address (btmgmt public-addr).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 21 ++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index dd630e973..f1d0f4236 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -35,6 +35,7 @@ / {
+ 
+ 	aliases {
+ 		serial0 = &uart4;
++		serial1 = &uart9;
+ 	};
+ 
+ 	chosen {
+@@ -203,6 +204,10 @@ &qupv3_id_0 {
+ 	status = "okay";
+ };
+ 
++&qupv3_id_1 {
++	status = "okay";
++};
++
+ &remoteproc_adsp {
+ 	firmware-name = "qcom/sm6125/motorola/doha/adsp.mdt";
+ 	status = "okay";
+@@ -313,7 +318,7 @@ vreg_l16a: l16 {
+ 		};
+ 
+ 		vreg_l17a: l17 {
+-			regulator-min-microvolt = <1248000>;
++			regulator-min-microvolt = <1304000>;
+ 			regulator-max-microvolt = <1304000>;
+ 		};
+ 
+@@ -494,6 +499,20 @@ &uart4 {
+ 	status = "okay";
+ };
+ 
++&uart9 {
++	status = "okay";
++
++	bluetooth {
++		compatible = "qcom,wcn3950-bt";
++
++		vddio-supply = <&vreg_l9a>;
++		vddxo-supply = <&vreg_l16a>;
++		vddrf-supply = <&vreg_l17a>;
++		vddch0-supply = <&vreg_l23a>;
++		max-speed = <3200000>;
++	};
++};
++
+ &usb3 {
+ 	status = "okay";
+ };
+-- 
+2.53.0
+

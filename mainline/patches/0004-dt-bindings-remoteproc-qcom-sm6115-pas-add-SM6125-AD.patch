@@ -1,0 +1,66 @@
+From 9a573ec6b632f9ecdc53a02e4c7c04bee52908ab Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:17:06 +0000
+Subject: [PATCH 04/15] dt-bindings: remoteproc: qcom,sm6115-pas: add SM6125
+ ADSP, CDSP and MPSS
+
+SM6125 (trinket) has the same three Hexagon cores as SM6115, booted
+through the same PAS interface with the same PAS ids, crash reason SMEM
+items and SSCTL instances. The difference is power: SM6125's RPM power
+domain list has no LPI CX/MX domains, and the downstream kernel only
+holds a proxy vote on VDD_CX for all three cores. So the SM6125 ADSP
+takes a single "cx" domain, like the SM6115 CDSP and MPSS.
+
+Document the three compatibles in the SM6115 binding rather than in a
+copy of it, since everything else is shared.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/remoteproc/qcom,sm6115-pas.yaml          | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/remoteproc/qcom,sm6115-pas.yaml b/Documentation/devicetree/bindings/remoteproc/qcom,sm6115-pas.yaml
+index 454ba82bd..3bb893051 100644
+--- a/Documentation/devicetree/bindings/remoteproc/qcom,sm6115-pas.yaml
++++ b/Documentation/devicetree/bindings/remoteproc/qcom,sm6115-pas.yaml
+@@ -4,15 +4,15 @@
+ $id: http://devicetree.org/schemas/remoteproc/qcom,sm6115-pas.yaml#
+ $schema: http://devicetree.org/meta-schemas/core.yaml#
+ 
+-title: Qualcomm SM6115 Peripheral Authentication Service
++title: Qualcomm SM6115 and SM6125 Peripheral Authentication Service
+ 
+ maintainers:
+   - Bjorn Andersson <andersson@kernel.org>
+   - Konrad Dybcio <konradybcio@kernel.org>
+ 
+ description:
+-  Qualcomm SM6115 SoC Peripheral Authentication Service loads and boots
+-  firmware on the Qualcomm DSP Hexagon cores.
++  Qualcomm SM6115 and SM6125 SoC Peripheral Authentication Service loads
++  and boots firmware on the Qualcomm DSP Hexagon cores.
+ 
+ properties:
+   compatible:
+@@ -93,6 +93,8 @@ allOf:
+             enum:
+               - qcom,sm6115-adsp-pas
+               - qcom,sm6115-cdsp-pas
++              - qcom,sm6125-adsp-pas
++              - qcom,sm6125-cdsp-pas
+     then:
+       properties:
+         interrupts:
+@@ -113,6 +115,9 @@ allOf:
+             enum:
+               - qcom,sm6115-cdsp-pas
+               - qcom,sm6115-mpss-pas
++              - qcom,sm6125-adsp-pas
++              - qcom,sm6125-cdsp-pas
++              - qcom,sm6125-mpss-pas
+     then:
+       properties:
+         power-domains:
+-- 
+2.53.0
+

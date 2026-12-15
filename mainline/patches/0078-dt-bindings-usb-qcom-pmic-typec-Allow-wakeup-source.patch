@@ -1,0 +1,33 @@
+From e526cf3bb34b5d1aa05656781969b6597089fa0f Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 12:00:00 +0100
+Subject: [PATCH] dt-bindings: usb: qcom,pmic-typec: Allow wakeup-source
+
+The PMIC Type-C block signals cable attach, detach and VBUS changes
+through its interrupts. Allow a board to mark the block as a wakeup
+source, so plugging in a charger or a USB cable wakes a phone from
+suspend, as it does on the vendor kernels.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Documentation/devicetree/bindings/usb/qcom,pmic-typec.yaml | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/usb/qcom,pmic-typec.yaml b/Documentation/devicetree/bindings/usb/qcom,pmic-typec.yaml
+index ba790c448..30e0ff098 100644
+--- a/Documentation/devicetree/bindings/usb/qcom,pmic-typec.yaml
++++ b/Documentation/devicetree/bindings/usb/qcom,pmic-typec.yaml
+@@ -85,6 +85,10 @@ properties:
+   vdd-pdphy-supply:
+     description: VDD regulator supply to the PDPHY.
+ 
++  wakeup-source:
++    description:
++      Cable attach, detach and VBUS changes wake the system from suspend.
++
+ required:
+   - compatible
+   - reg
+-- 
+2.53.0
+

@@ -1,0 +1,33 @@
+From ea6733682318cb7dfe5095d5dbc6aa2b44f99645 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:27:33 +0000
+Subject: [PATCH 15/15] soc: qcom: pd-mapper: add SM6125
+
+SM6125 has the same protection domains as SM6115: the vendor firmware's
+service registry files (adspr, adsps, adspua, cdspr, modemr, modemuw
+.jsn on the modem partition) list msm/adsp/{root,sensor,audio}_pd
+(instance 74), msm/cdsp/root_pd (76) and msm/modem/{root,wlan}_pd (180)
+with the same services. Reuse the SM6115 table so the modem's Wi-Fi
+domain and the ADSP's audio and sensor domains can be located without
+the userspace pd-mapper.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/qcom/qcom_pd_mapper.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/soc/qcom/qcom_pd_mapper.c b/drivers/soc/qcom/qcom_pd_mapper.c
+index 64ca99d7f..c1b743854 100644
+--- a/drivers/soc/qcom/qcom_pd_mapper.c
++++ b/drivers/soc/qcom/qcom_pd_mapper.c
+@@ -652,6 +652,7 @@ static const struct of_device_id qcom_pdm_domains[] __maybe_unused = {
+ 	{ .compatible = "qcom,sdm845", .data = sdm845_domains, },
+ 	{ .compatible = "qcom,sm4250", .data = sm6115_domains, },
+ 	{ .compatible = "qcom,sm6115", .data = sm6115_domains, },
++	{ .compatible = "qcom,sm6125", .data = sm6115_domains, },
+ 	{ .compatible = "qcom,sm6350", .data = sm6350_domains, },
+ 	{ .compatible = "qcom,sm7150", .data = sm7150_domains, },
+ 	{ .compatible = "qcom,sm7225", .data = sm6350_domains, },
+-- 
+2.53.0
+

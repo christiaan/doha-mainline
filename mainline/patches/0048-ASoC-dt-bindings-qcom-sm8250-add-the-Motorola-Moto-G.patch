@@ -1,0 +1,31 @@
+From 1e427ebd84b3d528bf5a13255551983db58a6ce1 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 11:59:28 +0000
+Subject: [PATCH 48/50] ASoC: dt-bindings: qcom,sm8250: add the Motorola Moto
+ G8 Plus sound card
+
+The Moto G8 Plus (doha) card uses the same dai-link layout as the
+other Qualcomm cards in this binding, with a codec-to-codec link (no
+platform, a codec DAI as cpu) from its CS48L31 to the CS35L41
+amplifiers. It has its own machine driver for the codec clocking.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Documentation/devicetree/bindings/sound/qcom,sm8250.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
+index e2e3fc99e..26c15efe5 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
+@@ -36,6 +36,7 @@ properties:
+           - ayaneo,pocket-s2-sndcard
+           - fairphone,fp4-sndcard
+           - fairphone,fp5-sndcard
++          - motorola,doha-sndcard
+           - motorola,dubai-sndcard
+           - qcom,apq8096-sndcard
+           - qcom,glymur-sndcard
+-- 
+2.53.0
+

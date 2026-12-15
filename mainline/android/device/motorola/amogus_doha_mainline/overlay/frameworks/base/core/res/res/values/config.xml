@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+/*
+** Licensed under the Apache License, Version 2.0 (the "License");
+** you may not use this file except in compliance with the License.
+** You may obtain a copy of the License at
+**
+**     http://www.apache.org/licenses/LICENSE-2.0
+**
+** Unless required by applicable law or agreed to in writing, software
+** distributed under the License is distributed on an "AS IS" BASIS,
+** WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+** See the License for the specific language governing permissions and
+** limitations under the License.
+*/
+-->
+<resources>
+    <!-- doha has no hardware keys, so show the on-screen navigation bar.
+         The LineageOS build gets this from device/qcom/common
+         (FrameworksResCommon_Sys), which the mainline product does not
+         inherit; the AOSP default is false (#245). -->
+    <bool name="config_showNavigationBar">true</bool>
+
+    <!-- Hot-swappable SIM (#251). UiccSlot.onIccSwap() shows the "SIM
+         added, restart device" prompt unless this is true; the AOSP
+         default is false. LineageOS doha gets true from device/qcom/common
+         (FrameworksResCommon_Sys), which the mainline product does not
+         inherit. doha's SIM tray is hot-swappable on every variant; the
+         flag is slot-count independent. -->
+    <bool name="config_hotswapCapable">true</bool>
+
+    <!-- GNSS (#227): no carrier or SUPL parameters. The clean-room GNSS HAL
+         is standalone (no A-GNSS), so nothing may ask for the mobile_supl
+         network or send position data over mobile data. -->
+    <string-array name="config_gnssParameters" translatable="false">
+    </string-array>
+    <!-- USB state from /sys/class/udc (#254). The mainline kernel has no
+         android_usb class, so the "android_usb" uevents that
+         UsbDeviceManager otherwise waits for (connected, configured)
+         never come; with this it follows the udc subsystem instead
+         (needs the enable_udc_sysfs_usb_state_update flag, ENABLED in
+         the bp3a/trunk_staging release configs, and genfs labels
+         version > 202404, ours is 202604). -->
+    <bool name="config_enableUdcSysfsUsbStateUpdate">true</bool>
+
+</resources>

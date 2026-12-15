@@ -1,0 +1,61 @@
+--- a/translate.c	2026-10-27 09:56:48.000000000 +0000
++++ b/translate.c	2026-12-14 11:10:05.655536951 +0000
+@@ -27,12 +27,15 @@
+ #define READONLY_MODEM_PATH	READONLY_FW_BASE "modem_pr"
+ #define READONLY_VENDOR_PATH		"/readonly/vendor/firmware/"
+ #define READONLY_VENDOR_MNT_PATH	"/readonly/vendor/firmware_mnt/image/"
++#define READONLY_VENDOR_FSG_PATH	"/readonly/vendor/fsg/"
+ 
+ #ifndef ANDROID
+ #define FIRMWARE_BASE	"/lib/firmware/"
+ #define TQFTPSERV_RW_DIR	"/var/lib/tqftpserv"
+ #else
+ #define FIRMWARE_BASE	"/vendor/firmware/"
++/* doha: the phone's fsg partition, mounted read-only by doha-rmtfs-prep */
++#define FSG_BASE	"/mnt/vendor/fsg/"
+ #define TQFTPSERV_RW_DIR	"/data/vendor/tmp/tqftpserv"
+ #endif
+ 
+@@ -201,6 +204,30 @@
+ 	return fd;
+ }
+ 
++#ifdef ANDROID
++/**
++ * translate_fsg() - open a file of the phone's fsg partition (doha)
++ * @file:	file requested, stripped of "/readonly/vendor/fsg/"
++ *
++ * Read-only; the path was already checked by sanitize_path().
++ *
++ * Return: opened fd on success, -1 otherwise
++ */
++static int translate_fsg(const char *file)
++{
++	char path[PATH_MAX];
++
++	if (strlen(FSG_BASE) + strlen(file) + 1 > sizeof(path)) {
++		errno = ENAMETOOLONG;
++		return -1;
++	}
++	strcpy(path, FSG_BASE);
++	strcat(path, file);
++
++	return open(path, O_RDONLY | O_CLOEXEC);
++}
++#endif
++
+ /**
+  * sanitize_path() - check a requested path for directory traversal
+  * @path:	path to check
+@@ -271,6 +298,11 @@
+ 	else if (!strncmp(path, READONLY_VENDOR_PATH, strlen(READONLY_VENDOR_PATH)))
+ 		return translate_readonly(path + strlen(READONLY_VENDOR_PATH));
+ 
++#ifdef ANDROID
++	else if (!strncmp(path, READONLY_VENDOR_FSG_PATH, strlen(READONLY_VENDOR_FSG_PATH)))
++		return translate_fsg(path + strlen(READONLY_VENDOR_FSG_PATH));
++#endif
++
+ 	fprintf(stderr, "invalid path %s, rejecting\n", path);
+ 	errno = ENOENT;
+ 	return -1;

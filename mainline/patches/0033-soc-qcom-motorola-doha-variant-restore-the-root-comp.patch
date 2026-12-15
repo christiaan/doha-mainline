@@ -1,0 +1,77 @@
+From 9b5ec7430509a8402022457b2b8cfd0c42562b4d Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 4 Dec 2026 14:49:07 +0000
+Subject: [PATCH] soc: qcom: motorola-doha-variant: restore the root compatible
+ and model
+
+Motorola's boot loader copies the root properties of the dtbo overlay
+it picks over the base DTB's, so the kernel starts with model "doha"
+and compatible "qcom,trinket-doha", "qcom,trinket-moto",
+"qcom,trinket". Everything that keys on the root compatible then
+misses the board: msm-mdss fails with "Couldn't find UBWC config data
+for this platform!" (no DRM, so the panel and the touchscreen never
+probe), pd-mapper and the cpufreq-dt blocklist don't see qcom,sm6125,
+and the variant selection doesn't see motorola,doha.
+
+Put the base DTB's compatible and model back at pure_initcall, before
+any of those runs. Found on the test unit with fastboot boot,
+2026-12-04 (#87).
+---
+ drivers/soc/qcom/motorola-doha-variant.c | 41 ++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/drivers/soc/qcom/motorola-doha-variant.c b/drivers/soc/qcom/motorola-doha-variant.c
+index 5f1d16149..2453be05a 100644
+--- a/drivers/soc/qcom/motorola-doha-variant.c
++++ b/drivers/soc/qcom/motorola-doha-variant.c
+@@ -205,6 +205,47 @@ static int __init doha_variant_apply(const struct doha_variant *v)
+ 	return ret;
+ }
+ 
++/*
++ * Motorola's boot loader copies the root properties of the dtbo overlay it
++ * picks over those of our base DTB, so the kernel starts with model "doha"
++ * and compatible "qcom,trinket-doha", "qcom,trinket-moto", "qcom,trinket".
++ * Drivers that key on the root compatible (qcom,sm6125: UBWC config,
++ * pd-mapper, the cpufreq-dt blocklist; motorola,doha: the variant selection
++ * below) then don't recognise the board. Put the base DTB's values back
++ * before any of them runs. Seen on the test unit, 2026-12-04 (#87).
++ */
++static int __init doha_fix_root(void)
++{
++	static const char compat[] = "motorola,doha\0qcom,sm6125";
++	static const char model[] = "Motorola Moto G8 Plus";
++	struct property *pc, *pm;
++
++	if (!of_machine_is_compatible("qcom,trinket-doha"))
++		return 0;
++
++	pc = kzalloc(sizeof(*pc), GFP_KERNEL);
++	pm = kzalloc(sizeof(*pm), GFP_KERNEL);
++	if (!pc || !pm) {
++		kfree(pc);
++		kfree(pm);
++		return -ENOMEM;
++	}
++	pc->name = "compatible";
++	pc->value = (void *)compat;
++	pc->length = sizeof(compat);
++	pm->name = "model";
++	pm->value = (void *)model;
++	pm->length = sizeof(model);
++
++	if (of_update_property(of_root, pc) || of_update_property(of_root, pm)) {
++		pr_err("could not restore the root compatible and model\n");
++		return 0;
++	}
++	pr_info("restored root compatible and model replaced by the boot loader's dtbo\n");
++	return 0;
++}
++pure_initcall(doha_fix_root);
++
+ /*
+  * The panel is created when the DSI host probes and the touchscreens when
+  * the SPI controller registers, both after the platform devices are
+-- 
+2.53.0
+

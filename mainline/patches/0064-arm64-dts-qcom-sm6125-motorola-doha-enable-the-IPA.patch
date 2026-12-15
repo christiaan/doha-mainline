@@ -1,0 +1,36 @@
+From 42e47ff669234dcc2442f8dc0fb2cecf2c2bab4b Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 22:10:22 +0000
+Subject: [PATCH 3/3] arm64: dts: qcom: sm6125-motorola-doha: enable the IPA
+
+With the IPA, the modem can hand its data path to Linux (rmnet_ipa0),
+the step before mobile data. The firmware name puts ipa_fws.mdt and
+its .bNN segments beside modem.mdt; they come from the phone's modem
+partition and are never in this tree.
+
+For the Motorola Moto G8 Plus (doha) out-of-tree work, doha_android #197
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 2ffe3275a..db72b2034 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -304,6 +304,11 @@ cs35l41_spk: amplifier@41 {
+ 	};
+ };
+ 
++&ipa {
++	firmware-name = "qcom/sm6125/motorola/doha/ipa_fws.mdt";
++	status = "okay";
++};
++
+ &mdss {
+ 	memory-region = <&cont_splash_mem>;
+ 	status = "okay";
+-- 
+2.53.0
+

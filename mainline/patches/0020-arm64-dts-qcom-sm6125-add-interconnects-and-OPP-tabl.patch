@@ -1,0 +1,107 @@
+From 8b2690d09e604899b4cf6ba0764459ec973076fc Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:43:54 +0000
+Subject: [PATCH 20/25] arm64: dts: qcom: sm6125: add interconnects and OPP
+ tables to SDHCI
+
+sdhci-msm votes for bandwidth through the OPP table of the controller,
+so give SDHC1 and SDHC2 their DDR and register paths and an OPP table.
+
+The bandwidths are the vendor sdhc1/sdhc2 bus vectors for the transfer
+rate each clock gives (100 MHz: 100 MB/s for the 8-bit eMMC, 50 MB/s for
+the 4-bit SD card; 192 and 384 MHz: 200 and 400 MB/s, which share one
+vector). The CX levels are the vendor GCC limits of the SDCC clocks
+(SDCC1: LOW_SVS up to 100 MHz, NOM up to 384 MHz; SDCC2: SVS up to
+100 MHz, the highest rate the mainline SDCC2 clock offers).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 50 ++++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index b3a47db4f..934302329 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -884,8 +884,15 @@ sdhc_1: mmc@4744000 {
+ 				 <&rpmcc RPM_SMD_XO_CLK_SRC>;
+ 			clock-names = "iface", "core", "xo";
+ 			iommus = <&apps_smmu 0x160 0x0>;
++			interconnects = <&system_noc MASTER_SDCC_1 RPM_ALWAYS_TAG
++					 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>,
++					<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++					 &config_noc SLAVE_SDCC_1 RPM_ALWAYS_TAG>;
++			interconnect-names = "sdhc-ddr",
++					     "cpu-sdhc";
+ 
+ 			power-domains = <&rpmpd RPMPD_VDDCX>;
++			operating-points-v2 = <&sdhc1_opp_table>;
+ 
+ 			qcom,dll-config = <0x000f642c>;
+ 			qcom,ddr-config = <0x80040873>;
+@@ -895,6 +902,31 @@ sdhc_1: mmc@4744000 {
+ 			supports-cqe;
+ 
+ 			status = "disabled";
++
++			sdhc1_opp_table: opp-table {
++				compatible = "operating-points-v2";
++
++				opp-100000000 {
++					opp-hz = /bits/ 64 <100000000>;
++					required-opps = <&rpmpd_opp_low_svs>;
++					opp-peak-kBps = <200000 100000>;
++					opp-avg-kBps = <102400 65000>;
++				};
++
++				opp-192000000 {
++					opp-hz = /bits/ 64 <192000000>;
++					required-opps = <&rpmpd_opp_nom>;
++					opp-peak-kBps = <400000 300000>;
++					opp-avg-kBps = <204800 300000>;
++				};
++
++				opp-384000000 {
++					opp-hz = /bits/ 64 <384000000>;
++					required-opps = <&rpmpd_opp_nom>;
++					opp-peak-kBps = <400000 300000>;
++					opp-avg-kBps = <204800 300000>;
++				};
++			};
+ 		};
+ 
+ 		sdhc_2: mmc@4784000 {
+@@ -917,12 +949,30 @@ sdhc_2: mmc@4784000 {
+ 			pinctrl-names = "default", "sleep";
+ 
+ 			power-domains = <&rpmpd RPMPD_VDDCX>;
++			operating-points-v2 = <&sdhc2_opp_table>;
++			interconnects = <&system_noc MASTER_SDCC_2 RPM_ALWAYS_TAG
++					 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>,
++					<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++					 &config_noc SLAVE_SDCC_2 RPM_ALWAYS_TAG>;
++			interconnect-names = "sdhc-ddr",
++					     "cpu-sdhc";
+ 
+ 			qcom,dll-config = <0x0007642c>;
+ 			qcom,ddr-config = <0x80040873>;
+ 
+ 			bus-width = <4>;
+ 			status = "disabled";
++
++			sdhc2_opp_table: opp-table {
++				compatible = "operating-points-v2";
++
++				opp-100000000 {
++					opp-hz = /bits/ 64 <100000000>;
++					required-opps = <&rpmpd_opp_svs>;
++					opp-peak-kBps = <400000 133320>;
++					opp-avg-kBps = <130718 133320>;
++				};
++			};
+ 		};
+ 
+ 		ufs_mem_hc: ufshc@4804000 {
+-- 
+2.53.0
+

@@ -1,0 +1,20 @@
+# doha on a mainline kernel (doha_android#158). Untested on hardware.
+#
+# system/system_ext/product/vendor are logical partitions in the retrofit
+# super (system_<slot> + vendor_<slot>). No avb flags: AVB is off in M0.
+# /data: f2fs with software file-based encryption (v2 policies, no
+# inlinecrypt: mainline has no ICE support for SM6125 yet) and no
+# metadata encryption (that needs dm-default-key, which only exists in
+# Android's common kernel). Device paths are the mainline ones
+# (soc@0/<addr>.mmc, the 4.14 kernel had soc/<addr>.sdhci).
+
+#<src>                                          <mnt_point>        <type> <mnt_flags and options>                                <fs_mgr_flags>
+system                                          /system            erofs  ro                                                     wait,slotselect,logical,first_stage_mount
+system_ext                                      /system_ext        erofs  ro                                                     wait,slotselect,logical,first_stage_mount
+product                                         /product           erofs  ro                                                     wait,slotselect,logical,first_stage_mount
+vendor                                          /vendor            erofs  ro                                                     wait,slotselect,logical,first_stage_mount
+/dev/block/by-name/metadata                     /metadata          ext4   noatime,nosuid,nodev,discard                           wait,formattable,first_stage_mount
+/dev/block/by-name/userdata                     /data              f2fs   noatime,nosuid,nodev,discard,reserve_root=32768,resgid=1065  latemount,wait,check,formattable,fileencryption=aes-256-xts:aes-256-cts:v2,quota,reservedsize=128M,checkpoint=fs
+/dev/block/by-name/misc                         /misc              emmc   defaults                                               defaults
+/devices/platform/soc@0/4784000.mmc/mmc_host*   auto               auto   defaults                                               wait,voldmanaged=sdcard1:auto
+/dev/block/zram0                                none               swap   defaults                                               zramsize=50%

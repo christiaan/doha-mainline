@@ -1,0 +1,72 @@
+From 88f03b3f1be952fca801de00cf7a4c2abc5a11c2 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 17:02:12 +0000
+Subject: [PATCH 3/3] wifi: ath10k: keep the system awake briefly after a WoW
+ wake
+
+When a WoWLAN trigger fires, the firmware wakes the host and reports
+the reason in WMI_WOW_WAKEUP_HOST_EVENTID, but ath10k reports no
+wakeup event. Nothing then holds the system up after the resume, and
+with opportunistic suspend (Android) it can freeze userspace again
+before anyone has handled the frame that caused the wake.
+
+Seen on a Moto G8 Plus (WCN3990, SNOC) with a pattern trigger on TCP
+port 5555 (adb): the SYN of "adb connect" woke the phone and the
+kernel completed the handshake, but the system was suspended again
+110 ms after thawing tasks. adbd never answered, the host had nothing
+to retransmit, and the connection hung until an unrelated wake five
+minutes later.
+
+Report a wakeup event of 2 s on the device for every wake reason
+except UNSPECIFIED, which the firmware reports when the host woke for
+another reason. The wakeup source exists while WoWLAN is configured:
+ath10k_wow_op_set_wakeup() enables the device as a wakeup source.
+The downstream qcacld driver does the same with its WoW wake lock.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/wmi.c | 10 ++++++++++
+ drivers/net/wireless/ath/ath10k/wow.h |  5 +++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath10k/wmi.c b/drivers/net/wireless/ath/ath10k/wmi.c
+index f0b7ea3ac..ae81c9711 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi.c
++++ b/drivers/net/wireless/ath/ath10k/wmi.c
+@@ -4677,6 +4677,16 @@ void ath10k_wmi_event_wow_wakeup_host(struct ath10k *ar, struct sk_buff *skb)
+ 			     "wow wakeup host reason %s (%d) vdev %u data_len %u\n",
+ 			     wow_reason(ev.wake_reason), ev.wake_reason,
+ 			     ev.vdev_id, ev.data_len);
++
++	/* The frame or event that woke us is handled by the network stack
++	 * and by userspace after the resume. Nothing else holds the system
++	 * up until then, so without a wakeup event it can suspend again
++	 * before e.g. a daemon gets to answer a TCP connection.
++	 * UNSPECIFIED means the host woke up for another reason, which
++	 * has its own wakeup source.
++	 */
++	if (ev.wake_reason != WOW_REASON_UNSPECIFIED)
++		pm_wakeup_dev_event(ar->dev, ATH10K_WOW_WAKEUP_HOLD_MS, true);
+ }
+ 
+ void ath10k_wmi_event_dcs_interference(struct ath10k *ar, struct sk_buff *skb)
+diff --git a/drivers/net/wireless/ath/ath10k/wow.h b/drivers/net/wireless/ath/ath10k/wow.h
+index 41e0d2d65..25a010ebb 100644
+--- a/drivers/net/wireless/ath/ath10k/wow.h
++++ b/drivers/net/wireless/ath/ath10k/wow.h
+@@ -5,6 +5,11 @@
+ #ifndef _WOW_H_
+ #define _WOW_H_
+ 
++/* How long to keep the system awake after a WoW wake caused by a frame
++ * or an event, so that userspace can handle it before the next suspend.
++ */
++#define ATH10K_WOW_WAKEUP_HOLD_MS 2000
++
+ struct ath10k_wow {
+ 	u32 max_num_patterns;
+ 	struct completion wakeup_completed;
+-- 
+2.53.0
+

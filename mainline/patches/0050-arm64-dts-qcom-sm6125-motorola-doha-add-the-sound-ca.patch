@@ -1,0 +1,157 @@
+From 2d26e0f91668a860a815f0889fb90394f04a579f Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 12:08:16 +0000
+Subject: [PATCH 50/50] arm64: dts: qcom: sm6125-motorola-doha: add the sound
+ card
+
+Add the speaker path: MultiMedia1/2 front ends, primary MI2S RX (SD0,
+as downstream's qcom,msm-mi2s-rx-lines = <1>) and TX (SD1, tx-lines
+mask 2) to the CS48L31's ASP1, and a codec-to-codec link from its ASP2
+to the speaker amplifier. Capture through the same links carries the
+amplifier's IMON/VMON monitors (and later the codec's microphones).
+The earpiece amplifier and the headset path follow later. The MI2S
+pins (gpio113-116) use the downstream drive strength.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 110 ++++++++++++++++++
+ 1 file changed, 110 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 28c61a7da..6278bb74b 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -134,6 +134,80 @@ vreg_codec_bob: regulator-codec-bob {
+ 		pinctrl-0 = <&codec_bob_en>;
+ 		pinctrl-names = "default";
+ 	};
++
++	/*
++	 * ADSP primary MI2S -> CS48L31 ASP1; CS48L31 ASP2 -> CS35L41
++	 * speaker amplifier (codec-to-codec link, the codec drives the
++	 * clocks). Capture comes back the same way: the amplifier's
++	 * current and voltage monitors (IMON/VMON) can be routed to
++	 * MultiMedia capture. The earpiece amplifier is not linked yet.
++	 */
++	sound {
++		compatible = "motorola,doha-sndcard";
++		model = "Motorola-doha";
++		pinctrl-0 = <&pri_mi2s_active>;
++		pinctrl-names = "default";
++
++		mm1-dai-link {
++			link-name = "MultiMedia1";
++
++			cpu {
++				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
++			};
++		};
++
++		mm2-dai-link {
++			link-name = "MultiMedia2";
++
++			cpu {
++				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
++			};
++		};
++
++		pri-mi2s-dai-link {
++			link-name = "Primary MI2S Playback";
++
++			cpu {
++				sound-dai = <&q6afedai PRIMARY_MI2S_RX>;
++			};
++
++			platform {
++				sound-dai = <&q6routing>;
++			};
++
++			codec {
++				sound-dai = <&cs48l32 0>;
++			};
++		};
++
++		pri-mi2s-capture-dai-link {
++			link-name = "Primary MI2S Capture";
++
++			cpu {
++				sound-dai = <&q6afedai PRIMARY_MI2S_TX>;
++			};
++
++			platform {
++				sound-dai = <&q6routing>;
++			};
++
++			codec {
++				sound-dai = <&cs48l32 0>;
++			};
++		};
++
++		speaker-dai-link {
++			link-name = "Speaker Amp";
++
++			cpu {
++				sound-dai = <&cs48l32 1>;
++			};
++
++			codec {
++				sound-dai = <&cs35l41_spk 0>;
++			};
++		};
++	};
+ };
+ 
+ /*
+@@ -301,6 +375,19 @@ &pon_resin {
+ 	status = "okay";
+ };
+ 
++&q6afedai {
++	/* one data line each way: RX on SD0, TX on SD1 (downstream masks 1, 2) */
++	dai@16 {
++		reg = <PRIMARY_MI2S_RX>;
++		qcom,sd-lines = <0>;
++	};
++
++	dai@17 {
++		reg = <PRIMARY_MI2S_TX>;
++		qcom,sd-lines = <1>;
++	};
++};
++
+ &qupv3_id_0 {
+ 	status = "okay";
+ };
+@@ -676,6 +763,29 @@ codec_irq: codec-irq-state {
+ 		bias-pull-up;
+ 	};
+ 
++	pri_mi2s_active: pri-mi2s-active-state {
++		sck-pins {
++			pins = "gpio113";
++			function = "pri_mi2s";
++			drive-strength = <8>;
++			bias-disable;
++		};
++
++		ws-pins {
++			pins = "gpio114";
++			function = "pri_mi2s_ws";
++			drive-strength = <8>;
++			bias-disable;
++		};
++
++		data-pins {
++			pins = "gpio115", "gpio116";
++			function = "pri_mi2s";
++			drive-strength = <8>;
++			bias-disable;
++		};
++	};
++
+ 	codec_1p2_en: codec-1p2-en-state {
+ 		pins = "gpio125";
+ 		function = "gpio";
+-- 
+2.53.0
+

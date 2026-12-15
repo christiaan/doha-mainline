@@ -1,0 +1,33 @@
+From 6fa1679fa58d69cbdbc2507e3bef8d1703a71c48 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:17:06 +0000
+Subject: [PATCH 05/15] remoteproc: qcom_q6v5_pas: add SM6125 ADSP, CDSP and
+ MPSS
+
+The SM6125 ADSP, CDSP and modem use the same PAS ids (1, 18, 4), crash
+reason SMEM items (423, 601, 421), SSR names and SSCTL instances (0x14,
+0x17, 0x12) as the existing generic ADSP/CDSP data and the SC8180X/SM6115
+modem data, per the downstream trinket device tree. Reuse those.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/remoteproc/qcom_q6v5_pas.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index e7dfad27e..635a8f0e0 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -2045,6 +2045,9 @@ static const struct of_device_id qcom_pas_of_match[] = {
+ 	{ .compatible = "qcom,sm6115-adsp-pas", .data = &adsp_resource_init },
+ 	{ .compatible = "qcom,sm6115-cdsp-pas", .data = &cdsp_resource_init },
+ 	{ .compatible = "qcom,sm6115-mpss-pas", .data = &sc8180x_mpss_resource },
++	{ .compatible = "qcom,sm6125-adsp-pas", .data = &adsp_resource_init },
++	{ .compatible = "qcom,sm6125-cdsp-pas", .data = &cdsp_resource_init },
++	{ .compatible = "qcom,sm6125-mpss-pas", .data = &sc8180x_mpss_resource },
+ 	{ .compatible = "qcom,sm6350-adsp-pas", .data = &sm6350_adsp_resource },
+ 	{ .compatible = "qcom,sm6350-cdsp-pas", .data = &sm6350_cdsp_resource },
+ 	{ .compatible = "qcom,sm6350-mpss-pas", .data = &mpss_resource_init },
+-- 
+2.53.0
+

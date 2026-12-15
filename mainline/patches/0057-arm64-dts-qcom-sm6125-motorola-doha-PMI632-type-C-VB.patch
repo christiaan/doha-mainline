@@ -1,0 +1,136 @@
+From 51a9f6980d88219eba2e63e68317b72680403be3 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 14:23:44 +0000
+Subject: [PATCH 57/57] arm64: dts: qcom: sm6125-motorola-doha: PMI632 type-C,
+ VBUS and charger
+
+doha's USB was forced to peripheral mode, and the board DT described
+only PMI632's LCDB, so nothing reported the cable or the battery.
+Include pmi632.dtsi (the local LCDB node now merges into its pmic@3)
+and wire the type-C port as ginkgo does: a dual role usb-c-connector
+without PD (PMI632 has no PD PHY), the VBUS regulator limited to 1 A,
+and the high-speed graph to dwc3, which becomes dr_mode "otg". dwc3's
+role for USB_ROLE_NONE stays peripheral, so the gadget keeps working
+if the type-C driver isn't there.
+
+Enable the PMI632 charger node; its driver changes nothing until
+charging is switched on from user space. The bootloader-applied stock
+dtbo still targets the dtbo-sink stubs (its __symbols__ name them),
+not these nodes.
+
+For the Motorola Moto G8 Plus (doha) out-of-tree work, doha_android #153
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 66 ++++++++++++++++---
+ 1 file changed, 57 insertions(+), 9 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 6278bb74b..2ffe3275a 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -19,6 +19,7 @@
+ #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+ #include "sm6125.dtsi"
+ #include "pm6125.dtsi"
++#include "pmi632.dtsi"
+ #include "sm6125-motorola-doha-dtbo-sink.dtsi"
+ 
+ / {
+@@ -366,6 +367,50 @@ vol_up_n: vol-up-n-state {
+ 	};
+ };
+ 
++/*
++ * PMI632 charger (#153, docs/mainline/PMI632-CHARGER.md in doha_android).
++ * The driver only reads until charging is switched on through its
++ * charge_control attribute; the charger keeps the bootloader's settings
++ * until then.
++ */
++&pmi632_charger {
++	status = "okay";
++};
++
++/*
++ * Type-C port: sink and UFP with a charger or a PC, source and host with
++ * an OTG adapter (VBUS limited to 1 A, as ginkgo). PMI632 has no PD PHY.
++ * The SuperSpeed lanes aren't described (the QMP PHY isn't enabled).
++ */
++&pmi632_typec {
++	status = "okay";
++
++	connector {
++		compatible = "usb-c-connector";
++
++		power-role = "dual";
++		data-role = "dual";
++		self-powered;
++
++		typec-power-opmode = "default";
++		pd-disable;
++
++		vbus-supply = <&pmi632_vbus>;
++
++		port {
++			pmi632_hs_in: endpoint {
++				remote-endpoint = <&usb_dwc3_hs>;
++			};
++		};
++	};
++};
++
++&pmi632_vbus {
++	regulator-min-microamp = <500000>;
++	regulator-max-microamp = <1000000>;
++	status = "okay";
++};
++
+ &pon_pwrkey {
+ 	status = "okay";
+ };
+@@ -596,9 +641,7 @@ &sdhc_2 {
+ 
+ /*
+  * PMI632's second SPMI slave holds the LCDB, the panel's +/-5.5 V bias.
+- * Only this block is described: the rest of PMI632 (pmi632.dtsi) isn't
+- * used yet, and its drivers would program PMIC registers outside the
+- * LCDB. The node merges with pmi632.dtsi's pmic@3 once that is included.
++ * The node merges with pmi632.dtsi's pmic@3 (which has no label).
+  * 5.5 V is what the bootloader programs and LineageOS's 4.14 kernel
+  * keeps (LDO 0x71 = 0x15, NCP 0x81 = 0x95); the stock panel DT allows
+  * 4.6-6.0 V. The bootloader leaves the bias on for its splash, and the
+@@ -609,11 +652,6 @@ &sdhc_2 {
+  */
+ &spmi_bus {
+ 	pmic@3 {
+-		compatible = "qcom,pmi632", "qcom,spmi-pmic";
+-		reg = <0x3 SPMI_USID>;
+-		#address-cells = <1>;
+-		#size-cells = <0>;
+-
+ 		regulator@ec00 {
+ 			compatible = "qcom,pmi632-lcdb";
+ 			reg = <0xec00>;
+@@ -851,8 +889,18 @@ &usb3 {
+ 	status = "okay";
+ };
+ 
++/*
++ * Dual role through the PMI632 type-C port (#153). sm6125.dtsi gives the
++ * controller usb-role-switch; dwc3's default role (and its role for
++ * USB_ROLE_NONE, e.g. before the type-C driver is up) is peripheral, so
++ * the gadget works as with the old dr_mode = "peripheral".
++ */
+ &usb3_dwc3 {
+-	dr_mode = "peripheral";
++	dr_mode = "otg";
++};
++
++&usb_dwc3_hs {
++	remote-endpoint = <&pmi632_hs_in>;
+ };
+ 
+ &wifi {
+-- 
+2.53.0
+

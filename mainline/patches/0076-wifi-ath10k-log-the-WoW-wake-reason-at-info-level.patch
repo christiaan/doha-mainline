@@ -1,0 +1,43 @@
+From a388f3d45e53a7047874f3fc11d554b72ba0accf Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 13 Dec 2026 18:20:52 +0000
+Subject: [PATCH 2/3] wifi: ath10k: log the WoW wake reason at info level
+
+The firmware reports why it woke the host from WoW in
+WMI_WOW_WAKEUP_HOST_EVENTID. ath10k prints the reason only with
+ATH10K_DBG_WMI, which is compiled out on most kernels, so a wake that
+the user didn't expect (a beacon miss, a pattern false match, an event
+the firmware couldn't hold) leaves no trace beyond the wake itself.
+
+A WoW wake is rare in normal use and the reason is the first thing
+needed to debug unexpected wakes, as on a Moto G8 Plus (WCN3990) that
+left s2idle every few seconds with a pattern trigger armed. Log the reason,
+its number, the vdev and the event's data length at info level,
+ratelimited in case the firmware wakes the host in a loop.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/wmi.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath10k/wmi.c b/drivers/net/wireless/ath/ath10k/wmi.c
+index 67be6e817..f0b7ea3ac 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi.c
++++ b/drivers/net/wireless/ath/ath10k/wmi.c
+@@ -4673,8 +4673,10 @@ void ath10k_wmi_event_wow_wakeup_host(struct ath10k *ar, struct sk_buff *skb)
+ 		return;
+ 	}
+ 
+-	ath10k_dbg(ar, ATH10K_DBG_WMI, "wow wakeup host reason %s\n",
+-		   wow_reason(ev.wake_reason));
++	dev_info_ratelimited(ar->dev,
++			     "wow wakeup host reason %s (%d) vdev %u data_len %u\n",
++			     wow_reason(ev.wake_reason), ev.wake_reason,
++			     ev.vdev_id, ev.data_len);
+ }
+ 
+ void ath10k_wmi_event_dcs_interference(struct ath10k *ar, struct sk_buff *skb)
+-- 
+2.53.0
+

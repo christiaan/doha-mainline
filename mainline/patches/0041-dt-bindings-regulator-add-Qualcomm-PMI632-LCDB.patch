@@ -1,0 +1,107 @@
+From b2ceb2580fdd4220d6b8a6d90c5c31e99483653c Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 06:44:16 +0000
+Subject: [PATCH 41/44] dt-bindings: regulator: add Qualcomm PMI632 LCDB
+
+The LCDB block of PMI632 makes an LCD panel's positive (LDO) and
+negative (NCP) bias from one boost converter. Describe it, and allow it
+as a regulator@ child of the SPMI PMIC, so boards like the Moto G8 Plus
+(doha) can use a real bias regulator instead of a dummy fixed one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/mfd/qcom,spmi-pmic.yaml          |  4 ++
+ .../bindings/regulator/qcom,pmi632-lcdb.yaml  | 66 +++++++++++++++++++
+ 2 files changed, 70 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/regulator/qcom,pmi632-lcdb.yaml
+
+diff --git a/Documentation/devicetree/bindings/mfd/qcom,spmi-pmic.yaml b/Documentation/devicetree/bindings/mfd/qcom,spmi-pmic.yaml
+index 7a889d888..d7c057bc6 100644
+--- a/Documentation/devicetree/bindings/mfd/qcom,spmi-pmic.yaml
++++ b/Documentation/devicetree/bindings/mfd/qcom,spmi-pmic.yaml
+@@ -193,6 +193,10 @@ patternProperties:
+     type: object
+     $ref: /schemas/power/reset/qcom,pon.yaml#
+ 
++  "^regulator@[0-9a-f]+$":
++    type: object
++    $ref: /schemas/regulator/qcom,pmi632-lcdb.yaml#
++
+   "^rtc@[0-9a-f]+$":
+     type: object
+     $ref: /schemas/rtc/qcom-pm8xxx-rtc.yaml#
+diff --git a/Documentation/devicetree/bindings/regulator/qcom,pmi632-lcdb.yaml b/Documentation/devicetree/bindings/regulator/qcom,pmi632-lcdb.yaml
+new file mode 100644
+index 000000000..d68336218
+--- /dev/null
++++ b/Documentation/devicetree/bindings/regulator/qcom,pmi632-lcdb.yaml
+@@ -0,0 +1,66 @@
++# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/regulator/qcom,pmi632-lcdb.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Qualcomm PMI632 LCDB (LCD bias) regulator
++
++maintainers:
++  - Christiaan <christiaan@baartse.nl>
++
++description:
++  The LCDB block of the PMI632 PMIC makes the positive (LDO) and negative
++  (NCP) bias supplies of an LCD panel from one boost converter. Both
++  outputs share one enable, so the block is on while either output is
++  enabled. The NCP output is negative; its voltage is given as a magnitude.
++
++properties:
++  compatible:
++    const: qcom,pmi632-lcdb
++
++  reg:
++    maxItems: 1
++
++  ldo:
++    type: object
++    $ref: regulator.yaml#
++    unevaluatedProperties: false
++    description: Positive bias output, 4.0 V to 6.0 V.
++
++  ncp:
++    type: object
++    $ref: regulator.yaml#
++    unevaluatedProperties: false
++    description: Negative bias output, -4.0 V to -6.0 V (given as magnitude).
++
++required:
++  - compatible
++  - reg
++
++additionalProperties: false
++
++examples:
++  - |
++    pmic {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        regulator@ec00 {
++            compatible = "qcom,pmi632-lcdb";
++            reg = <0xec00>;
++
++            ldo {
++                regulator-name = "lcdb_ldo";
++                regulator-min-microvolt = <5500000>;
++                regulator-max-microvolt = <5500000>;
++            };
++
++            ncp {
++                regulator-name = "lcdb_ncp";
++                regulator-min-microvolt = <5500000>;
++                regulator-max-microvolt = <5500000>;
++            };
++        };
++    };
++...
+-- 
+2.53.0
+

@@ -1,0 +1,243 @@
+From fde75bb54427d3c6c373f91288ce18f26b361e1b Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 06:44:16 +0000
+Subject: [PATCH 43/44] drm/panel: motorola-doha: power up in the stock order,
+ check power mode
+
+With a real PMI632 LCDB regulator behind vsp/vsn, the panel supplies
+now really switch. regulator_bulk_enable() turned vddio and the bias on
+in parallel; the stock DT (doha-panel.dtsi) brings up vddio, waits
+1 ms, then lab/ibb (vsp/vsn) and waits 6 ms before the reset. Do the
+same, and switch off in reverse.
+
+After the init sequence, read the DCS power mode and warn if the panel
+isn't out of sleep with the display on, so a panel that didn't come
+back after a power cycle shows up in the log.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../drm/panel/panel-motorola-doha-ft8719.c    | 68 +++++++++++++++++--
+ .../drm/panel/panel-motorola-doha-hx83112a.c  | 68 +++++++++++++++++--
+ 2 files changed, 122 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c b/drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c
+index 72fdd68a3..72b4a3b6c 100644
+--- a/drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c
++++ b/drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c
+@@ -23,10 +23,13 @@ struct doha_ft8719 {
+ 	struct regulator_bulk_data *supplies;
+ };
+ 
+-static const struct regulator_bulk_data doha_ft8719_supplies[] = {
+-	{ .supply = "vddio" },
+-	{ .supply = "vsp" },
+-	{ .supply = "vsn" },
++/* vddio first, then the LCDB bias pair (see doha_ft8719_power_on()) */
++enum { DOHA_VDDIO, DOHA_VSP, DOHA_VSN, DOHA_NUM_SUPPLIES };
++
++static const struct regulator_bulk_data doha_ft8719_supplies[DOHA_NUM_SUPPLIES] = {
++	[DOHA_VDDIO] = { .supply = "vddio" },
++	[DOHA_VSP] = { .supply = "vsp" },
++	[DOHA_VSN] = { .supply = "vsn" },
+ };
+ 
+ static inline struct doha_ft8719 *to_doha_ft8719(struct drm_panel *panel)
+@@ -109,13 +112,62 @@ static int doha_ft8719_off(struct doha_ft8719 *ctx)
+ 	return dsi_ctx.accum_err;
+ }
+ 
++/*
++ * Stock order (doha-panel.dtsi): vddio, 1 ms, then the PMI632 LCDB bias
++ * (vsp, vsn), 6 ms. Off is the reverse.
++ */
++static int doha_ft8719_power_on(struct doha_ft8719 *ctx)
++{
++	int ret;
++
++	ret = regulator_enable(ctx->supplies[DOHA_VDDIO].consumer);
++	if (ret < 0)
++		return ret;
++	usleep_range(1000, 2000);
++
++	ret = regulator_bulk_enable(DOHA_NUM_SUPPLIES - DOHA_VSP,
++				    &ctx->supplies[DOHA_VSP]);
++	if (ret < 0) {
++		regulator_disable(ctx->supplies[DOHA_VDDIO].consumer);
++		return ret;
++	}
++	usleep_range(6000, 7000);
++
++	return 0;
++}
++
++static void doha_ft8719_power_off(struct doha_ft8719 *ctx)
++{
++	regulator_bulk_disable(DOHA_NUM_SUPPLIES - DOHA_VSP,
++			       &ctx->supplies[DOHA_VSP]);
++	regulator_disable(ctx->supplies[DOHA_VDDIO].consumer);
++}
++
++/* DCS get_power_mode: bit 4 sleep out, bit 2 display on */
++#define DOHA_POWER_MODE_ON	(BIT(4) | BIT(2))
++
++static void doha_ft8719_check_power_mode(struct doha_ft8719 *ctx)
++{
++	struct device *dev = &ctx->dsi->dev;
++	u8 mode;
++	int ret;
++
++	ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
++	if (ret < 0)
++		dev_warn(dev, "Failed to read power mode: %d\n", ret);
++	else if ((mode & DOHA_POWER_MODE_ON) != DOHA_POWER_MODE_ON)
++		dev_warn(dev, "Panel not on after init, power mode %#04x\n", mode);
++	else
++		dev_dbg(dev, "Power mode %#04x\n", mode);
++}
++
+ static int doha_ft8719_prepare(struct drm_panel *panel)
+ {
+ 	struct doha_ft8719 *ctx = to_doha_ft8719(panel);
+ 	struct device *dev = &ctx->dsi->dev;
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(doha_ft8719_supplies), ctx->supplies);
++	ret = doha_ft8719_power_on(ctx);
+ 	if (ret < 0) {
+ 		dev_err(dev, "Failed to enable regulators: %d\n", ret);
+ 		return ret;
+@@ -127,10 +179,12 @@ static int doha_ft8719_prepare(struct drm_panel *panel)
+ 	if (ret < 0) {
+ 		dev_err(dev, "Failed to initialize panel: %d\n", ret);
+ 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+-		regulator_bulk_disable(ARRAY_SIZE(doha_ft8719_supplies), ctx->supplies);
++		doha_ft8719_power_off(ctx);
+ 		return ret;
+ 	}
+ 
++	doha_ft8719_check_power_mode(ctx);
++
+ 	return 0;
+ }
+ 
+@@ -145,7 +199,7 @@ static int doha_ft8719_unprepare(struct drm_panel *panel)
+ 		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
+ 
+ 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+-	regulator_bulk_disable(ARRAY_SIZE(doha_ft8719_supplies), ctx->supplies);
++	doha_ft8719_power_off(ctx);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/panel/panel-motorola-doha-hx83112a.c b/drivers/gpu/drm/panel/panel-motorola-doha-hx83112a.c
+index 5fc1499f7..5443e8356 100644
+--- a/drivers/gpu/drm/panel/panel-motorola-doha-hx83112a.c
++++ b/drivers/gpu/drm/panel/panel-motorola-doha-hx83112a.c
+@@ -23,10 +23,13 @@ struct doha_hx83112a {
+ 	struct regulator_bulk_data *supplies;
+ };
+ 
+-static const struct regulator_bulk_data doha_hx83112a_supplies[] = {
+-	{ .supply = "vddio" },
+-	{ .supply = "vsp" },
+-	{ .supply = "vsn" },
++/* vddio first, then the LCDB bias pair (see doha_hx83112a_power_on()) */
++enum { DOHA_VDDIO, DOHA_VSP, DOHA_VSN, DOHA_NUM_SUPPLIES };
++
++static const struct regulator_bulk_data doha_hx83112a_supplies[DOHA_NUM_SUPPLIES] = {
++	[DOHA_VDDIO] = { .supply = "vddio" },
++	[DOHA_VSP] = { .supply = "vsp" },
++	[DOHA_VSN] = { .supply = "vsn" },
+ };
+ 
+ static inline struct doha_hx83112a *to_doha_hx83112a(struct drm_panel *panel)
+@@ -95,13 +98,62 @@ static int doha_hx83112a_off(struct doha_hx83112a *ctx)
+ 	return dsi_ctx.accum_err;
+ }
+ 
++/*
++ * Stock order (doha-panel.dtsi): vddio, 1 ms, then the PMI632 LCDB bias
++ * (vsp, vsn), 6 ms. Off is the reverse.
++ */
++static int doha_hx83112a_power_on(struct doha_hx83112a *ctx)
++{
++	int ret;
++
++	ret = regulator_enable(ctx->supplies[DOHA_VDDIO].consumer);
++	if (ret < 0)
++		return ret;
++	usleep_range(1000, 2000);
++
++	ret = regulator_bulk_enable(DOHA_NUM_SUPPLIES - DOHA_VSP,
++				    &ctx->supplies[DOHA_VSP]);
++	if (ret < 0) {
++		regulator_disable(ctx->supplies[DOHA_VDDIO].consumer);
++		return ret;
++	}
++	usleep_range(6000, 7000);
++
++	return 0;
++}
++
++static void doha_hx83112a_power_off(struct doha_hx83112a *ctx)
++{
++	regulator_bulk_disable(DOHA_NUM_SUPPLIES - DOHA_VSP,
++			       &ctx->supplies[DOHA_VSP]);
++	regulator_disable(ctx->supplies[DOHA_VDDIO].consumer);
++}
++
++/* DCS get_power_mode: bit 4 sleep out, bit 2 display on */
++#define DOHA_POWER_MODE_ON	(BIT(4) | BIT(2))
++
++static void doha_hx83112a_check_power_mode(struct doha_hx83112a *ctx)
++{
++	struct device *dev = &ctx->dsi->dev;
++	u8 mode;
++	int ret;
++
++	ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
++	if (ret < 0)
++		dev_warn(dev, "Failed to read power mode: %d\n", ret);
++	else if ((mode & DOHA_POWER_MODE_ON) != DOHA_POWER_MODE_ON)
++		dev_warn(dev, "Panel not on after init, power mode %#04x\n", mode);
++	else
++		dev_dbg(dev, "Power mode %#04x\n", mode);
++}
++
+ static int doha_hx83112a_prepare(struct drm_panel *panel)
+ {
+ 	struct doha_hx83112a *ctx = to_doha_hx83112a(panel);
+ 	struct device *dev = &ctx->dsi->dev;
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(doha_hx83112a_supplies), ctx->supplies);
++	ret = doha_hx83112a_power_on(ctx);
+ 	if (ret < 0) {
+ 		dev_err(dev, "Failed to enable regulators: %d\n", ret);
+ 		return ret;
+@@ -113,10 +165,12 @@ static int doha_hx83112a_prepare(struct drm_panel *panel)
+ 	if (ret < 0) {
+ 		dev_err(dev, "Failed to initialize panel: %d\n", ret);
+ 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+-		regulator_bulk_disable(ARRAY_SIZE(doha_hx83112a_supplies), ctx->supplies);
++		doha_hx83112a_power_off(ctx);
+ 		return ret;
+ 	}
+ 
++	doha_hx83112a_check_power_mode(ctx);
++
+ 	return 0;
+ }
+ 
+@@ -131,7 +185,7 @@ static int doha_hx83112a_unprepare(struct drm_panel *panel)
+ 		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
+ 
+ 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+-	regulator_bulk_disable(ARRAY_SIZE(doha_hx83112a_supplies), ctx->supplies);
++	doha_hx83112a_power_off(ctx);
+ 
+ 	return 0;
+ }
+-- 
+2.53.0
+

@@ -1,0 +1,122 @@
+From 1533e5f0ba9fa76dcdd508f75b85770b03a69eb2 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 13 Dec 2026 17:35:12 +0000
+Subject: [PATCH 4/5] arm64: dts: qcom: sm6125: add videocc and Venus
+
+Values from the downstream trinket.dtsi and trinket-vidc.dtsi: Venus
+at 0x5a00000, IRQ 225, venus_ns SMMU stream IDs 0x840/0x20 (the secure
+context banks are left to TZ), video-mem path qxm_venus0 (mmnrt) to
+EBI, cpu-cfg path to qhs_venus_cfg, and the OPPs from the downstream
+venus clock plan (133/240/300/380/410 MHz at low_svs..nom_plus). The
+register window is 1 MiB as on QCS615: the downstream 2 MiB would
+overlap the videocc at 0x5b00000.
+
+Link: Forgejo christiaan/doha_android#223
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 82 ++++++++++++++++++++++++++++
+ 1 file changed, 82 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 37e8ba28b..81ff35af5 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -7,6 +7,7 @@
+ #include <dt-bindings/clock/qcom,dsi-phy-28nm.h>
+ #include <dt-bindings/clock/qcom,gcc-sm6125.h>
+ #include <dt-bindings/clock/qcom,sm6125-gpucc.h>
++#include <dt-bindings/clock/qcom,sm6125-videocc.h>
+ #include <dt-bindings/clock/qcom,rpmcc.h>
+ #include <dt-bindings/dma/qcom-gpi.h>
+ #include <dt-bindings/gpio/gpio.h>
+@@ -1836,6 +1837,87 @@ adreno_smmu: iommu@59a0000 {
+ 			#iommu-cells = <2>;
+ 		};
+ 
++		venus: video-codec@5a00000 {
++			compatible = "qcom,sm6125-venus", "qcom,sc7180-venus";
++			reg = <0x0 0x05a00000 0x0 0x100000>;
++			interrupts = <GIC_SPI 225 IRQ_TYPE_LEVEL_HIGH>;
++
++			clocks = <&videocc VIDEO_CC_VENUS_CTL_CORE_CLK>,
++				 <&videocc VIDEO_CC_VENUS_AHB_CLK>,
++				 <&videocc VIDEO_CC_VENUS_CTL_AXI_CLK>,
++				 <&videocc VIDEO_CC_VCODEC0_CORE_CLK>,
++				 <&videocc VIDEO_CC_VCODEC0_AXI_CLK>;
++			clock-names = "core",
++				      "iface",
++				      "bus",
++				      "vcodec0_core",
++				      "vcodec0_bus";
++
++			power-domains = <&videocc VENUS_GDSC>,
++					<&videocc VCODEC0_GDSC>,
++					<&rpmpd RPMPD_VDDCX>;
++			power-domain-names = "venus",
++					     "vcodec0",
++					     "cx";
++
++			operating-points-v2 = <&venus_opp_table>;
++
++			interconnects = <&mmnrt_virt MASTER_VIDEO_P0 RPM_ALWAYS_TAG
++					 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>,
++					<&bimc MASTER_AMPSS_M0 RPM_ACTIVE_TAG
++					 &config_noc SLAVE_VENUS_CFG RPM_ACTIVE_TAG>;
++			interconnect-names = "video-mem",
++					     "cpu-cfg";
++
++			/* venus_ns context bank: SIDs 0x840 and 0x860 */
++			iommus = <&apps_smmu 0x840 0x20>;
++
++			memory-region = <&venus_mem>;
++
++			status = "disabled";
++
++			venus_opp_table: opp-table {
++				compatible = "operating-points-v2";
++
++				opp-133333333 {
++					opp-hz = /bits/ 64 <133333333>;
++					required-opps = <&rpmpd_opp_low_svs>;
++				};
++
++				opp-240000000 {
++					opp-hz = /bits/ 64 <240000000>;
++					required-opps = <&rpmpd_opp_svs>;
++				};
++
++				opp-300000000 {
++					opp-hz = /bits/ 64 <300000000>;
++					required-opps = <&rpmpd_opp_svs_plus>;
++				};
++
++				opp-380000000 {
++					opp-hz = /bits/ 64 <380000000>;
++					required-opps = <&rpmpd_opp_nom>;
++				};
++
++				opp-410000000 {
++					opp-hz = /bits/ 64 <410000000>;
++					required-opps = <&rpmpd_opp_nom_plus>;
++				};
++			};
++		};
++
++		videocc: clock-controller@5b00000 {
++			compatible = "qcom,sm6125-videocc";
++			reg = <0x0 0x05b00000 0x0 0x10000>;
++			clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>,
++				 <&sleep_clk>;
++			power-domains = <&rpmpd RPMPD_VDDCX>;
++			required-opps = <&rpmpd_opp_low_svs>;
++			#clock-cells = <1>;
++			#reset-cells = <1>;
++			#power-domain-cells = <1>;
++		};
++
+ 		mdss: display-subsystem@5e00000 {
+ 			compatible = "qcom,sm6125-mdss";
+ 			reg = <0x0 0x05e00000 0x0 0x1000>;
+-- 
+2.53.0
+

@@ -1,0 +1,275 @@
+From fdbf8840f58f7d909ffab701c5dc52a7e0dcdb68 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:43:19 +0000
+Subject: [PATCH 19/25] arm64: dts: qcom: sm6125: add interconnects to the QUP
+ serial engines
+
+Give every GENI serial engine its QUP core and register (CPU to QUP
+config) paths, and the I2C engines also their DMA path to DDR, as the
+vendor qupv3 wrappers vote for (QUP core, QUP to EBI) and as SM6115
+does. Without them the geni drivers cannot keep the QUP core clock up
+once the interconnect providers drop unused bandwidth.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 132 +++++++++++++++++++++++++++
+ 1 file changed, 132 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 091e288c3..b3a47db4f 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -1034,6 +1034,15 @@ i2c0: i2c@4a80000 {
+ 				dmas = <&gpi_dma0 0 0 QCOM_GPI_I2C>,
+ 				       <&gpi_dma0 1 0 QCOM_GPI_I2C>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_0 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_0 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_0 RPM_ALWAYS_TAG>,
++						<&system_noc MASTER_QUP_0 RPM_ALWAYS_TAG
++						 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config",
++						     "qup-memory";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1051,6 +1060,12 @@ spi0: spi@4a80000 {
+ 				dmas = <&gpi_dma0 0 0 QCOM_GPI_SPI>,
+ 				       <&gpi_dma0 1 0 QCOM_GPI_SPI>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_0 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_0 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1068,6 +1083,15 @@ i2c1: i2c@4a84000 {
+ 				dmas = <&gpi_dma0 0 1 QCOM_GPI_I2C>,
+ 				       <&gpi_dma0 1 1 QCOM_GPI_I2C>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_0 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_0 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_0 RPM_ALWAYS_TAG>,
++						<&system_noc MASTER_QUP_0 RPM_ALWAYS_TAG
++						 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config",
++						     "qup-memory";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1085,6 +1109,15 @@ i2c2: i2c@4a88000 {
+ 				dmas = <&gpi_dma0 0 2 QCOM_GPI_I2C>,
+ 				       <&gpi_dma0 1 2 QCOM_GPI_I2C>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_0 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_0 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_0 RPM_ALWAYS_TAG>,
++						<&system_noc MASTER_QUP_0 RPM_ALWAYS_TAG
++						 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config",
++						     "qup-memory";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1102,6 +1135,12 @@ spi2: spi@4a88000 {
+ 				dmas = <&gpi_dma0 0 2 QCOM_GPI_SPI>,
+ 				       <&gpi_dma0 1 2 QCOM_GPI_SPI>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_0 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_0 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1119,6 +1158,15 @@ i2c3: i2c@4a8c000 {
+ 				dmas = <&gpi_dma0 0 3 QCOM_GPI_I2C>,
+ 				       <&gpi_dma0 1 3 QCOM_GPI_I2C>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_0 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_0 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_0 RPM_ALWAYS_TAG>,
++						<&system_noc MASTER_QUP_0 RPM_ALWAYS_TAG
++						 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config",
++						     "qup-memory";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1136,6 +1184,15 @@ i2c4: i2c@4a90000 {
+ 				dmas = <&gpi_dma0 0 4 QCOM_GPI_I2C>,
+ 				       <&gpi_dma0 1 4 QCOM_GPI_I2C>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_0 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_0 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_0 RPM_ALWAYS_TAG>,
++						<&system_noc MASTER_QUP_0 RPM_ALWAYS_TAG
++						 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config",
++						     "qup-memory";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1149,6 +1206,12 @@ uart4: serial@4a90000 {
+ 				interrupts = <GIC_SPI 331 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&qup_uart4_default>;
+ 				pinctrl-names = "default";
++				interconnects = <&clk_virt MASTER_QUP_CORE_0 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_0 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config";
+ 				status = "disabled";
+ 			};
+ 		};
+@@ -1195,6 +1258,15 @@ i2c5: i2c@4c80000 {
+ 				dmas = <&gpi_dma1 0 0 QCOM_GPI_I2C>,
+ 				       <&gpi_dma1 1 0 QCOM_GPI_I2C>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_1 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_1 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_1 RPM_ALWAYS_TAG>,
++						<&system_noc MASTER_QUP_1 RPM_ALWAYS_TAG
++						 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config",
++						     "qup-memory";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1212,6 +1284,12 @@ spi5: spi@4c80000 {
+ 				dmas = <&gpi_dma1 0 0 QCOM_GPI_SPI>,
+ 				       <&gpi_dma1 1 0 QCOM_GPI_SPI>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_1 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_1 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_1 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1229,6 +1307,15 @@ i2c6: i2c@4c84000 {
+ 				dmas = <&gpi_dma1 0 1 QCOM_GPI_I2C>,
+ 				       <&gpi_dma1 1 1 QCOM_GPI_I2C>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_1 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_1 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_1 RPM_ALWAYS_TAG>,
++						<&system_noc MASTER_QUP_1 RPM_ALWAYS_TAG
++						 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config",
++						     "qup-memory";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1246,6 +1333,12 @@ spi6: spi@4c84000 {
+ 				dmas = <&gpi_dma1 0 1 QCOM_GPI_SPI>,
+ 				       <&gpi_dma1 1 1 QCOM_GPI_SPI>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_1 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_1 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_1 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1263,6 +1356,15 @@ i2c7: i2c@4c88000 {
+ 				dmas = <&gpi_dma1 0 2 QCOM_GPI_I2C>,
+ 				       <&gpi_dma1 1 2 QCOM_GPI_I2C>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_1 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_1 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_1 RPM_ALWAYS_TAG>,
++						<&system_noc MASTER_QUP_1 RPM_ALWAYS_TAG
++						 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config",
++						     "qup-memory";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1280,6 +1382,15 @@ i2c8: i2c@4c8c000 {
+ 				dmas = <&gpi_dma1 0 3 QCOM_GPI_I2C>,
+ 				       <&gpi_dma1 1 3 QCOM_GPI_I2C>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_1 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_1 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_1 RPM_ALWAYS_TAG>,
++						<&system_noc MASTER_QUP_1 RPM_ALWAYS_TAG
++						 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config",
++						     "qup-memory";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1297,6 +1408,12 @@ spi8: spi@4c8c000 {
+ 				dmas = <&gpi_dma1 0 3 QCOM_GPI_SPI>,
+ 				       <&gpi_dma1 1 3 QCOM_GPI_SPI>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_1 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_1 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_1 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1314,6 +1431,15 @@ i2c9: i2c@4c90000 {
+ 				dmas = <&gpi_dma1 0 4 QCOM_GPI_I2C>,
+ 				       <&gpi_dma1 1 4 QCOM_GPI_I2C>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_1 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_1 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_1 RPM_ALWAYS_TAG>,
++						<&system_noc MASTER_QUP_1 RPM_ALWAYS_TAG
++						 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config",
++						     "qup-memory";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+@@ -1331,6 +1457,12 @@ spi9: spi@4c90000 {
+ 				dmas = <&gpi_dma1 0 4 QCOM_GPI_SPI>,
+ 				       <&gpi_dma1 1 4 QCOM_GPI_SPI>;
+ 				dma-names = "tx", "rx";
++				interconnects = <&clk_virt MASTER_QUP_CORE_1 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_1 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_1 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config";
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				status = "disabled";
+-- 
+2.53.0
+

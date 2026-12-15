@@ -1,0 +1,308 @@
+From 85b8c24621728ac0ae010fd09ec71b7c38f1d211 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 11:53:36 +0000
+Subject: [PATCH] soc: qcom: add Motorola unit information for the modem (SMEM
+ item 134)
+
+Motorola's modem firmware reads a "unit info" structure from SMEM vendor
+item 134 (SMEM_ID_VENDOR0): device and radio name, carrier, baseband,
+hardware revision, power-up reason and serial number, which the boot
+loader hands to the kernel in /chosen and on the command line. Motorola's
+own kernels allocate the item and fill it before the modem starts; a
+mainline kernel leaves it missing, so the modem boots without the data
+its Motorola configuration expects. On the Moto G8 Plus (doha) the modem
+reports itself offline right after it comes up and refuses to go online,
+with no request from the AP.
+
+Port the SMEM part of Motorola's driver: allocate 1024 bytes for item 134
+and fill version 3 of the structure from the same sources, with the
+command line as fallback for the values Motorola reads from /chosen.
+SMEM is built in and the modem is started later from user space, so do
+it at late_initcall, retrying while SMEM has not probed. The serial
+number and barcode are identifiers and are never logged.
+
+Ported from Motorola's drivers/mmi_info/mmi_unit_info.c and
+mmi_info_main.c (GPL-2.0) in the msm-4.14 kernel for the Moto G8 Plus,
+Copyright (C) 2013, 2018 Motorola Mobility LLC; /proc/unitinfo and the
+other mmi_info parts are left out.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/qcom/Kconfig         |  12 ++
+ drivers/soc/qcom/Makefile        |   1 +
+ drivers/soc/qcom/mmi_unit_info.c | 227 +++++++++++++++++++++++++++++++
+ 3 files changed, 240 insertions(+)
+ create mode 100644 drivers/soc/qcom/mmi_unit_info.c
+
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+index b60ab2672..944301f3f 100644
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -78,6 +78,18 @@ config QCOM_MOTOROLA_DOHA_VARIANT
+ 	  panel name the boot loader passes in /chosen or on the command line.
+ 	  Without it the device tree's default variant (Tianma) is used.
+ 
++config QCOM_MMI_UNIT_INFO
++	bool "Motorola unit information for the modem"
++	depends on QCOM_SMEM=y
++	depends on OF
++	help
++	  Motorola's modem firmware reads the device, radio, carrier,
++	  baseband, hardware revision and power-up reason that the boot
++	  loader passes to the kernel from SMEM item 134, which Motorola's
++	  kernels fill before the modem starts.
++
++	  Say Y here on Motorola phones with a Qualcomm modem.
++
+ config QCOM_OCMEM
+ 	tristate "Qualcomm On Chip Memory (OCMEM) driver"
+ 	select QCOM_SCM
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index f15d57336..dbc2aa870 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -7,6 +7,7 @@ obj-$(CONFIG_QCOM_COMMAND_DB) += cmd-db.o
+ obj-$(CONFIG_QCOM_GSBI)	+=	qcom_gsbi.o
+ obj-$(CONFIG_QCOM_MDT_LOADER)	+= mdt_loader.o
+ obj-$(CONFIG_QCOM_MOTOROLA_DOHA_VARIANT)	+= motorola-doha-variant.o
++obj-$(CONFIG_QCOM_MMI_UNIT_INFO)	+= mmi_unit_info.o
+ obj-$(CONFIG_QCOM_OCMEM)	+= ocmem.o
+ obj-$(CONFIG_QCOM_PD_MAPPER)	+= qcom_pd_mapper.o
+ obj-$(CONFIG_QCOM_PDR_HELPERS)	+= pdr_interface.o
+diff --git a/drivers/soc/qcom/mmi_unit_info.c b/drivers/soc/qcom/mmi_unit_info.c
+new file mode 100644
+index 000000000..3aad67567
+--- /dev/null
++++ b/drivers/soc/qcom/mmi_unit_info.c
+@@ -0,0 +1,227 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Motorola unit information for the modem (SMEM item 134)
++ *
++ * Motorola's modem firmware reads a small structure from the SMEM vendor
++ * item 134 (SMEM_ID_VENDOR0): the device and radio name, carrier,
++ * baseband, hardware revision, power-up reason and serial number that the
++ * boot loader passes to the kernel. Motorola's own kernels allocate and
++ * fill it before the modem is started.
++ *
++ * Fill version 3 of that structure from /chosen and the command line,
++ * as Motorola's driver does, as soon as SMEM is available.
++ *
++ * Ported from Motorola's drivers/mmi_info/mmi_unit_info.c and
++ * mmi_info_main.c (GPL-2.0), msm-4.14 kernel for the Moto G8 Plus:
++ * Copyright (C) 2013 Motorola Mobility LLC
++ * Copyright (C) 2018 Motorola Mobility LLC
++ */
++
++#define pr_fmt(fmt) "mmi_unit_info: " fmt
++
++#include <linux/build_bug.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/of.h>
++#include <linux/printk.h>
++#include <linux/slab.h>
++#include <linux/soc/qcom/smem.h>
++#include <linux/stddef.h>
++#include <linux/string.h>
++#include <linux/types.h>
++#include <linux/workqueue.h>
++
++#define SMEM_ID_VENDOR0		134
++#define MMI_UNIT_INFO_SIZE	1024
++#define MMI_UNIT_INFO_VER	3
++
++#define BARCODE_MAX_LEN		65
++#define MACHINE_MAX_LEN		33
++#define CARRIER_MAX_LEN		65
++#define BASEBAND_MAX_LEN	97
++#define DEVICE_MAX_LEN		33
++#define RADIO_MAX_LEN		33
++
++/* Layout shared with the modem firmware: natural alignment, not packed */
++struct mmi_unit_info {
++	u32 version;
++	u32 system_rev;
++	u32 system_serial_low;
++	u32 system_serial_high;
++	char machine[MACHINE_MAX_LEN];
++	char barcode[BARCODE_MAX_LEN];
++	char carrier[CARRIER_MAX_LEN];
++	char baseband[BASEBAND_MAX_LEN];
++	char device[DEVICE_MAX_LEN];
++	u32 radio;
++	u32 powerup_reason;
++	char radio_str[RADIO_MAX_LEN];
++};
++
++static_assert(offsetof(struct mmi_unit_info, radio) == 312);
++static_assert(offsetof(struct mmi_unit_info, radio_str) == 320);
++static_assert(sizeof(struct mmi_unit_info) <= MMI_UNIT_INFO_SIZE);
++
++#define MMI_RETRY_DELAY		msecs_to_jiffies(100)
++#define MMI_RETRIES		300
++
++static unsigned int mmi_tries;
++
++/*
++ * Copy the value of "key=" on the command line in /chosen/bootargs to
++ * @buf. Returns true if the key was found.
++ */
++static bool mmi_get_bootarg(const char *bootargs, const char *key,
++			    char *buf, size_t len)
++{
++	size_t klen = strlen(key);
++	const char *p = bootargs;
++
++	while ((p = strstr(p, key))) {
++		if ((p == bootargs || p[-1] == ' ') && p[klen] == '=') {
++			const char *v = p + klen + 1;
++
++			strscpy(buf, v, min(len, strcspn(v, " ") + 1));
++			return true;
++		}
++		p += klen;
++	}
++
++	return false;
++}
++
++static void mmi_fill(struct mmi_unit_info *mui)
++{
++	struct device_node *chosen = of_chosen;
++	const char *bootargs = "";
++	const char *str;
++	char hex[RADIO_MAX_LEN];
++	bool rev, pu;
++
++	mui->version = MMI_UNIT_INFO_VER;
++
++	if (chosen)
++		of_property_read_string(chosen, "bootargs", &bootargs);
++
++	/* Same sources as Motorola's driver, with the command line as fallback */
++	rev = chosen && !of_property_read_u32(chosen, "linux,hwrev",
++					      &mui->system_rev);
++	if (!rev && mmi_get_bootarg(bootargs, "androidboot.hwrev", hex, sizeof(hex)))
++		rev = !kstrtou32(hex, 0, &mui->system_rev);
++
++	pu = chosen && !of_property_read_u32(chosen, "mmi,powerup_reason",
++					     &mui->powerup_reason);
++	if (!pu && mmi_get_bootarg(bootargs, "androidboot.powerup_reason", hex, sizeof(hex)))
++		pu = !kstrtou32(hex, 0, &mui->powerup_reason);
++
++	if (chosen) {
++		of_property_read_u32(chosen, "linux,seriallow",
++				     &mui->system_serial_low);
++		of_property_read_u32(chosen, "linux,serialhigh",
++				     &mui->system_serial_high);
++	}
++
++	if (chosen && !of_property_read_string(chosen, "mmi,baseband", &str))
++		strscpy(mui->baseband, str, sizeof(mui->baseband));
++	else
++		mmi_get_bootarg(bootargs, "androidboot.baseband", mui->baseband,
++				sizeof(mui->baseband));
++
++	mmi_get_bootarg(bootargs, "androidboot.serialno", mui->barcode,
++			sizeof(mui->barcode));
++	mmi_get_bootarg(bootargs, "androidboot.carrier", mui->carrier,
++			sizeof(mui->carrier));
++	mmi_get_bootarg(bootargs, "androidboot.device", mui->device,
++			sizeof(mui->device));
++
++	/* Motorola parses the radio name as hex; names like "ROWN" give 0 */
++	if (mmi_get_bootarg(bootargs, "androidboot.radio", mui->radio_str,
++			    sizeof(mui->radio_str)) &&
++	    kstrtou32(mui->radio_str, 16, &mui->radio))
++		mui->radio = 0;
++
++	/* The serial number and barcode are identifiers: never log them */
++	pr_info("v%u: device '%s', radio '%s' (0x%x), carrier '%s', baseband '%s', hwrev %s0x%x, powerup reason %s0x%x, serial %s, barcode %s\n",
++		mui->version, mui->device, mui->radio_str, mui->radio,
++		mui->carrier, mui->baseband, rev ? "" : "unset ",
++		mui->system_rev, pu ? "" : "unset ", mui->powerup_reason,
++		mui->system_serial_low || mui->system_serial_high ? "set" : "unset",
++		mui->barcode[0] ? "set" : "unset");
++}
++
++static void mmi_unit_info_work(struct work_struct *work);
++static DECLARE_DELAYED_WORK(mmi_work, mmi_unit_info_work);
++
++static int mmi_unit_info_setup(void)
++{
++	struct mmi_unit_info *mui;
++	size_t size;
++	void *item;
++	int ret;
++
++	ret = qcom_smem_alloc(QCOM_SMEM_HOST_ANY, SMEM_ID_VENDOR0,
++			      MMI_UNIT_INFO_SIZE);
++	if (ret == -EEXIST) {
++		/* Motorola's driver leaves an existing item alone too */
++		item = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_ID_VENDOR0, &size);
++		pr_info("item %d already exists (%zd bytes), not written\n",
++			SMEM_ID_VENDOR0, IS_ERR(item) ? PTR_ERR(item) : size);
++		return 0;
++	}
++	if (ret)
++		return ret;
++
++	item = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_ID_VENDOR0, &size);
++	if (IS_ERR(item))
++		return PTR_ERR(item);
++	if (size < MMI_UNIT_INFO_SIZE) {
++		pr_err("item %d is %zu bytes, expected %d\n", SMEM_ID_VENDOR0,
++		       size, MMI_UNIT_INFO_SIZE);
++		return -EINVAL;
++	}
++
++	mui = kzalloc(MMI_UNIT_INFO_SIZE, GFP_KERNEL);
++	if (!mui)
++		return -ENOMEM;
++
++	mmi_fill(mui);
++	memcpy_toio((void __iomem *)item, mui, MMI_UNIT_INFO_SIZE);
++	kfree(mui);
++
++	pr_info("item %d allocated, %d bytes\n", SMEM_ID_VENDOR0,
++		MMI_UNIT_INFO_SIZE);
++	return 0;
++}
++
++static void mmi_unit_info_work(struct work_struct *work)
++{
++	int ret = mmi_unit_info_setup();
++
++	if (ret == -EPROBE_DEFER && ++mmi_tries < MMI_RETRIES) {
++		schedule_delayed_work(&mmi_work, MMI_RETRY_DELAY);
++		return;
++	}
++	if (ret)
++		pr_err("failed to set up SMEM item %d: %d\n", SMEM_ID_VENDOR0,
++		       ret);
++}
++
++/*
++ * The modem is started from user space or by its remoteproc driver, both
++ * after the built-in SMEM driver has normally probed. Should SMEM probe
++ * later, retry every 100 ms for up to 30 s.
++ */
++static int __init mmi_unit_info_init(void)
++{
++	int ret = mmi_unit_info_setup();
++
++	if (ret == -EPROBE_DEFER)
++		schedule_delayed_work(&mmi_work, MMI_RETRY_DELAY);
++	else if (ret)
++		pr_err("failed to set up SMEM item %d: %d\n", SMEM_ID_VENDOR0,
++		       ret);
++	return 0;
++}
++late_initcall(mmi_unit_info_init);
+-- 
+2.53.0
+

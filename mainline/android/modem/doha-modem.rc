@@ -1,0 +1,49 @@
+# doha on a mainline kernel (doha_android#184, M7b): the modem under
+# Android init, as the test init of #150 starts it (docs/mainline/MODEM.md).
+# Order: tqftpserv, then doha-rmtfs-prep (EFS read-only), then rmtfs,
+# which starts the modem's remoteproc itself (-s) once it serves. ath10k_snoc then finds the WLAN firmware's QMI
+# service and registers wlan0 (WIFI.md). Root, as Qualcomm's own
+# rmt_storage and tftp_server run; SELinux domains come with enforcing.
+
+# Serves /vendor/firmware/<modem firmware dir>/ (modem.mdt's directory:
+# mcfg, wlanmdsp.mbn) read-only and keeps the modem's /readwrite files in
+# /data/vendor/tmp/tqftpserv, filled from the phone's persist by
+# doha-modem-rfs before it starts (0700 root: it runs as root).
+service vendor.tqftpserv /vendor/bin/tqftpserv
+    user root
+    group root
+    disabled
+
+service vendor.doha_rmtfs_prep /vendor/bin/doha-rmtfs-prep
+    user root
+    group root
+    oneshot
+    disabled
+
+# -r: read-only. EFS writes go to a buffer in memory and are lost at
+#     exit; the partitions are opened O_RDONLY (storage.c).
+# -P -o /mnt/vendor/rmtfs: a directory doha-rmtfs-prep fills with symlinks
+#     to each phone's own EFS partitions (so the image holds no IMEI or
+#     calibration and works on any doha) and the FSG image unpacked from
+#     the fsg partition for this phone's variant (#222).
+# -s: start the modem's remoteproc when serving, stop it when rmtfs
+#     exits on SIGTERM/SIGINT. init's `stop` and a crash don't get there
+#     (SIGKILL): the modem keeps running without rmtfs until init
+#     restarts it, and the new rmtfs' `start` fails harmlessly (busy).
+# -v: log each open, buffer and I/O request.
+service vendor.rmtfs /vendor/bin/rmtfs -r -P -o /mnt/vendor/rmtfs -s -v
+    user root
+    group root
+    disabled
+
+on post-fs-data
+    mkdir /data/vendor/tmp 0700 root root
+    # persist's rfs/msm/mpss/ into /readwrite, when empty (#222); exec
+    # blocks init until it is done. Failure only logs: the modem then
+    # stays offline as before.
+    exec - root root -- /vendor/bin/doha-modem-rfs
+    start vendor.tqftpserv
+    start vendor.doha_rmtfs_prep
+
+on property:vendor.doha.efs_ro=1 && property:init.svc.vendor.tqftpserv=running
+    start vendor.rmtfs

@@ -1,0 +1,207 @@
+From 5e4591690eb4a58a86130c5dc6bdc9977ea6eed3 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:20:38 +0000
+Subject: [PATCH 14/15] arm64: dts: qcom: sm6125-motorola-doha: enable DSI
+ panel, GPU, DSPs, Wi-Fi
+
+Second bring-up step for the Moto G8 Plus.
+
+Display: enable MDSS, DSI0 and its 14 nm PHY with the Tianma FT8719
+panel (the test unit's). The panel reset is TLMM 90 and the DSI analog
+supply L18, the panel I/O supply L9 and the TE pin TLMM 89, all from the
+vendor device tree. The +/-5.5 V LCD bias comes from the PMI632 LCDB,
+which has no mainline driver; the bootloader leaves it on for the
+splash screen, so it is described as two always-on fixed regulators
+for now. The simple-framebuffer node stays as the console fallback in
+case the DSI path does not come up (booting with msm.modeset=0).
+
+GPU: enable the Adreno 610 with the zap shader from the phone's modem
+partition.
+
+Remote processors: enable the modem, ADSP and CDSP. The firmware names
+point to the split .mdt images the phone already carries, under the
+usual per-device directory.
+
+Wi-Fi: enable the WCN3990 with the supplies from the vendor icnss node
+(L8 CX/MX, L16 XO, L17 RFA, L23 chain 0).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 129 +++++++++++++++++-
+ 1 file changed, 127 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 29c5d3188..4787f0e93 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -2,8 +2,9 @@
+ /*
+  * Motorola Moto G8 Plus (doha), first-boot device tree.
+  *
+- * Bring-up only: simple-framebuffer console, ramoops at the same place as
+- * the stock 4.14 kernel, eMMC, SD card, keys and USB peripheral mode.
++ * Bring-up: ramoops at the same place as the stock 4.14 kernel, eMMC, SD
++ * card, keys, USB peripheral mode, the DSI panel (with the bootloader's
++ * framebuffer as fallback console), GPU, remote processors and Wi-Fi.
+  */
+ 
+ /dts-v1/;
+@@ -69,6 +70,40 @@ key-volume-up {
+ 			wakeup-source;
+ 		};
+ 	};
++
++	/*
++	 * The panel's +/-5.5 V bias comes from the PMI632 LCDB block, which
++	 * has no mainline driver. The bootloader turns it on for its splash
++	 * screen and leaves it on, so describe it as two always-on fixed
++	 * regulators until a real LCDB driver exists. The panel driver's
++	 * enable/disable calls are then no-ops, and the bias stays on even
++	 * while the panel is off.
++	 */
++	lcdb_ldo: regulator-lcdb-ldo {
++		compatible = "regulator-fixed";
++		regulator-name = "lcdb_ldo";
++		regulator-min-microvolt = <5500000>;
++		regulator-max-microvolt = <5500000>;
++		regulator-always-on;
++		regulator-boot-on;
++	};
++
++	lcdb_ncp: regulator-lcdb-ncp {
++		compatible = "regulator-fixed";
++		regulator-name = "lcdb_ncp";
++		regulator-min-microvolt = <5500000>;
++		regulator-max-microvolt = <5500000>;
++		regulator-always-on;
++		regulator-boot-on;
++	};
++};
++
++&gpu {
++	status = "okay";
++};
++
++&gpu_zap_shader {
++	firmware-name = "qcom/sm6125/motorola/doha/a610_zap.mdt";
+ };
+ 
+ &hsusb_phy1 {
+@@ -78,6 +113,51 @@ &hsusb_phy1 {
+ 	status = "okay";
+ };
+ 
++&mdss {
++	status = "okay";
++};
++
++&mdss_dsi0 {
++	vdda-supply = <&vreg_l18a>;
++	status = "okay";
++
++	/*
++	 * doha ships with a Tianma/FT8719 or a Himax HX83112A panel; the
++	 * bootloader tells them apart, the DT cannot. This is the Tianma
++	 * one (the test unit). Units with the Himax panel need
++	 * "motorola,doha-ds-hx83112a" here.
++	 */
++	panel: panel@0 {
++		compatible = "motorola,doha-tianma-ft8719";
++		reg = <0>;
++
++		reset-gpios = <&tlmm 90 GPIO_ACTIVE_LOW>;
++
++		vddio-supply = <&vreg_l9a>;
++		vsp-supply = <&lcdb_ldo>;
++		vsn-supply = <&lcdb_ncp>;
++
++		pinctrl-0 = <&mdss_dsi_active &mdss_te_active>;
++		pinctrl-1 = <&mdss_dsi_sleep &mdss_te_active>;
++		pinctrl-names = "default", "sleep";
++
++		port {
++			panel_in: endpoint {
++				remote-endpoint = <&mdss_dsi0_out>;
++			};
++		};
++	};
++};
++
++&mdss_dsi0_out {
++	remote-endpoint = <&panel_in>;
++	data-lanes = <0 1 2 3>;
++};
++
++&mdss_dsi0_phy {
++	status = "okay";
++};
++
+ &pm6125_gpios {
+ 	vol_up_n: vol-up-n-state {
+ 		pins = "gpio9";
+@@ -101,6 +181,21 @@ &qupv3_id_0 {
+ 	status = "okay";
+ };
+ 
++&remoteproc_adsp {
++	firmware-name = "qcom/sm6125/motorola/doha/adsp.mdt";
++	status = "okay";
++};
++
++&remoteproc_cdsp {
++	firmware-name = "qcom/sm6125/motorola/doha/cdsp.mdt";
++	status = "okay";
++};
++
++&remoteproc_mpss {
++	firmware-name = "qcom/sm6125/motorola/doha/modem.mdt";
++	status = "okay";
++};
++
+ &rpm_requests {
+ 	regulators-0 {
+ 		compatible = "qcom,rpm-pm6125-regulators";
+@@ -274,6 +369,27 @@ &sdhc_2 {
+ 
+ &tlmm {
+ 	gpio-reserved-ranges = <0 4>, <22 2>, <28 6>;
++
++	mdss_te_active: mdss-te-active-state {
++		pins = "gpio89";
++		function = "mdp_vsync";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
++	mdss_dsi_active: mdss-dsi-active-state {
++		pins = "gpio90";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	mdss_dsi_sleep: mdss-dsi-sleep-state {
++		pins = "gpio90";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
+ };
+ 
+ &uart4 {
+@@ -287,3 +403,12 @@ &usb3 {
+ &usb3_dwc3 {
+ 	dr_mode = "peripheral";
+ };
++
++&wifi {
++	vdd-0.8-cx-mx-supply = <&vreg_l8a>;
++	vdd-1.8-xo-supply = <&vreg_l16a>;
++	vdd-1.3-rfa-supply = <&vreg_l17a>;
++	vdd-3.3-ch0-supply = <&vreg_l23a>;
++	qcom,calibration-variant = "Motorola_doha";
++	status = "okay";
++};
+-- 
+2.53.0
+

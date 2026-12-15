@@ -1,0 +1,18 @@
+diff --git a/alsa_utils/alsa_device_profile.c b/alsa_utils/alsa_device_profile.c
+index f47ee095..125e087e 100644
+--- a/alsa_utils/alsa_device_profile.c
++++ b/alsa_utils/alsa_device_profile.c
+@@ -453,6 +453,13 @@ bool profile_fill_builtin_device_info(alsa_device_profile* profile, struct pcm_c
+     if (period_size_multiplier <= 0) period_size_multiplier = 1;
+     profile->default_config.period_size =
+             period_size_multiplier * buffer_frame_count / period_count;
++    // A fixed period size in frames, for drivers that only accept some
++    // sizes: Qualcomm's q6asm wants multiples of 480 frames, which no
++    // multiplier/count pair makes of the HAL's power-of-two buffer within
++    // q6asm's 8-period limit. The AIDL HAL's I/O threads move data through
++    // a pipe, so the ALSA period need not divide the stream buffer.
++    int fixed_period_size = property_get_int32("ro.hardware.audio.tinyalsa.period_size", 0);
++    if (fixed_period_size > 0) profile->default_config.period_size = fixed_period_size;
+     profile->min_period_size = profile->max_period_size = profile->default_config.period_size;
+     profile->formats[0] = config->format;
+     profile->formats[1] = PCM_FORMAT_INVALID;

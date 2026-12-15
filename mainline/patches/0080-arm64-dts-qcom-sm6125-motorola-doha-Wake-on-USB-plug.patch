@@ -1,0 +1,32 @@
+From 8e1d75d28ee2a996bc6be8f741330a199f259c1b Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 12:00:00 +0100
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: Wake on USB plug-in
+
+Plugging in a charger or a USB cable should wake the phone from
+suspend, so the screen can show the charging state and Android can
+handle the USB connection. Mark the PMI632 Type-C block as a wakeup
+source; its cable attach, detach and VBUS interrupts are then armed for
+wakeup.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 2ffe3275a..a9fdd1f7c 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -383,6 +383,8 @@ &pmi632_charger {
+  * The SuperSpeed lanes aren't described (the QMP PHY isn't enabled).
+  */
+ &pmi632_typec {
++	wakeup-source;
++
+ 	status = "okay";
+ 
+ 	connector {
+-- 
+2.53.0
+

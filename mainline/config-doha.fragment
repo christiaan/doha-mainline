@@ -1,0 +1,253 @@
+# doha (Moto G8 Plus, SM6125) mainline boots, Forgejo #87.
+# Applied on top of arch/arm64/configs/defconfig with
+# scripts/kconfig/merge_config.sh. Boot 1: kernel log on the bootloader's
+# framebuffer (simple-framebuffer) and in ramoops, a tiny initramfs, an
+# ACM USB gadget. Boot 2 (docs/mainline/BOOT2.md) adds the DSI panel, GPU,
+# cpufreq, thermal and the remote processors. Our init loads no modules
+# (except the PMI632 charger in doha.chgtest/chgon runs, #153),
+# so everything boot 2 probes is built in.
+
+CONFIG_LOCALVERSION="-doha"
+CONFIG_LOCALVERSION_AUTO=n
+
+# Console on the bootloader framebuffer
+CONFIG_FB=y
+CONFIG_FB_SIMPLE=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY=y
+CONFIG_FONTS=y
+CONFIG_FONT_8x16=y
+CONFIG_FONT_TER16x32=y
+CONFIG_LOGO=n
+
+# ramoops at the stock kernel's address, so 4.14 can read it back
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+
+# SM6125 basics built in (no modules in the initramfs)
+CONFIG_ARCH_QCOM=y
+CONFIG_PINCTRL_SM6125=y
+CONFIG_SM_GCC_6125=y
+CONFIG_SM_DISPCC_6125=y
+CONFIG_QCOM_RPMPD=y
+CONFIG_REGULATOR_QCOM_SMD_RPM=y
+CONFIG_MMC_SDHCI_MSM=y
+CONFIG_SERIAL_QCOM_GENI=y
+CONFIG_SERIAL_QCOM_GENI_CONSOLE=y
+CONFIG_KEYBOARD_GPIO=y
+CONFIG_INPUT_PM8941_PWRKEY=y
+# The pwrkey and resin (volume down) nodes are children of PM6125's PON
+# node, created by the qcom-pon driver. arm64 defconfig builds it as a
+# module and nothing loads modules, so until #176 neither key existed.
+CONFIG_POWER_RESET_QCOM_PON=y
+CONFIG_RTC_DRV_PM8XXX=y
+
+# USB peripheral mode with a configfs ACM gadget (set up by our init)
+CONFIG_USB_DWC3=y
+CONFIG_USB_DWC3_QCOM=y
+CONFIG_PHY_QCOM_QUSB2=y
+CONFIG_USB_GADGET=y
+CONFIG_USB_LIBCOMPOSITE=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_CONFIGFS_SERIAL=y
+
+# Boot 2: display (MDSS/DPU/DSI, generated panel drivers, A610 GPU).
+# msm.modeset=0 on the command line falls back to simple-framebuffer.
+CONFIG_DRM=y
+# DRM_MSM=y needs these optional SoC drivers built in too (not used on SM6125)
+CONFIG_QCOM_LLCC=y
+CONFIG_QCOM_OCMEM=y
+CONFIG_QCOM_AOSS_QMP=y
+CONFIG_DRM_MSM=y
+CONFIG_DRM_MSM_DSI=y
+CONFIG_DRM_MSM_DSI_14NM_PHY=y
+CONFIG_DRM_PANEL_MOTOROLA_DOHA_FT8719=y
+CONFIG_DRM_PANEL_MOTOROLA_DOHA_HX83112A=y
+# PMI632 LCDB: the panels' +/-5.5 V bias (#154, docs/mainline/LCDB.md)
+CONFIG_REGULATOR_QCOM_LCDB=y
+CONFIG_BACKLIGHT_CLASS_DEVICE=y
+CONFIG_SM_GPUCC_6125=y
+
+# #130: QSEECOM trusted app load test (drivers/firmware/qcom/doha_ta_test.c,
+# patch 0052). The test is built into every image but does nothing unless
+# doha.tatest=1 is on the command line. QCOM_QSEECOM is already on in the
+# arm64 defconfig (its version call at boot predates #130); listed here
+# because the test depends on it.
+CONFIG_QCOM_QSEECOM=y
+CONFIG_QCOM_DOHA_TA_TEST=y
+
+# Boot 2: cpufreq (OSM via qcom-cpufreq-hw) and TSENS thermal zones
+CONFIG_ARM_QCOM_CPUFREQ_HW=y
+CONFIG_QCOM_TSENS=y
+
+# Boot 2: modem/ADSP/CDSP through PAS, GLINK, QRTR and the in-kernel
+# protection domain mapper. Firmware is not in the boot 2 initramfs, so
+# the DSPs only probe; see BOOT2.md for loading it.
+CONFIG_REMOTEPROC=y
+CONFIG_QCOM_Q6V5_PAS=y
+CONFIG_QCOM_MDT_LOADER=y
+CONFIG_QCOM_PIL_INFO=y
+CONFIG_QCOM_SYSMON=y
+CONFIG_QCOM_SMP2P=y
+CONFIG_QCOM_APCS_IPC=y
+CONFIG_RPMSG_QCOM_GLINK_SMEM=y
+CONFIG_QRTR=y
+CONFIG_QRTR_SMD=y
+CONFIG_QCOM_PD_MAPPER=y
+# Modem (#150, docs/mainline/MODEM.md): the rmtfs buffer driver, built
+# in because the init loads no modules (defconfig has it as =m).
+CONFIG_QCOM_RMTFS_MEM=y
+# Sensors (#156, docs/mainline/SENSORS.md): FastRPC for hexagonrpcd, which
+# serves the ADSP sensors PD its registry (=m in defconfig).
+CONFIG_QCOM_FASTRPC=y
+
+# Boot 3: SM6125 interconnect (patches 0016+, docs/mainline/INTERCONNECT.md)
+# and the CPU bandwidth monitor, the only CPU-to-DDR voter once the
+# NoC providers drop unused bandwidth.
+CONFIG_INTERCONNECT_QCOM_SM6125=y
+CONFIG_QCOM_ICC_BWMON=y
+
+# Boot 4: touchscreens on SPI2 (patches 0026+, docs/mainline/BOOT4.md) and
+# the panel/touch variant selector. Built in: our init loads no modules.
+# The SPI controller and GPI DMA are modules in arm64 defconfig. The touch
+# firmware must be in the initramfs (/lib/firmware/qcom/sm6125/motorola/doha/).
+CONFIG_SPI_QCOM_GENI=y
+CONFIG_QCOM_GPI_DMA=y
+CONFIG_TOUCHSCREEN_FOCALTECH_FT8719=y
+CONFIG_TOUCHSCREEN_HIMAX_HX83112A=y
+CONFIG_QCOM_MOTOROLA_DOHA_VARIANT=y
+
+# Boot 5 (docs/mainline/BOOT5.md): the init's report reads
+# /sys/devices/soc0 (socinfo is a module in arm64 defconfig) and scans the
+# kernel log, which needs room for a verbose (ignore_loglevel) boot.
+CONFIG_QCOM_SOCINFO=y
+CONFIG_LOG_BUF_SHIFT=18
+
+# Bluetooth (#152, docs/mainline/BLUETOOTH.md): WCN3950 on uart9 through
+# serdev and hci_qca. arm64 defconfig has BT, BT_QCA and RFKILL as
+# modules; our init loads none. The firmware (qca/cmbtfw*.tlv,
+# qca/cmnv*.bin) is in the initramfs.
+CONFIG_RFKILL=y
+CONFIG_BT=y
+CONFIG_BT_BREDR=y
+CONFIG_BT_LE=y
+CONFIG_BT_HCIUART=y
+CONFIG_BT_HCIUART_SERDEV=y
+CONFIG_BT_HCIUART_QCA=y
+CONFIG_BT_QCA=y
+CONFIG_SERIAL_DEV_BUS=y
+
+# Wi-Fi (#151, docs/mainline/WIFI.md): the WCN3950's WLAN core through
+# ath10k snoc, with the WLAN firmware on the modem (WLFW over QRTR).
+# defconfig has all of these as modules; our init loads none.
+# firmware-5.bin and board-2.bin are in the initramfs.
+CONFIG_CFG80211=y
+CONFIG_MAC80211=y
+CONFIG_ATH10K=y
+CONFIG_ATH10K_SNOC=y
+
+# Audio (#155, docs/mainline/AUDIO.md): CS35L41 amplifiers on i2c3,
+# CS48L32 codec on spi8. Built in: the test initramfs has no modules.
+CONFIG_I2C_QCOM_GENI=y
+CONFIG_I2C_CHARDEV=y
+CONFIG_SOUND=y
+CONFIG_SND=y
+CONFIG_SND_SOC=y
+CONFIG_SND_SOC_CS35L41_I2C=y
+CONFIG_SND_SOC_CS48L32=y
+CONFIG_QCOM_APR=y
+CONFIG_SND_SOC_QCOM=y
+CONFIG_SND_SOC_QDSP6=y
+CONFIG_SND_SOC_MOTOROLA_DOHA=y
+
+# Smaller image: only the Qualcomm platform
+CONFIG_ARCH_ACTIONS=n
+CONFIG_ARCH_AIROHA=n
+CONFIG_ARCH_SUNXI=n
+CONFIG_ARCH_ALPINE=n
+CONFIG_ARCH_APPLE=n
+CONFIG_ARCH_ARTPEC=n
+CONFIG_ARCH_ASPEED=n
+CONFIG_ARCH_AXIADO=n
+CONFIG_ARCH_BCM2835=n
+CONFIG_ARCH_BCM_IPROC=n
+CONFIG_ARCH_BCMBCA=n
+CONFIG_ARCH_BRCMSTB=n
+CONFIG_ARCH_BERLIN=n
+CONFIG_ARCH_BITMAIN=n
+CONFIG_ARCH_BLAIZE=n
+CONFIG_ARCH_BST=n
+CONFIG_ARCH_CIX=n
+CONFIG_ARCH_EXYNOS=n
+CONFIG_ARCH_GOOGLE=n
+CONFIG_ARCH_K3=n
+CONFIG_ARCH_LG1K=n
+CONFIG_ARCH_HISI=n
+CONFIG_ARCH_KEEMBAY=n
+CONFIG_ARCH_MEDIATEK=n
+CONFIG_ARCH_MESON=n
+CONFIG_ARCH_LAN969X=n
+CONFIG_ARCH_SPARX5=n
+CONFIG_ARCH_MMP=n
+CONFIG_ARCH_MVEBU=n
+CONFIG_ARCH_LAYERSCAPE=n
+CONFIG_ARCH_MXC=n
+CONFIG_ARCH_S32=n
+CONFIG_ARCH_MA35=n
+CONFIG_ARCH_NPCM=n
+CONFIG_ARCH_PENSANDO=n
+CONFIG_ARCH_REALTEK=n
+CONFIG_ARCH_RENESAS=n
+CONFIG_ARCH_ROCKCHIP=n
+CONFIG_ARCH_SEATTLE=n
+CONFIG_ARCH_INTEL_SOCFPGA=n
+CONFIG_ARCH_SOPHGO=n
+CONFIG_ARCH_STM32=n
+CONFIG_ARCH_SYNQUACER=n
+CONFIG_ARCH_TEGRA=n
+CONFIG_ARCH_TESLA_FSD=n
+CONFIG_ARCH_SPRD=n
+CONFIG_ARCH_THUNDER=n
+CONFIG_ARCH_THUNDER2=n
+CONFIG_ARCH_UNIPHIER=n
+CONFIG_ARCH_VEXPRESS=n
+CONFIG_ARCH_VISCONTI=n
+CONFIG_ARCH_XGENE=n
+CONFIG_ARCH_ZYNQMP=n
+
+# #153: PMI632 type-C port (dual role instead of forced peripheral), its
+# VBUS (OTG) regulator, the PMIC's ADC5 (battery voltage and thermistor,
+# USB input, charger temperature) and the charger driver. The charger is a
+# module on purpose: the test init loads it in doha.chgtest runs after a
+# register dump, so the dump before and after proves its probe and reads
+# write nothing (docs/mainline/PMI632-CHARGER.md).
+CONFIG_TYPEC=y
+CONFIG_TYPEC_TCPM=y
+CONFIG_TYPEC_QCOM_PMIC=y
+CONFIG_REGULATOR_QCOM_USB_VBUS=y
+CONFIG_QCOM_SPMI_ADC5=y
+CONFIG_CHARGER_QCOM_PMI632=m
+
+# #197: the SM6125 IPA (IP Accelerator, v4.2) and the rmnet driver on top
+# of it, for mobile data. Built in: the images have no module loading, and
+# the IPA must be up for the modem's own IPA handshake (rmnet_ipa0 appears
+# once the modem is running). arm64 defconfig has both as =m.
+CONFIG_QCOM_IPA=y
+CONFIG_RMNET=y
+
+# #223: Venus video decode/encode on SM6125 (docs/mainline/VIDEO.md): the
+# video clock controller and the V4L2 stateful codec driver, built in like
+# the other drivers (no module loading in the images).
+CONFIG_SM_VIDEOCC_6125=y
+CONFIG_MEDIA_SUPPORT=y
+CONFIG_MEDIA_PLATFORM_SUPPORT=y
+CONFIG_VIDEO_DEV=y
+CONFIG_MEDIA_PLATFORM_DRIVERS=y
+CONFIG_V4L_MEM2MEM_DRIVERS=y
+CONFIG_VIDEO_QCOM_VENUS=y
+CONFIG_QCOM_MMI_UNIT_INFO=y
+# Awinic AW8695 haptic driver (#234, patches 0073/0074)
+CONFIG_INPUT_AW8695=y

@@ -1,0 +1,291 @@
+From daf62c4f048d7fd27fa66ae532d4e083dd278889 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 11:45:42 +0000
+Subject: [PATCH 46/50] arm64: dts: qcom: sm6125-motorola-doha: add the audio
+ codec and amplifiers
+
+doha's loudspeaker and earpiece are driven by two Cirrus CS35L41
+boosted amplifiers on i2c3 (0x40 receiver, 0x41 speaker), fed by a
+Cirrus CS48L31/CS48L32 audio DSP on spi8. Describe the three chips so
+they probe; the sound card follows separately.
+
+Values come from the stock dtbo's entry 0, the one the bootloader
+picks on retail XT2019-1 units (androidboot.dtbo_idx=0, board rev
+DVT2 and later): receiver amp reset on tlmm 67 (tlmm 123 on EVT
+boards), codec interrupt on tlmm 123 (tlmm 97 on EVT). The codec gets
+no MCLK: entry 0 disables the PM6125 clock divider that only EVT1
+used, and its FLL runs from ASP1's bit clock.
+
+The downstream codec node drives tlmm 125 ("1.2 V enable") and PM6125
+GPIO6 ("BOB enable") high from its probe pinctrl state and never
+touches them again. Model them as fixed regulators: tlmm 125 as a
+switch behind S6 that feeds VDD_A/VDD_D, GPIO6 always on. S6 has no
+other consumer and the downstream driver sets it to 1.2 V, which the
+mainline one doesn't do, so fix it at 1.2 V. spi8's GPI DMA engine is
+enabled like spi2's.
+
+Tested with fastboot boot on an XT2019-1: both amplifiers report
+"CS35L41 (35a40), Revision: B0", the codec "CS48L31 revision A0 OTP4".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 197 +++++++++++++++++-
+ 1 file changed, 195 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index ae99b9a15..28c61a7da 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -15,6 +15,7 @@
+ #include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/input/input.h>
+ #include <dt-bindings/input/gpio-keys.h>
++#include <dt-bindings/interrupt-controller/irq.h>
+ #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+ #include "sm6125.dtsi"
+ #include "pm6125.dtsi"
+@@ -96,6 +97,43 @@ key-volume-up {
+ 			wakeup-source;
+ 		};
+ 	};
++
++	/*
++	 * The CS48L32's core supply. Downstream feeds VDD_A and VDD_D from
++	 * PM6125 S6 and drives tlmm 125 ("codec 1.2 V power enable") high
++	 * in the codec's probe pinctrl state, never switching it again.
++	 * What the GPIO gates isn't known (no schematic); modelled as a
++	 * switch behind S6, which the codec driver turns on and keeps on
++	 * while it is bound.
++	 */
++	vreg_codec_1p2: regulator-codec-1p2 {
++		compatible = "regulator-fixed";
++		regulator-name = "codec_1p2";
++		regulator-min-microvolt = <1200000>;
++		regulator-max-microvolt = <1200000>;
++		vin-supply = <&vreg_s6a>;
++		gpio = <&tlmm 125 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <1000>;
++		pinctrl-0 = <&codec_1p2_en>;
++		pinctrl-names = "default";
++	};
++
++	/*
++	 * PM6125 GPIO6, "BOB enable" in the downstream codec node: set high
++	 * by a pinctrl state and never read by any downstream driver, so
++	 * kept on for good here too (from boot on, no low glitch).
++	 */
++	vreg_codec_bob: regulator-codec-bob {
++		compatible = "regulator-fixed";
++		regulator-name = "codec_bob";
++		gpio = <&pm6125_gpios 6 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-always-on;
++		regulator-boot-on;
++		pinctrl-0 = <&codec_bob_en>;
++		pinctrl-names = "default";
++	};
+ };
+ 
+ /*
+@@ -112,6 +150,11 @@ &gpi_dma0 {
+ 	status = "okay";
+ };
+ 
++&gpi_dma1 {
++	/* the same for spi8 (CS48L32 audio codec) */
++	status = "okay";
++};
++
+ &gpu {
+ 	status = "okay";
+ };
+@@ -127,6 +170,65 @@ &hsusb_phy1 {
+ 	status = "okay";
+ };
+ 
++&i2c3 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	/*
++	 * Two CS35L41 boosted amplifiers, fed by the CS48L32's ASP2. Reset
++	 * and interrupt lines as in the stock dtbo's entry 0 (board rev
++	 * DVT2 and later, androidboot.dtbo_idx=0 on retail XT2019-1); EVT
++	 * boards had the receiver amp's reset on tlmm 123.
++	 */
++	cs35l41_rcv: amplifier@40 {
++		compatible = "cirrus,cs35l41";
++		reg = <0x40>;
++		#sound-dai-cells = <1>;
++		sound-name-prefix = "RCV";
++		cirrus,subsystem-id = "doha";
++
++		reset-gpios = <&tlmm 67 GPIO_ACTIVE_HIGH>;
++		interrupts-extended = <&tlmm 100 IRQ_TYPE_EDGE_FALLING>;
++		pinctrl-0 = <&amp_rcv_reset>, <&amp_rcv_irq>;
++		pinctrl-names = "default";
++
++		/* as downstream: VP really comes from the battery */
++		VA-supply = <&vreg_l9a>;
++		VP-supply = <&vreg_l9a>;
++
++		cirrus,boost-peak-milliamp = <3500>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio1-src-select = <1>;
++		cirrus,gpio2-src-select = <4>;
++		cirrus,gpio2-output-enable;
++	};
++
++	cs35l41_spk: amplifier@41 {
++		compatible = "cirrus,cs35l41";
++		reg = <0x41>;
++		#sound-dai-cells = <1>;
++		sound-name-prefix = "SPK";
++		cirrus,subsystem-id = "doha";
++
++		reset-gpios = <&tlmm 119 GPIO_ACTIVE_HIGH>;
++		interrupts-extended = <&tlmm 101 IRQ_TYPE_EDGE_FALLING>;
++		pinctrl-0 = <&amp_spk_reset>, <&amp_spk_irq>;
++		pinctrl-names = "default";
++
++		VA-supply = <&vreg_l9a>;
++		VP-supply = <&vreg_l9a>;
++
++		cirrus,boost-peak-milliamp = <3500>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++		cirrus,gpio2-output-enable;
++	};
++};
++
+ &mdss {
+ 	memory-region = <&cont_splash_mem>;
+ 	status = "okay";
+@@ -174,6 +276,13 @@ &mdss_dsi0_phy {
+ };
+ 
+ &pm6125_gpios {
++	codec_bob_en: codec-bob-en-state {
++		pins = "gpio6";
++		function = "normal";
++		power-source = <0>;
++		bias-disable;
++	};
++
+ 	vol_up_n: vol-up-n-state {
+ 		pins = "gpio9";
+ 		function = "normal";
+@@ -219,9 +328,14 @@ &rpm_requests {
+ 	regulators-0 {
+ 		compatible = "qcom,rpm-pm6125-regulators";
+ 
++		/*
++		 * Only the CS48L32 (VDD_A, VDD_D) uses S6. The downstream
++		 * codec driver sets it to 1.2 V; the mainline one sets no
++		 * voltage, so fix it here.
++		 */
+ 		vreg_s6a: s6 {
+-			regulator-min-microvolt = <936000>;
+-			regulator-max-microvolt = <1422000>;
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
+ 		};
+ 
+ 		vreg_l1a: l1 {
+@@ -487,9 +601,88 @@ touchscreen_hx83112a: touchscreen-hx83112a@0 {
+ 	};
+ };
+ 
++&spi8 {
++	status = "okay";
++
++	/*
++	 * Cirrus CS48L32 audio DSP: ASP1 to the SoC's primary MI2S, ASP2 to
++	 * the two CS35L41 amplifiers. No MCLK on retail boards: the stock
++	 * dtbo's entry 0 disables the PM6125 clock divider (only EVT1 used
++	 * it), and the FLL runs from ASP1's bit clock. Interrupt on tlmm
++	 * 123 from DVT2 on (tlmm 97 on EVT boards).
++	 */
++	cs48l32: codec@0 {
++		compatible = "cirrus,cs48l32";
++		reg = <0>;
++		spi-max-frequency = <20000000>;
++		#sound-dai-cells = <1>;
++
++		reset-gpios = <&tlmm 117 GPIO_ACTIVE_HIGH>;
++		interrupts-extended = <&tlmm 123 IRQ_TYPE_LEVEL_LOW>;
++		pinctrl-0 = <&codec_reset>, <&codec_irq>;
++		pinctrl-names = "default";
++
++		vdd-a-supply = <&vreg_codec_1p2>;
++		vdd-d-supply = <&vreg_codec_1p2>;
++		vdd-io-supply = <&vreg_l9a>;
++		vdd-cp-supply = <&vreg_l9a>;
++
++		cirrus,in-type = <0 0 0 0>;
++	};
++};
++
+ &tlmm {
+ 	gpio-reserved-ranges = <0 4>, <22 2>, <28 6>;
+ 
++	amp_rcv_reset: amp-rcv-reset-state {
++		pins = "gpio67";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
++	amp_rcv_irq: amp-rcv-irq-state {
++		pins = "gpio100";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
++	amp_spk_irq: amp-spk-irq-state {
++		pins = "gpio101";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
++	codec_reset: codec-reset-state {
++		pins = "gpio117";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
++	amp_spk_reset: amp-spk-reset-state {
++		pins = "gpio119";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
++	codec_irq: codec-irq-state {
++		pins = "gpio123";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
++	codec_1p2_en: codec-1p2-en-state {
++		pins = "gpio125";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	mdss_te_active: mdss-te-active-state {
+ 		pins = "gpio89";
+ 		function = "mdp_vsync";
+-- 
+2.53.0
+

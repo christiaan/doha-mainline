@@ -1,0 +1,176 @@
+--- a/usb/gadget/aidl/default/UsbGadget.cpp
++++ b/usb/gadget/aidl/default/UsbGadget.cpp
+@@ -140,10 +140,72 @@
+     return ScopedAStatus::ok();
+ }
+ 
+-Status UsbGadget::tearDownGadget() {
++// doha (#254): the gadget itself is built by init.doha.rc. This HAL only
++// names the mode in vendor.usb.config (init copies it to sys.usb.config)
++// and, where the gadget comes up at once, waits for sys.usb.state. The
++// FunctionFS modes (ffsmtp, ffsptp) are bound later by doha_usb_bind.sh,
++// once MtpServer has written the descriptors, so nothing waits for them:
++// MtpServer is started by the framework after this call returns.
++//
++// Return value: false if the property could not be set, or if the wait was
++// asked for and sys.usb.state never reached the requested config within 1 s
++// (callers map that to an error status; before, it was reported as SUCCESS).
++static bool setUsbConfig(const std::string &config, bool waitForState) {
++    if (!SetProperty("vendor.usb.config", config)) {
++        ALOGE("cannot set vendor.usb.config=%s", config.c_str());
++        return false;
++    }
++    if (!waitForState) return true;
++    for (int i = 0; i < 50; i++) {
++        if (GetProperty("sys.usb.state", "") == config) return true;
++        usleep(20000);
++    }
++    ALOGW("sys.usb.state is still %s, not %s", GetProperty("sys.usb.state", "").c_str(),
++          config.c_str());
++    return false;
++}
++
++// One main function plus adb, as the framework asks for them. The names
++// are the sys.usb.config values of init.doha.rc.
++static Status functionsToConfig(long functions, std::string *config, bool *needsFfsWait) {
++    const char *primary = nullptr;
++    long rest = functions & ~(long)GadgetFunction::ADB;
++    *needsFfsWait = false;
++
++    if (rest == GadgetFunction::MTP) {
++        primary = "ffsmtp";
++        *needsFfsWait = true;
++    } else if (rest == GadgetFunction::PTP) {
++        primary = "ffsptp";
++        *needsFfsWait = true;
++    } else if (rest == GadgetFunction::RNDIS) {
++        primary = "rndis";
++    } else if (rest == GadgetFunction::NCM) {
++        primary = "ncm";
++    } else if (rest == GadgetFunction::MIDI) {
++        primary = "midi";
++    } else if (rest != 0) {
++        // accessory and audio source need f_accessory/f_audio_source,
++        // which mainline doesn't have; combinations are not asked for
++        ALOGE("functions 0x%lx not supported", functions);
++        return Status::CONFIGURATION_NOT_SUPPORTED;
++    }
++
++    bool adb = (functions & GadgetFunction::ADB) != 0;
++    if (primary) {
++        *config = primary;
++        if (adb) *config += ",adb";
++    } else {
++        *config = adb ? "adb" : "none";
++    }
+     return Status::SUCCESS;
+ }
+ 
++Status UsbGadget::tearDownGadget() {
++    // "none" unlinks the functions and unbinds the UDC (AOSP's rc)
++    return setUsbConfig("none", true) ? Status::SUCCESS : Status::FUNCTIONS_NOT_APPLIED;
++}
++
+ ScopedAStatus UsbGadget::reset(const shared_ptr<IUsbGadgetCallback> &callback,
+         int64_t in_transactionId) {
+     if (callback)
+@@ -154,27 +216,21 @@
+ Status UsbGadget::setupFunctions(long functions,
+ 	const shared_ptr<IUsbGadgetCallback> &callback, uint64_t timeout,
+ 	int64_t in_transactionId) {
+-    bool ffsEnabled = false;
+-    if (timeout == 0) {
+-	ALOGI("timeout not setup");
+-    }
+-
+-    if ((functions & GadgetFunction::ADB) != 0) {
+-        ffsEnabled = true;
+-    }
+-
+-    if ((functions & GadgetFunction::NCM) != 0) {
+-        ALOGI("setCurrentUsbFunctions ncm");
+-    }
+-
+-    // Pull up the gadget right away when there are no ffs functions.
+-    if (!ffsEnabled) {
+-        mCurrentUsbFunctionsApplied = true;
+-        if (callback)
+-            callback->setCurrentUsbFunctionsCb(functions, Status::SUCCESS, in_transactionId);
+-        return Status::SUCCESS;
+-    }
++    (void)timeout;
++    std::string config;
++    bool needsFfsWait = false;
++    Status st = functionsToConfig(functions, &config, &needsFfsWait);
++    if (st != Status::SUCCESS) return st;
++
++    ALOGI("setCurrentUsbFunctions 0x%lx -> %s", functions, config.c_str());
++    // ffs modes are not waited for (bound later by doha_usb_bind.sh); the
++    // others (rndis, ncm, midi, adb, none) must be up after 1 s, else the
++    // framework is told so.
++    if (!setUsbConfig(config, !needsFfsWait)) return Status::FUNCTIONS_NOT_APPLIED;
+ 
++    mCurrentUsbFunctionsApplied = true;
++    if (callback)
++        callback->setCurrentUsbFunctionsCb(functions, Status::SUCCESS, in_transactionId);
+     return Status::SUCCESS;
+ }
+ 
+@@ -222,6 +278,29 @@
+     if (mGadgetIrqPath.empty())
+         getUsbGadgetIrqPath();
+ 
++    // doha (#254 p1215b): a request for the mode the gadget is already in
++    // changes nothing. At boot init binds the UDC for adb and usbd asks for
++    // exactly that about 300 ms later; tearing down and rebinding then
++    // pulled the gadget while the host was enumerating it, and the host
++    // port wedged. Both sys.usb.config and sys.usb.state must equal the
++    // request: a config that init accepted but never brought up (state
++    // differs) is not "already in that mode" and gets the full teardown.
++    // For the ffs modes doha_usb_bind.sh sets the state after binding.
++    {
++        std::string want;
++        bool unusedWait;
++        if (functionsToConfig(functions, &want, &unusedWait) == Status::SUCCESS &&
++            want == GetProperty("sys.usb.config", "") &&
++            want == GetProperty("sys.usb.state", "")) {
++            ALOGI("setCurrentUsbFunctions 0x%lx: already %s, nothing to do", functions,
++                  want.c_str());
++            mCurrentUsbFunctionsApplied = true;
++            if (callback)
++                callback->setCurrentUsbFunctionsCb(functions, Status::SUCCESS, in_transactionId);
++            return ScopedAStatus::ok();
++        }
++    }
++
+     // Unlink the gadget and stop the monitor if running.
+     Status status = tearDownGadget();
+     if (status != Status::SUCCESS) {
+@@ -233,17 +312,6 @@
+     // Leave the gadget pulled down to give time for the host to sense disconnect.
+     //usleep(kDisconnectWaitUs);
+ 
+-    if (functions == GadgetFunction::NONE) {
+-        if (callback == NULL)
+-            return ScopedAStatus::fromServiceSpecificErrorWithMessage(
+-                -1, "callback == NULL");
+-        ScopedAStatus ret = callback->setCurrentUsbFunctionsCb(functions, Status::SUCCESS, in_transactionId);
+-        if (!ret.isOk())
+-            ALOGE("Error while calling setCurrentUsbFunctionsCb %s", ret.getDescription().c_str());
+-        return ScopedAStatus::fromServiceSpecificErrorWithMessage(
+-                -1, "Error while calling setCurrentUsbFunctionsCb");
+-    }
+-
+     status = setupFunctions(functions, callback, timeoutMs, in_transactionId);
+     if (status != Status::SUCCESS) {
+         goto error;
+@@ -284,8 +352,7 @@
+     }
+ 
+     ALOGI("Usb Gadget setcurrent functions called successfully");
+-    return ScopedAStatus::fromServiceSpecificErrorWithMessage(
+-                -1, "Usb Gadget setcurrent functions called successfully");
++    return ScopedAStatus::ok();
+ 
+ 
+ error:

@@ -1,0 +1,56 @@
+From ae29d28c23cfc46eccfb37215765b79fbd78de4f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 15:38:19 +0000
+Subject: [PATCH 2/2] arm64: dts: qcom: sm6125-motorola-doha: add AW8695
+ haptics
+
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 32 +++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index a9fdd1f7c..a7aa41e08 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -350,6 +350,38 @@ &mdss_dsi0_phy {
+ 	status = "okay";
+ };
+ 
++&i2c1 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	/*
++	 * AW8695 LRA haptics (downstream trinket-doha-haptic-overlay.dtsi:
++	 * qupv3_se1_i2c = i2c1, address 0x5a). Reset is PMI632 GPIO4
++	 * (1.8 V domain, active low); the downstream IRQ line (tlmm 89) and
++	 * "haptic-context-gpio" (tlmm 118) are not used by the driver. The
++	 * firmware is the vendor's RAM waveform image, shipped in the vendor
++	 * partition.
++	 */
++	vibrator@5a {
++		compatible = "awinic,aw8695";
++		reg = <0x5a>;
++		reset-gpios = <&pmi632_gpios 4 GPIO_ACTIVE_LOW>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&haptics_reset_default>;
++		firmware-name = "aw8695_haptic_doha.bin";
++	};
++};
++
++&pmi632_gpios {
++	haptics_reset_default: haptics-reset-default-state {
++		pins = "gpio4";
++		function = "normal";
++		power-source = <1>;
++		bias-disable;
++		output-high;
++	};
++};
++
+ &pm6125_gpios {
+ 	codec_bob_en: codec-bob-en-state {
+ 		pins = "gpio6";
+-- 
+2.53.0
+

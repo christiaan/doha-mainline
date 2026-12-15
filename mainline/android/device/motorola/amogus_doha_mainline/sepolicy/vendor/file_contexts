@@ -1,0 +1,28 @@
+# doha on a mainline kernel (doha_android#158): the vendor policy is
+# empty in M0. Bring-up runs permissive (androidboot.selinux=permissive in
+# BoardConfig.mk) until M4; labels and domains are added from the
+# denials then (docs/mainline/ANDROID-USERSPACE.md, section 7).
+/vendor/bin/hw/radio-hal-open    u:object_r:hal_radio_open_exec:s0
+/vendor/bin/hw/gnss-hal-open    u:object_r:hal_gnss_open_exec:s0
+/vendor/bin/hw/vibrator-hal-open    u:object_r:hal_vibrator_default_exec:s0
+
+
+# MTP/PTP over FunctionFS (#254): /dev/usb-ffs/mtp and /dev/usb-ffs/ptp are
+# functionfs mounts. GUESS: no label is needed here. A functionfs mount's
+# files get the genfs label `functionfs`, which AOSP already lets
+# mediaprovider (MtpServer) read/write with the FUNCTIONFS_ENDPOINT_*
+# ioctls (private/mediaprovider.te), and init mount. The mount-point
+# directories made in init.doha.rc stay in the default /dev label. If the
+# first test shows avc denials on /dev/usb-ffs/mtp, label it here, e.g.
+# /dev/usb-ffs/mtp(/.*)?  u:object_r:functionfs:s0 (does not apply to the
+# mount's own files; only to the empty mount-point dir).
+
+# Sensors (#225, S3). Permissive with the rest of the product.
+/vendor/bin/hexagonrpcd                 u:object_r:doha_hexagonrpcd_exec:s0
+/vendor/bin/doha-sensors-run            u:object_r:doha_hexagonrpcd_exec:s0
+/vendor/bin/doha-sensors-prep           u:object_r:doha_sensors_prep_exec:s0
+/dev/fastrpc-adsp                       u:object_r:fastrpc_device:s0
+/dev/fastrpc-adsp-secure                u:object_r:fastrpc_device:s0
+/data/vendor/sensors(/.*)?              u:object_r:doha_sensors_data_file:s0
+# Sensors HAL (#225, S4)
+/vendor/bin/hw/android\.hardware\.sensors-service\.doha  u:object_r:hal_sensors_doha_exec:s0

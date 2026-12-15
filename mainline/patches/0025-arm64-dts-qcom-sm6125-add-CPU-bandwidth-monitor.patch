@@ -1,0 +1,84 @@
+From e1d32e8bb51532b205c683ee3f84f6938f2c299c Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:44:54 +0000
+Subject: [PATCH 25/25] arm64: dts: qcom: sm6125: add CPU bandwidth monitor
+
+Nothing else votes for CPU-to-DDR bandwidth on SM6125, so once the
+interconnect providers drop unused votes the CPUs would run with DDR at
+its lowest rate. Add the CPU BWMON (monitor block 0x01b8e200, SPI 421,
+from the vendor cpu-cpu-ddr-bwmon node) with the vendor LPDDR4X DDR
+levels (200-1804 MHz on an 8-byte EBI) as its OPP table.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 54 ++++++++++++++++++++++++++++
+ 1 file changed, 54 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 6bc945197..a4413ab41 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -828,6 +828,60 @@ rng: rng@1b53000 {
+ 			clock-names = "core";
+ 		};
+ 
++		pmu@1b8e200 {
++			compatible = "qcom,sm6125-cpu-bwmon", "qcom,sdm845-bwmon";
++			reg = <0x0 0x01b8e200 0x0 0x600>;
++			interrupts = <GIC_SPI 421 IRQ_TYPE_LEVEL_HIGH>;
++
++			operating-points-v2 = <&cpu_bwmon_opp_table>;
++			interconnects = <&bimc MASTER_AMPSS_M0 RPM_ACTIVE_TAG
++					 &bimc SLAVE_EBI_CH0 RPM_ACTIVE_TAG>;
++
++			cpu_bwmon_opp_table: opp-table {
++				compatible = "operating-points-v2";
++
++				opp-0 {
++					opp-peak-kBps = <(200 * 8 * 1000)>;
++				};
++
++				opp-1 {
++					opp-peak-kBps = <(300 * 8 * 1000)>;
++				};
++
++				opp-2 {
++					opp-peak-kBps = <(451 * 8 * 1000)>;
++				};
++
++				opp-3 {
++					opp-peak-kBps = <(547 * 8 * 1000)>;
++				};
++
++				opp-4 {
++					opp-peak-kBps = <(681 * 8 * 1000)>;
++				};
++
++				opp-5 {
++					opp-peak-kBps = <(768 * 8 * 1000)>;
++				};
++
++				opp-6 {
++					opp-peak-kBps = <(1017 * 8 * 1000)>;
++				};
++
++				opp-7 {
++					opp-peak-kBps = <(1353 * 8 * 1000)>;
++				};
++
++				opp-8 {
++					opp-peak-kBps = <(1555 * 8 * 1000)>;
++				};
++
++				opp-9 {
++					opp-peak-kBps = <(1804 * 8 * 1000)>;
++				};
++			};
++		};
++
+ 		spmi_bus: spmi@1c40000 {
+ 			compatible = "qcom,spmi-pmic-arb";
+ 			reg = <0x0 0x01c40000 0x0 0x1100>,
+-- 
+2.53.0
+

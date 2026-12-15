@@ -1,0 +1,17 @@
+# doha on a mainline kernel (doha_android#189, M8a): start the ADSP and
+# set the sound card's mixer for the example audio HAL (doha-audio-init.sh).
+# Not oneshot since #194: it stays running and sets the mixer again
+# whenever the card is registered anew (ADSP restart).
+# /vendor (ADSP firmware) and /system (tinymix) are mounted in the first
+# stage, so post-fs is early enough; the HAL starts later (class hal) and
+# only opens the PCM when the first stream starts.
+# stdio_to_kmsg: its few lines go to the kernel log.
+service doha-audio-init /vendor/bin/doha-audio-init
+    class core
+    user root
+    group root audio
+    disabled
+    stdio_to_kmsg
+
+on post-fs
+    start doha-audio-init

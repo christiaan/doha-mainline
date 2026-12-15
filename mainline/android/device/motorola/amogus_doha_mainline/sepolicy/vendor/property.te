@@ -1,0 +1,4 @@
+# vendor.usb.config (#254): the USB gadget HAL names the mode here and
+# init.doha.rc copies it to sys.usb.config. sys.usb.config is
+# usb_control_prop, which a vendor HAL may not set.
+vendor_internal_prop(vendor_usb_config_prop)

@@ -1,0 +1,918 @@
+From 36a9d61324cfb0d546a65b039c550dc978fa6061 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:57:02 +0000
+Subject: [PATCH 27/31] Input: add FocalTech FT8719 zero-flash SPI touchscreen
+ driver
+
+Add a driver for the touch function of the FocalTech FT8719 in-cell
+display driver IC on SPI, as used with the Tianma panel of the Motorola
+Moto G8 Plus (doha). The controller has no flash: after every reset the
+host enters the ROM boot loader, writes the firmware into program RAM,
+checks its ECC and starts it.
+
+The SPI framing, the firmware download and the 90-byte touch report
+with its CRC-16 are ported from the GPL focaltech_0flash_mmi driver in
+the phone's 4.14 kernel. The driver checks the boot loader ID before
+binding, reloads the firmware when a report shows the controller fell
+back to its boot loader, and can follow a DRM panel (powering up with
+it) when the node has a "panel" property.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/input/touchscreen/Kconfig            |  18 +
+ drivers/input/touchscreen/Makefile           |   1 +
+ drivers/input/touchscreen/focaltech_ft8719.c | 841 +++++++++++++++++++
+ 3 files changed, 860 insertions(+)
+ create mode 100644 drivers/input/touchscreen/focaltech_ft8719.c
+
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 9b9ae8ac3..42a653443 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -805,6 +805,24 @@ config TOUCHSCREEN_EDT_FT5X06
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called edt-ft5x06.
+ 
++config TOUCHSCREEN_FOCALTECH_FT8719
++	tristate "FocalTech FT8719 SPI (zero flash) touchscreen"
++	depends on SPI_MASTER
++	# Calls into the DRM panel code: with DRM=m it must not be built in
++	depends on DRM || !DRM
++	select CRC_CCITT
++	select FW_LOADER
++	help
++	  Say Y here to enable support for the touch function of FocalTech
++	  FT8719 in-cell display driver ICs on SPI, as used in the Motorola
++	  Moto G8 Plus. The controller has no flash; its firmware is loaded
++	  from the firmware search path at every power-up.
++
++	  If unsure, say N.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called focaltech_ft8719.
++
+ config TOUCHSCREEN_RASPBERRYPI_FW
+ 	tristate "Raspberry Pi's firmware base touch screen support"
+ 	depends on RASPBERRYPI_FIRMWARE || (RASPBERRYPI_FIRMWARE=n && COMPILE_TEST)
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index bfd9de833..7e99db66e 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -33,6 +33,7 @@ obj-$(CONFIG_TOUCHSCREEN_DA9034)	+= da9034-ts.o
+ obj-$(CONFIG_TOUCHSCREEN_DA9052)	+= da9052_tsi.o
+ obj-$(CONFIG_TOUCHSCREEN_DYNAPRO)	+= dynapro.o
+ obj-$(CONFIG_TOUCHSCREEN_EDT_FT5X06)	+= edt-ft5x06.o
++obj-$(CONFIG_TOUCHSCREEN_FOCALTECH_FT8719)	+= focaltech_ft8719.o
+ obj-$(CONFIG_TOUCHSCREEN_HAMPSHIRE)	+= hampshire.o
+ obj-$(CONFIG_TOUCHSCREEN_HYCON_HY46XX)	+= hycon-hy46xx.o
+ obj-$(CONFIG_TOUCHSCREEN_GUNZE)		+= gunze.o
+diff --git a/drivers/input/touchscreen/focaltech_ft8719.c b/drivers/input/touchscreen/focaltech_ft8719.c
+new file mode 100644
+index 000000000..dc279769a
+--- /dev/null
++++ b/drivers/input/touchscreen/focaltech_ft8719.c
+@@ -0,0 +1,841 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * FocalTech FT8719 in-cell touchscreen on SPI, "zero flash" variant: the
++ * controller has no flash, so the host loads its firmware into program RAM
++ * after every reset.
++ *
++ * Protocol taken from the GPL "focaltech_0flash_mmi" driver in the Motorola
++ * Moto G8 Plus (doha) 4.14 kernel:
++ *   Copyright (c) 2012-2019, FocalTech Systems, Ltd.
++ *
++ * Copyright (C) 2026 Christiaan <christiaan@baartse.nl>
++ */
++
++#include <linux/bits.h>
++#include <linux/crc-ccitt.h>
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/input/touchscreen.h>
++#include <linux/interrupt.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++
++#include <drm/drm_panel.h>
++
++/* SPI framing: every transaction starts with a one-byte package type */
++#define FTS_PKG_STATUS			0x05
++#define FTS_PKG_CMD			0xc0
++#define FTS_PKG_DATA			0x3f
++#define FTS_CTRL_WRITE			0x00
++#define FTS_CTRL_READ			0x80
++#define FTS_CTRL_CRC			0x20
++#define FTS_CMD_MAX_LEN			12
++#define FTS_STATUS_BUSY_MASK		0x81
++#define FTS_STATUS_IDLE_APP		0x01
++#define FTS_STATUS_IDLE_BOOT		0x00
++#define FTS_STATUS_RETRIES		100
++#define FTS_SPI_FIRST_BYTE_DELAY_US	30
++#define FTS_SPI_CS_HIGH_US		150
++#define FTS_SPI_MAX_HZ			10000000
++#define FTS_BUF_LEN			256
++
++/* ROM boot loader commands */
++#define FTS_CMD_START1			0x55
++#define FTS_CMD_READ_ID			0x90
++#define FTS_CMD_START_APP		0x08
++#define FTS_CMD_PRAM_WRITE		0xae
++#define FTS_CMD_ECC_CALC		0xcc
++#define FTS_CMD_ECC_FINISH		0xce
++#define FTS_CMD_ECC_READ		0xcd
++#define FTS_REG_BOOT_VER		0xdb
++
++/* Application (firmware running) registers */
++#define FTS_REG_CHIP_ID			0xa3
++#define FTS_REG_POWER_MODE		0xa5
++#define FTS_POWER_MODE_SLEEP		0x03
++#define FTS_REG_FW_VER			0xa6
++
++#define FT8719_CHIP_ID			0x87
++#define FT8719_ROM_ID			0x19
++
++/* Firmware image */
++#define FTS_FW_APP_INFO			0x100
++#define FTS_FW_MIN_LEN			0x120
++#define FTS_PRAM_PKT_FAST		(64 * 1024)
++#define FTS_PRAM_PKT_SLOW		(4 * 1024 - 4)
++#define FTS_ECC_POLY			0x8408
++#define FTS_DEFAULT_FW_NAME		"focaltech/ft8719.bin"
++
++/* Touch report: status, point count, 10 x 6 byte points, gesture area */
++#define FTS_MAX_POINTS			10
++#define FTS_POINT_LEN			6
++#define FTS_REPORT_LEN			(2 + FTS_MAX_POINTS * FTS_POINT_LEN + 28)
++#define FTS_EVENT_DOWN			0
++#define FTS_EVENT_CONTACT		2
++
++struct fts_ts {
++	struct spi_device *spi;
++	struct input_dev *input;
++	struct touchscreen_properties prop;
++	struct gpio_desc *reset_gpio;
++	const struct firmware *fw;
++	const char *fw_name;
++
++	struct mutex lock;		/* start/stop/reload */
++	struct work_struct start_work;
++	struct work_struct reload_work;
++	struct drm_panel_follower panel_follower;
++	bool is_panel_follower;
++	bool running;
++	bool app_running;		/* firmware runs, not the ROM loader */
++
++	u8 *tx;
++	u8 *rx;
++	u8 report[FTS_REPORT_LEN];
++};
++
++/* ---- SPI transport ---- */
++
++static int fts_spi_xfer(struct fts_ts *ts, const u8 *tx, u8 *rx, size_t len)
++{
++	struct spi_transfer xfer[2] = {
++		{
++			.tx_buf = tx,
++			.rx_buf = rx,
++			.len = 1,
++			.delay = {
++				.value = FTS_SPI_FIRST_BYTE_DELAY_US,
++				.unit = SPI_DELAY_UNIT_USECS,
++			},
++		},
++		{
++			.tx_buf = tx + 1,
++			.rx_buf = rx ? rx + 1 : NULL,
++			.len = len - 1,
++		},
++	};
++	int error;
++
++	error = spi_sync_transfer(ts->spi, xfer, len > 1 ? 2 : 1);
++	/* The controller needs chip select high for a while between packages */
++	fsleep(FTS_SPI_CS_HIGH_US);
++	return error;
++}
++
++static int fts_wait_idle(struct fts_ts *ts)
++{
++	u8 idle = ts->app_running ? FTS_STATUS_IDLE_APP : FTS_STATUS_IDLE_BOOT;
++	u8 status = 0xff;
++	int error;
++	int i;
++
++	for (i = 0; i < FTS_STATUS_RETRIES; i++) {
++		fsleep(FTS_SPI_CS_HIGH_US);
++		ts->tx[0] = FTS_PKG_STATUS;
++		ts->tx[1] = 0;
++		error = fts_spi_xfer(ts, ts->tx, ts->rx, 2);
++		if (error)
++			continue;
++		status = ts->rx[1];
++		if ((status & FTS_STATUS_BUSY_MASK) == idle)
++			return 0;
++	}
++
++	dev_dbg(&ts->spi->dev, "bus busy, status %#x\n", status);
++	return -ETIMEDOUT;
++}
++
++static int fts_send_cmd(struct fts_ts *ts, u8 ctrl, const u8 *cmd, size_t len,
++			size_t datalen)
++{
++	size_t n = 0;
++	int error;
++
++	if (len + 2 > FTS_CMD_MAX_LEN)
++		return -EINVAL;
++
++	error = fts_wait_idle(ts);
++	if (error)
++		return error;
++
++	ts->tx[n++] = FTS_PKG_CMD;
++	ts->tx[n++] = 0;
++	memcpy(&ts->tx[n], cmd, len);
++	n += len;
++	/* The application firmware wants the data length after the command */
++	if (ts->app_running && datalen) {
++		ts->tx[n++] = datalen >> 8;
++		ts->tx[n++] = datalen & 0xff;
++	}
++	ts->tx[1] = ctrl | ((n - 2) & 0x0f);
++
++	return fts_spi_xfer(ts, ts->tx, NULL, n);
++}
++
++/* Write a command and optional data (data must fit the small buffer). */
++static int fts_write(struct fts_ts *ts, const u8 *cmd, size_t cmdlen,
++		     const u8 *data, size_t datalen)
++{
++	int error;
++
++	if (datalen + 1 > FTS_BUF_LEN)
++		return -EINVAL;
++
++	error = fts_send_cmd(ts, FTS_CTRL_WRITE, cmd, cmdlen, datalen);
++	if (error || !datalen)
++		return error;
++
++	error = fts_wait_idle(ts);
++	if (error)
++		return error;
++
++	ts->tx[0] = FTS_PKG_DATA;
++	memcpy(&ts->tx[1], data, datalen);
++	return fts_spi_xfer(ts, ts->tx, NULL, datalen + 1);
++}
++
++/*
++ * Read datalen bytes, after an optional command. Reads always ask for a
++ * CRC-16 (CCITT, LSB first, init 0xffff) after the data.
++ */
++static int fts_read(struct fts_ts *ts, const u8 *cmd, size_t cmdlen,
++		    u8 *data, size_t datalen)
++{
++	u16 crc_calc, crc_read;
++	size_t len = 1 + datalen + 2;
++	int error;
++
++	if (len > FTS_BUF_LEN)
++		return -EINVAL;
++
++	if (cmdlen) {
++		error = fts_send_cmd(ts, FTS_CTRL_READ | FTS_CTRL_CRC, cmd,
++				     cmdlen, datalen);
++		if (error)
++			return error;
++		error = fts_wait_idle(ts);
++		if (error)
++			return error;
++	}
++
++	memset(ts->tx, 0, len);
++	ts->tx[0] = FTS_PKG_DATA;
++	error = fts_spi_xfer(ts, ts->tx, ts->rx, len);
++	if (error)
++		return error;
++
++	memcpy(data, &ts->rx[1], datalen);
++	crc_calc = crc_ccitt(0xffff, &ts->rx[1], datalen);
++	crc_read = get_unaligned_le16(&ts->rx[1 + datalen]);
++	if (crc_calc != crc_read)
++		return -EBADMSG;
++
++	return 0;
++}
++
++static int fts_read_reg(struct fts_ts *ts, u8 reg, u8 *val)
++{
++	return fts_read(ts, &reg, 1, val, 1);
++}
++
++static int fts_write_reg(struct fts_ts *ts, u8 reg, u8 val)
++{
++	return fts_write(ts, &reg, 1, &val, 1);
++}
++
++/* ---- Firmware download into program RAM ---- */
++
++static void fts_reset(struct fts_ts *ts)
++{
++	gpiod_set_value_cansleep(ts->reset_gpio, 1);
++	usleep_range(5000, 6000);
++	gpiod_set_value_cansleep(ts->reset_gpio, 0);
++}
++
++/* Reset into the ROM boot loader and check its ID. */
++static int fts_enter_boot(struct fts_ts *ts, int attempts)
++{
++	u8 cmd = FTS_CMD_START1;
++	u8 id[2];
++	int error = -ENODEV;
++	int i, j;
++
++	for (i = 0; i < attempts; i++) {
++		ts->app_running = false;
++		fts_reset(ts);
++		usleep_range(8000, 9000);
++
++		for (j = 0; j < 3; j++) {
++			error = fts_write(ts, &cmd, 1, NULL, 0);
++			if (error)
++				continue;
++			usleep_range(8000, 9000);
++
++			cmd = FTS_CMD_READ_ID;
++			error = fts_read(ts, &cmd, 1, id, sizeof(id));
++			cmd = FTS_CMD_START1;
++			if (error)
++				continue;
++			if (id[0] == FT8719_CHIP_ID && id[1] == FT8719_ROM_ID)
++				return 0;
++			dev_dbg(&ts->spi->dev, "boot id %02x%02x\n",
++				id[0], id[1]);
++			error = -ENODEV;
++		}
++	}
++
++	return error;
++}
++
++static bool fts_fast_download(struct fts_ts *ts)
++{
++	static const u8 cmd[] = { 0xf2, 0x00, 0x78, 0x0a, 0x00, 0x02 };
++	u8 ver, val[2];
++
++	if (fts_read_reg(ts, FTS_REG_BOOT_VER, &ver))
++		return false;
++	if (fts_read(ts, cmd, sizeof(cmd), val, sizeof(val)))
++		return false;
++
++	return ver >= 0x18 && val[0] == 0x55;
++}
++
++static int fts_pram_write(struct fts_ts *ts, const u8 *fw, u32 len)
++{
++	u32 pkt = fts_fast_download(ts) ? FTS_PRAM_PKT_FAST : FTS_PRAM_PKT_SLOW;
++	u32 off, n;
++	u8 cmd[6];
++	u8 *buf;
++	int error = 0;
++
++	buf = kmalloc(min(pkt, len) + 1, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	for (off = 0; off < len; off += n) {
++		n = min(pkt, len - off);
++
++		cmd[0] = FTS_CMD_PRAM_WRITE;
++		put_unaligned_be24(off, &cmd[1]);
++		put_unaligned_be16(n, &cmd[4]);
++		error = fts_send_cmd(ts, FTS_CTRL_WRITE, cmd, sizeof(cmd), 0);
++		if (error)
++			break;
++		error = fts_wait_idle(ts);
++		if (error)
++			break;
++
++		buf[0] = FTS_PKG_DATA;
++		memcpy(&buf[1], fw + off, n);
++		error = fts_spi_xfer(ts, buf, NULL, n + 1);
++		if (error)
++			break;
++		if (pkt == FTS_PRAM_PKT_SLOW)
++			usleep_range(3000, 4000);
++	}
++
++	kfree(buf);
++	return error;
++}
++
++static u16 fts_ecc_host(const u8 *data, u32 len)
++{
++	u16 ecc = 0;
++	u32 i;
++	int j;
++
++	for (i = 0; i + 1 < len; i += 2) {
++		ecc ^= get_unaligned_be16(&data[i]);
++		for (j = 0; j < 16; j++)
++			ecc = (ecc & 1) ? (ecc >> 1) ^ FTS_ECC_POLY : ecc >> 1;
++	}
++
++	return ecc;
++}
++
++static int fts_ecc_chip(struct fts_ts *ts, u32 len, u16 *ecc)
++{
++	u8 cmd[7] = { FTS_CMD_ECC_CALC };
++	u8 val[2];
++	int error;
++	int i;
++
++	put_unaligned_be24(0, &cmd[1]);
++	put_unaligned_be24(len, &cmd[4]);
++	error = fts_write(ts, cmd, sizeof(cmd), NULL, 0);
++	if (error)
++		return error;
++	usleep_range(3000, 4000);
++
++	cmd[0] = FTS_CMD_ECC_FINISH;
++	for (i = 0; i < 100; i++) {
++		error = fts_read(ts, cmd, 1, val, 1);
++		if (error)
++			return error;
++		if (val[0] == 0)
++			break;
++		usleep_range(1000, 2000);
++	}
++	if (i == 100)
++		return -ETIMEDOUT;
++
++	cmd[0] = FTS_CMD_ECC_READ;
++	error = fts_read(ts, cmd, 1, val, 2);
++	if (error)
++		return error;
++
++	*ecc = get_unaligned_be16(val);
++	return 0;
++}
++
++static int fts_fw_len(struct fts_ts *ts)
++{
++	const struct firmware *fw = ts->fw;
++	u16 len, len_n;
++
++	if (fw->size < FTS_FW_MIN_LEN)
++		return -EINVAL;
++
++	len = get_unaligned_be16(&fw->data[FTS_FW_APP_INFO]);
++	len_n = get_unaligned_be16(&fw->data[FTS_FW_APP_INFO + 2]);
++	if ((u16)(len + len_n) != 0xffff || len < FTS_FW_MIN_LEN ||
++	    len > fw->size) {
++		dev_err(&ts->spi->dev, "bad firmware header in %s\n",
++			ts->fw_name);
++		return -EINVAL;
++	}
++
++	return len;
++}
++
++static int fts_download(struct fts_ts *ts)
++{
++	u16 ecc_host, ecc_chip;
++	int len, error;
++
++	len = fts_fw_len(ts);
++	if (len < 0)
++		return len;
++
++	error = fts_enter_boot(ts, 10);
++	if (error)
++		return error;
++
++	error = fts_pram_write(ts, ts->fw->data, len);
++	if (error)
++		return error;
++
++	ecc_host = fts_ecc_host(ts->fw->data, len);
++	error = fts_ecc_chip(ts, len, &ecc_chip);
++	if (error)
++		return error;
++	if (ecc_host != ecc_chip) {
++		dev_dbg(&ts->spi->dev, "ecc mismatch: host %04x chip %04x\n",
++			ecc_host, ecc_chip);
++		return -EIO;
++	}
++
++	error = fts_write(ts, (u8[]){ FTS_CMD_START_APP }, 1, NULL, 0);
++	if (error)
++		return error;
++	ts->app_running = true;
++
++	return 0;
++}
++
++static int fts_wait_app(struct fts_ts *ts)
++{
++	u8 id = 0;
++	int i;
++
++	for (i = 0; i < 50; i++) {
++		msleep(20);
++		if (!fts_read_reg(ts, FTS_REG_CHIP_ID, &id) &&
++		    id == FT8719_CHIP_ID)
++			return 0;
++	}
++
++	dev_err(&ts->spi->dev, "firmware did not start, chip id %#x\n", id);
++	return -ETIMEDOUT;
++}
++
++/* ---- Power sequencing ---- */
++
++static int fts_start_locked(struct fts_ts *ts)
++{
++	u8 ver = 0;
++	int error;
++	int i;
++
++	if (ts->running)
++		return 0;
++
++	if (!ts->fw) {
++		error = request_firmware(&ts->fw, ts->fw_name, &ts->spi->dev);
++		if (error) {
++			dev_err(&ts->spi->dev, "failed to load %s: %d\n",
++				ts->fw_name, error);
++			return error;
++		}
++	}
++
++	for (i = 0; i < 3; i++) {
++		error = fts_download(ts);
++		if (!error)
++			break;
++		dev_dbg(&ts->spi->dev, "download attempt %d: %d\n", i, error);
++	}
++	if (error) {
++		dev_err(&ts->spi->dev, "firmware download failed: %d\n", error);
++		return error;
++	}
++
++	error = fts_wait_app(ts);
++	if (error)
++		return error;
++
++	fts_read_reg(ts, FTS_REG_FW_VER, &ver);
++	dev_dbg(&ts->spi->dev, "firmware %#x running\n", ver);
++
++	ts->running = true;
++	enable_irq(ts->spi->irq);
++	return 0;
++}
++
++static void fts_release_all(struct fts_ts *ts)
++{
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++}
++
++static void fts_stop_locked(struct fts_ts *ts)
++{
++	if (!ts->running)
++		return;
++
++	disable_irq(ts->spi->irq);
++	ts->running = false;
++
++	if (fts_write_reg(ts, FTS_REG_POWER_MODE, FTS_POWER_MODE_SLEEP))
++		dev_dbg(&ts->spi->dev, "failed to enter sleep mode\n");
++	msleep(50);
++	gpiod_set_value_cansleep(ts->reset_gpio, 1);
++	ts->app_running = false;
++
++	fts_release_all(ts);
++}
++
++static int fts_start(struct fts_ts *ts)
++{
++	int error;
++
++	mutex_lock(&ts->lock);
++	error = fts_start_locked(ts);
++	mutex_unlock(&ts->lock);
++
++	return error;
++}
++
++static void fts_stop(struct fts_ts *ts)
++{
++	mutex_lock(&ts->lock);
++	fts_stop_locked(ts);
++	mutex_unlock(&ts->lock);
++}
++
++static void fts_start_work(struct work_struct *work)
++{
++	struct fts_ts *ts = container_of(work, struct fts_ts, start_work);
++
++	fts_start(ts);
++}
++
++/* The firmware got lost (ESD, display reset): load it again. */
++static void fts_reload_work(struct work_struct *work)
++{
++	struct fts_ts *ts = container_of(work, struct fts_ts, reload_work);
++
++	mutex_lock(&ts->lock);
++	if (ts->running) {
++		dev_warn(&ts->spi->dev, "controller lost its firmware, reloading\n");
++		disable_irq(ts->spi->irq);
++		ts->running = false;
++		fts_release_all(ts);
++		fts_start_locked(ts);
++	}
++	mutex_unlock(&ts->lock);
++}
++
++/* ---- Touch reports ---- */
++
++static void fts_report(struct fts_ts *ts, const u8 *buf)
++{
++	unsigned int count = buf[1] & 0x0f;
++	int i;
++
++	if (count > FTS_MAX_POINTS)
++		return;
++
++	for (i = 0; i < FTS_MAX_POINTS; i++) {
++		const u8 *p = &buf[2 + i * FTS_POINT_LEN];
++		unsigned int id = p[2] >> 4;
++		unsigned int event = p[0] >> 6;
++		unsigned int x, y;
++
++		/* Points are packed; an unused entry (ID 0xf) ends the list */
++		if (id >= FTS_MAX_POINTS)
++			break;
++		if (event != FTS_EVENT_DOWN && event != FTS_EVENT_CONTACT)
++			continue;
++
++		x = ((p[0] & 0x0f) << 8) | p[1];
++		y = ((p[2] & 0x0f) << 8) | p[3];
++
++		input_mt_slot(ts->input, id);
++		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
++		touchscreen_report_pos(ts->input, &ts->prop, x, y, true);
++		input_report_abs(ts->input, ABS_MT_PRESSURE, p[4] ?: 0x3f);
++		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, (p[5] >> 4) ?: 0x09);
++	}
++
++	/* Slots not reported in this frame are released (INPUT_MT_DROP_UNUSED) */
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++}
++
++static irqreturn_t fts_irq(int irq, void *dev_id)
++{
++	struct fts_ts *ts = dev_id;
++	u8 *buf = ts->report;
++	int error;
++
++	error = fts_read(ts, NULL, 0, buf, FTS_REPORT_LEN);
++
++	/* 0xef 0xef 0xef: the controller fell back to its ROM boot loader */
++	if (buf[1] == 0xef && buf[2] == 0xef && buf[3] == 0xef) {
++		schedule_work(&ts->reload_work);
++		return IRQ_HANDLED;
++	}
++
++	if (error || (buf[0] & 0xf0) != 0x90) {
++		dev_dbg(&ts->spi->dev, "bad report %#x: %d\n", buf[0], error);
++		return IRQ_HANDLED;
++	}
++
++	fts_report(ts, buf);
++	return IRQ_HANDLED;
++}
++
++/* ---- Panel follower and PM ---- */
++
++static int fts_panel_prepared(struct drm_panel_follower *follower)
++{
++	struct fts_ts *ts = container_of(follower, struct fts_ts,
++					 panel_follower);
++
++	/* Loading the firmware takes ~100 ms; don't hold up the panel */
++	schedule_work(&ts->start_work);
++	return 0;
++}
++
++static int fts_panel_unpreparing(struct drm_panel_follower *follower)
++{
++	struct fts_ts *ts = container_of(follower, struct fts_ts,
++					 panel_follower);
++
++	cancel_work_sync(&ts->start_work);
++	cancel_work_sync(&ts->reload_work);
++	fts_stop(ts);
++	return 0;
++}
++
++static const struct drm_panel_follower_funcs fts_panel_follower_funcs = {
++	.panel_prepared = fts_panel_prepared,
++	.panel_unpreparing = fts_panel_unpreparing,
++};
++
++static int fts_suspend(struct device *dev)
++{
++	struct fts_ts *ts = dev_get_drvdata(dev);
++
++	if (ts->is_panel_follower)
++		return 0;
++
++	cancel_work_sync(&ts->reload_work);
++	fts_stop(ts);
++	return 0;
++}
++
++static int fts_resume(struct device *dev)
++{
++	struct fts_ts *ts = dev_get_drvdata(dev);
++
++	if (ts->is_panel_follower)
++		return 0;
++
++	return fts_start(ts);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(fts_pm_ops, fts_suspend, fts_resume);
++
++/* ---- Probe ---- */
++
++static void fts_cleanup(void *data)
++{
++	struct fts_ts *ts = data;
++
++	cancel_work_sync(&ts->start_work);
++	cancel_work_sync(&ts->reload_work);
++	fts_stop(ts);
++	release_firmware(ts->fw);
++}
++
++static int fts_input_init(struct fts_ts *ts)
++{
++	struct device *dev = &ts->spi->dev;
++	struct input_dev *input;
++	int error;
++
++	input = devm_input_allocate_device(dev);
++	if (!input)
++		return -ENOMEM;
++
++	ts->input = input;
++	input->name = "FocalTech FT8719 Touchscreen";
++	input->id.bustype = BUS_SPI;
++
++	input_set_capability(input, EV_ABS, ABS_MT_POSITION_X);
++	input_set_capability(input, EV_ABS, ABS_MT_POSITION_Y);
++	input_set_abs_params(input, ABS_MT_PRESSURE, 0, 0xff, 0, 0);
++	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 0x0f, 0, 0);
++	touchscreen_parse_properties(input, true, &ts->prop);
++	if (!ts->prop.max_x || !ts->prop.max_y)
++		return dev_err_probe(dev, -EINVAL,
++				     "touchscreen-size-x/y missing\n");
++
++	error = input_mt_init_slots(input, FTS_MAX_POINTS,
++				    INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (error)
++		return error;
++
++	return input_register_device(input);
++}
++
++static int fts_probe(struct spi_device *spi)
++{
++	static const char * const supplies[] = { "vcc", "iovcc" };
++	struct device *dev = &spi->dev;
++	struct fts_ts *ts;
++	int error;
++
++	if (!spi->irq)
++		return dev_err_probe(dev, -EINVAL, "no interrupt\n");
++
++	spi->mode = (spi->mode & ~SPI_MODE_X_MASK) | SPI_MODE_1;
++	spi->bits_per_word = 8;
++	if (!spi->max_speed_hz || spi->max_speed_hz > FTS_SPI_MAX_HZ)
++		spi->max_speed_hz = FTS_SPI_MAX_HZ;
++	error = spi_setup(spi);
++	if (error)
++		return error;
++
++	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++
++	ts->spi = spi;
++	spi_set_drvdata(spi, ts);
++	mutex_init(&ts->lock);
++	INIT_WORK(&ts->start_work, fts_start_work);
++	INIT_WORK(&ts->reload_work, fts_reload_work);
++
++	ts->tx = devm_kzalloc(dev, FTS_BUF_LEN, GFP_KERNEL);
++	ts->rx = devm_kzalloc(dev, FTS_BUF_LEN, GFP_KERNEL);
++	if (!ts->tx || !ts->rx)
++		return -ENOMEM;
++
++	ts->fw_name = FTS_DEFAULT_FW_NAME;
++	device_property_read_string(dev, "firmware-name", &ts->fw_name);
++
++	error = devm_regulator_bulk_get_enable(dev, ARRAY_SIZE(supplies),
++					       supplies);
++	if (error)
++		return dev_err_probe(dev, error, "failed to enable supplies\n");
++
++	/* Held in reset until the panel is up */
++	ts->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(ts->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ts->reset_gpio),
++				     "failed to get reset gpio\n");
++
++	/*
++	 * Only bind when the ROM boot loader answers with our ID, so a wrong
++	 * panel variant in DT fails cleanly. This needs the panel powered (the
++	 * touch block is part of the display driver IC), which holds when the
++	 * boot loader's splash is still on; with a panel follower the panel
++	 * may be off now, so the check happens on the first panel power-up.
++	 */
++	ts->is_panel_follower = drm_is_panel_follower(dev);
++	if (!ts->is_panel_follower) {
++		error = fts_enter_boot(ts, 3);
++		gpiod_set_value_cansleep(ts->reset_gpio, 1);
++		if (error)
++			return dev_err_probe(dev, -ENODEV, "no FT8719 found\n");
++	}
++
++	error = fts_input_init(ts);
++	if (error)
++		return error;
++
++	error = devm_request_threaded_irq(dev, spi->irq, NULL, fts_irq,
++					  IRQF_ONESHOT | IRQF_NO_AUTOEN,
++					  dev_name(dev), ts);
++	if (error)
++		return error;
++
++	error = devm_add_action_or_reset(dev, fts_cleanup, ts);
++	if (error)
++		return error;
++
++	if (ts->is_panel_follower) {
++		ts->panel_follower.funcs = &fts_panel_follower_funcs;
++		return devm_drm_panel_add_follower(dev, &ts->panel_follower);
++	}
++
++	return fts_start(ts);
++}
++
++static const struct of_device_id fts_of_match[] = {
++	{ .compatible = "focaltech,ft8719-ts" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, fts_of_match);
++
++static const struct spi_device_id fts_spi_ids[] = {
++	{ "ft8719-ts" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, fts_spi_ids);
++
++static struct spi_driver fts_driver = {
++	.driver = {
++		.name = "focaltech-ft8719",
++		.of_match_table = fts_of_match,
++		.pm = pm_sleep_ptr(&fts_pm_ops),
++	},
++	.id_table = fts_spi_ids,
++	.probe = fts_probe,
++};
++module_spi_driver(fts_driver);
++
++MODULE_DESCRIPTION("FocalTech FT8719 zero-flash SPI touchscreen driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

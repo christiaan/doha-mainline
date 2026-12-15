@@ -1,0 +1,33 @@
+From ff6a34bb1c6a0f276eaaca135231e784c2c03a1d Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 13 Dec 2026 17:35:12 +0000
+Subject: [PATCH 3/5] dt-bindings: media: qcom,sc7180-venus: add SM6125
+
+SM6125's Venus is AR50 (downstream vpu_ver VPU_VERSION_4, like sdm845
+and sm6150) and the stock firmware is VIDEO.VE.5.4, the same as
+sc7180's venus-5.4. QCS615 (sm6150) already uses the sc7180 fallback
+with the same clocks and domains; SM6125 does the same. The qcm2290
+(AR50_LITE) entry would not fit: wrong VPU and its min_fw 6.0.55
+rejects the 5.4 firmware.
+
+Link: Forgejo christiaan/doha_android#223
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Documentation/devicetree/bindings/media/qcom,sc7180-venus.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/media/qcom,sc7180-venus.yaml b/Documentation/devicetree/bindings/media/qcom,sc7180-venus.yaml
+index b21bed314..7236975af 100644
+--- a/Documentation/devicetree/bindings/media/qcom,sc7180-venus.yaml
++++ b/Documentation/devicetree/bindings/media/qcom,sc7180-venus.yaml
+@@ -22,6 +22,7 @@ properties:
+       - items:
+           - enum:
+               - qcom,qcs615-venus
++              - qcom,sm6125-venus
+           - const: qcom,sc7180-venus
+       - const: qcom,sc7180-venus
+ 
+-- 
+2.53.0
+

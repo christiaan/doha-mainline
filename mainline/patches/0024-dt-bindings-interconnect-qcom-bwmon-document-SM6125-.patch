@@ -1,0 +1,31 @@
+From 131da2e3f1b03cb0cec8ab7c183f9ed741d958f7 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:44:54 +0000
+Subject: [PATCH 24/25] dt-bindings: interconnect: qcom-bwmon: document SM6125
+ CPU BWMON
+
+Document the CPU bandwidth monitor of the Qualcomm SM6125, a BWMON v4
+with the unified register layout: in the vendor tree its monitor block
+is at 0x01b8e200 and the global block 0x100 below it, as on SDM845 and
+SM6115.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../devicetree/bindings/interconnect/qcom,msm8998-bwmon.yaml     | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/interconnect/qcom,msm8998-bwmon.yaml b/Documentation/devicetree/bindings/interconnect/qcom,msm8998-bwmon.yaml
+index f6969910b..faf413cf9 100644
+--- a/Documentation/devicetree/bindings/interconnect/qcom,msm8998-bwmon.yaml
++++ b/Documentation/devicetree/bindings/interconnect/qcom,msm8998-bwmon.yaml
+@@ -39,6 +39,7 @@ properties:
+               - qcom,sc8280xp-cpu-bwmon
+               - qcom,sdm845-cpu-bwmon
+               - qcom,sm6115-cpu-bwmon
++              - qcom,sm6125-cpu-bwmon
+               - qcom,sm6350-llcc-bwmon
+               - qcom,sm8250-cpu-bwmon
+               - qcom,sm8550-cpu-bwmon
+-- 
+2.53.0
+

@@ -1,0 +1,18 @@
+// doha on a mainline kernel (doha_android#189): plays a tone and records
+// through the framework (AAudio) for unattended audio tests. Test tool,
+// userdebug only (PRODUCT_PACKAGES_DEBUG in device.mk).
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "doha_audiotest",
+    system_ext_specific: true,
+    srcs: ["doha_audiotest.cpp"],
+    shared_libs: ["libaaudio"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}

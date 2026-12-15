@@ -1,0 +1,7 @@
+# Clean-room radio HAL (#222). Permissive with the rest of the product.
+type hal_radio_open, domain;
+type hal_radio_open_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_radio_open)
+hal_server_domain(hal_radio_open, hal_telephony)
+permissive hal_radio_open;
+allow hal_radio_open self:qipcrtr_socket create_socket_perms_no_ioctl;

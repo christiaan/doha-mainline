@@ -1,0 +1,119 @@
+// Sensors for doha on a mainline kernel (doha_android#225, S3): the ADSP's
+// sensors PD (SSC) needs hexagonrpcd, the FastRPC listener that serves it
+// its registry and config files, as the test init does in the initramfs
+// (docs/mainline/SENSORS.md, "Android"). build.sh sync copies this
+// directory into device/motorola/amogus_doha_mainline-sensors/ of the
+// source tree, extracts linux-msm/hexagonrpc at its commit in
+// mainline/userspace/pins.txt into hexagonrpc/ next to it (without that
+// project's own Android.bp files: they build a different, stale layout)
+// and copies ssc-list.c, ssc-stream.c and ssc-common.h from
+// mainline/sensors/. Never built yet (desk work, S3).
+
+soong_namespace {
+    // libdoha_stdio_logcat: stdout and stderr to logcat, as the modem
+    // services do.
+    imports: ["device/motorola/amogus_doha_mainline-modem"],
+}
+
+cc_defaults {
+    name: "doha_sensors_defaults",
+    vendor: true,
+    compile_multilib: "64",
+    cflags: ["-D_GNU_SOURCE", "-Wno-error"],
+}
+
+// libhexagonrpc linked in, as hexagonrpc's meson.build does. No
+// -DHEXAGONRPC_VERBOSE (the initramfs build has it): it logs every file
+// the DSP opens, too much for logcat; build with it to debug.
+cc_binary {
+    name: "hexagonrpcd",
+    defaults: ["doha_sensors_defaults"],
+    local_include_dirs: ["hexagonrpc/include"],
+    whole_static_libs: ["libdoha_stdio_logcat"],
+    shared_libs: ["liblog"],
+    srcs: [
+        "hexagonrpc/libhexagonrpc/error.c",
+        "hexagonrpc/libhexagonrpc/handle.c",
+        "hexagonrpc/libhexagonrpc/hexagonrpc.c",
+        "hexagonrpc/libhexagonrpc/interface/remotectl.c",
+        "hexagonrpc/libhexagonrpc/session.c",
+        "hexagonrpc/hexagonrpcd/apps_mem.c",
+        "hexagonrpc/hexagonrpcd/apps_std.c",
+        "hexagonrpc/hexagonrpcd/interface/adsp_default_listener.c",
+        "hexagonrpc/hexagonrpcd/interface/adsp_listener.c",
+        "hexagonrpc/hexagonrpcd/interface/apps_mem.c",
+        "hexagonrpc/hexagonrpcd/interface/apps_std.c",
+        "hexagonrpc/hexagonrpcd/hexagonfs.c",
+        "hexagonrpc/hexagonrpcd/hexagonfs_mapped.c",
+        "hexagonrpc/hexagonrpcd/hexagonfs_plat_subtype_name.c",
+        "hexagonrpc/hexagonrpcd/hexagonfs_virt_dir.c",
+        "hexagonrpc/hexagonrpcd/iobuffer.c",
+        "hexagonrpc/hexagonrpcd/listener.c",
+        "hexagonrpc/hexagonrpcd/localctl.c",
+        "hexagonrpc/hexagonrpcd/rpcd.c",
+        "hexagonrpc/hexagonrpcd/rpcd_builder.c",
+    ],
+    init_rc: ["doha-sensors.rc"],
+    required: ["doha-sensors-prep", "doha-sensors-run"],
+}
+
+// Debug tools (read only / sample printing); our own code, QRTR through
+// plain sockets.
+cc_binary {
+    name: "ssc-list",
+    defaults: ["doha_sensors_defaults"],
+    srcs: ["ssc-list.c"],
+}
+
+cc_binary {
+    name: "ssc-stream",
+    defaults: ["doha_sensors_defaults"],
+    srcs: ["ssc-stream.c"],
+}
+
+// Builds the file tree hexagonrpcd serves, once per boot, from
+// /vendor/etc/hexagonrpcd and the phone's own persist (read only).
+sh_binary {
+    name: "doha-sensors-prep",
+    vendor: true,
+    src: "doha-sensors-prep.sh",
+}
+
+// Waits for the ADSP, runs hexagonrpcd, runs it again after an ADSP restart.
+sh_binary {
+    name: "doha-sensors-run",
+    vendor: true,
+    src: "doha-sensors-run.sh",
+}
+
+// Our AIDL sensors HAL (#225, S4): ISensors V3 over the SSC (QRTR, QMI
+// service 400), same shape as AOSP's sensors/aidl/default, SSC protocol
+// from ssc-common.h. ssc_core.cpp has no Android dependency; its host
+// test is ssc_core_test.cpp (plain g++, not built here). Never built yet.
+cc_binary {
+    name: "android.hardware.sensors-service.doha",
+    defaults: ["doha_sensors_defaults"],
+    relative_install_path: "hw",
+    srcs: [
+        "ssc_core.cpp",
+        "SscSensors.cpp",
+        "sensors-service.cpp",
+    ],
+    shared_libs: [
+        "android.system.suspend-V1-ndk",
+        "libbinder_ndk",
+        "liblog",
+    ],
+    static_libs: [
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "android.hardware.sensors-V3-ndk",
+        "libbase",
+        "libcutils",
+        "libfmq",
+        "libpower",
+        "libutils",
+    ],
+    init_rc: ["android.hardware.sensors-service.doha.rc"],
+    vintf_fragments: ["android.hardware.sensors-service.doha.xml"],
+}

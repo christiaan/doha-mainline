@@ -1,0 +1,11 @@
+// doha on a mainline kernel (doha_android#189): starts the ADSP and sets
+// the sound card's mixer at boot (doha-audio.rc, installed by device.mk).
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+sh_binary {
+    name: "doha-audio-init",
+    vendor: true,
+    src: "doha-audio-init.sh",
+}

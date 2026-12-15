@@ -1,0 +1,46 @@
+From 3767ad13e8312341039acb17043778d06f00430e Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 4 Dec 2026 14:43:36 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: boot with Motorola's
+ bootloader
+
+The base DTB's model must be the stock "Qualcomm Technologies, Inc.
+TRINKET SoC" for `fastboot boot` to reach the kernel (#87, tested
+2026-12-04 on the test unit). With "Motorola Moto G8 Plus" the
+bootloader accepts the image ("Booting OKAY"), then resets straight back
+to fastboot without jumping to the kernel. Bisected with a stub kernel
+that waits 5 s and resets through PSCI: only the model string decides
+it, compatible and qcom,msm-name/pmic-name don't matter.
+
+The first version of this patch also renamed the RAM node to "memory",
+as in the stock DT. That isn't needed: with the SoC dtsi's
+memory@40000000 the bootloader fills in the same RAM ranges and the
+kernel sees the same 3.6 GB (doha_android#157).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 17e6c62fd..0d36460e1 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -20,7 +20,13 @@
+ #include "sm6125-motorola-doha-dtbo-sink.dtsi"
+ 
+ / {
+-	model = "Motorola Moto G8 Plus";
++	/*
++	 * Motorola's bootloader refuses a base DTB whose model isn't the
++	 * stock one: with "Motorola Moto G8 Plus" it resets straight back
++	 * to fastboot (tested with fastboot boot, 2026-12-04, #87). The
++	 * compatible doesn't matter to it.
++	 */
++	model = "Qualcomm Technologies, Inc. TRINKET SoC";
+ 	compatible = "motorola,doha", "qcom,sm6125";
+ 	chassis-type = "handset";
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,41 @@
+From 2974153571d1f7bfe6010398bc67f7cb2a5d83fc Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 14:18:02 +0000
+Subject: [PATCH 53/57] iio: adc: qcom-spmi-adc5: add the 100k battery
+ thermistor channel
+
+PMI632's battery thermistor input is read with the ADC5 BAT_THERM
+channel and its internal 100k pull-up (ADC5_BAT_THERM_100K_PU, 0x4a),
+as the downstream QG and charger drivers on PMI632 phones do. The
+channel was missing from adc5_chans_pmic, so a DT node for it failed
+the whole ADC probe ("invalid channel").
+
+The battery NTC on the Motorola Moto G8 Plus is a 100k part with a
+beta near 4250: the downstream lookup table for it (0 C at 1475 mV,
+60 C at 343 mV with the 1.875 V reference) agrees within about 1 C
+with the existing NTCG104EF104FB table that
+SCALE_HW_CALIB_THERM_100K_PULLUP uses, so no new table is needed.
+
+For the Motorola Moto G8 Plus (doha) out-of-tree work, doha_android #153
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/adc/qcom-spmi-adc5.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/iio/adc/qcom-spmi-adc5.c b/drivers/iio/adc/qcom-spmi-adc5.c
+index d57ba8526..210055c29 100644
+--- a/drivers/iio/adc/qcom-spmi-adc5.c
++++ b/drivers/iio/adc/qcom-spmi-adc5.c
+@@ -542,6 +542,8 @@ static const struct adc5_channels adc5_chans_pmic[ADC5_MAX_CHANNEL] = {
+ 					SCALE_HW_CALIB_DEFAULT)
+ 	[ADC5_XO_THERM_100K_PU]	= ADC5_CHAN_TEMP("xo_therm", 0,
+ 					SCALE_HW_CALIB_XOTHERM)
++	[ADC5_BAT_THERM_100K_PU] = ADC5_CHAN_TEMP("bat_therm_100k_pu", 0,
++					SCALE_HW_CALIB_THERM_100K_PULLUP)
+ 	[ADC5_BAT_ID_100K_PU]	= ADC5_CHAN_TEMP("bat_id", 0,
+ 					SCALE_HW_CALIB_DEFAULT)
+ 	[ADC5_AMUX_THM1_100K_PU] = ADC5_CHAN_TEMP("amux_thm1_100k_pu", 0,
+-- 
+2.53.0
+

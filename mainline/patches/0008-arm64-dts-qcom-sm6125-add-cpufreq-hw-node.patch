@@ -1,0 +1,159 @@
+From ae35d33de54354a655529060e8eecdc1b1171c20 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:17:38 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125: add cpufreq-hw node
+
+SM6125 scales its two CPU clusters through OSM, programmed by the boot
+firmware. The downstream kernel (clk-cpu-osm, "qcom,clk-cpu-osm-trinket")
+only reads the lookup table at 0x110/0x114 with 32-byte rows and writes
+the desired perf state to 0x920, the register layout qcom-cpufreq-hw
+already handles for SDM845 and SM6115. The register blocks are the same
+as on SM6115 (0xf521000 silver, 0xf523000 gold). The OSM table's lowest
+entry runs from the alternate source, which the driver takes as half the
+"alternate" clock. That clock is GPLL0_OUT_EARLY (600 MHz; GPLL0_OUT_MAIN
+is 300 MHz on SM6125), as SM6115 uses its 600 MHz GPLL0, so the entry is
+300 MHz, the downstream OSM_INIT_RATE. GPLL0_OUT_MAIN would also be wrong
+for a second reason: gcc-sm6125 registers it as a fixed factor clk_hw,
+which its clock provider doesn't hand out, so clk_get() returns NULL and
+the rate is 0. The lowest entry was then 0 kHz, and since the bootloader
+leaves the gold cluster at that perf state, ->get() returned 0 and the
+gold cluster's policy failed to come up ("cpufreq_policy_online: ->get()
+failed" for CPUs 4-7, doha_android#157).
+
+Without this the CPUs stay at whatever rate the bootloader left them.
+Mark the CPUs as cooling devices so thermal zones can throttle them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 40 ++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 86de1560b..0bcc5c3bc 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -42,9 +42,12 @@ cpu0: cpu@0 {
+ 			device_type = "cpu";
+ 			compatible = "qcom,kryo260";
+ 			reg = <0x0 0x0>;
++			clocks = <&cpufreq_hw 0>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <1024>;
+ 			next-level-cache = <&l2_0>;
++			qcom,freq-domain = <&cpufreq_hw 0>;
++			#cooling-cells = <2>;
+ 			l2_0: l2-cache {
+ 				compatible = "cache";
+ 				cache-level = <2>;
+@@ -56,36 +59,48 @@ cpu1: cpu@1 {
+ 			device_type = "cpu";
+ 			compatible = "qcom,kryo260";
+ 			reg = <0x0 0x1>;
++			clocks = <&cpufreq_hw 0>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <1024>;
+ 			next-level-cache = <&l2_0>;
++			qcom,freq-domain = <&cpufreq_hw 0>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu2: cpu@2 {
+ 			device_type = "cpu";
+ 			compatible = "qcom,kryo260";
+ 			reg = <0x0 0x2>;
++			clocks = <&cpufreq_hw 0>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <1024>;
+ 			next-level-cache = <&l2_0>;
++			qcom,freq-domain = <&cpufreq_hw 0>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu3: cpu@3 {
+ 			device_type = "cpu";
+ 			compatible = "qcom,kryo260";
+ 			reg = <0x0 0x3>;
++			clocks = <&cpufreq_hw 0>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <1024>;
+ 			next-level-cache = <&l2_0>;
++			qcom,freq-domain = <&cpufreq_hw 0>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu4: cpu@100 {
+ 			device_type = "cpu";
+ 			compatible = "qcom,kryo260";
+ 			reg = <0x0 0x100>;
++			clocks = <&cpufreq_hw 1>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <1638>;
+ 			next-level-cache = <&l2_1>;
++			qcom,freq-domain = <&cpufreq_hw 1>;
++			#cooling-cells = <2>;
+ 			l2_1: l2-cache {
+ 				compatible = "cache";
+ 				cache-level = <2>;
+@@ -97,27 +112,36 @@ cpu5: cpu@101 {
+ 			device_type = "cpu";
+ 			compatible = "qcom,kryo260";
+ 			reg = <0x0 0x101>;
++			clocks = <&cpufreq_hw 1>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <1638>;
+ 			next-level-cache = <&l2_1>;
++			qcom,freq-domain = <&cpufreq_hw 1>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu6: cpu@102 {
+ 			device_type = "cpu";
+ 			compatible = "qcom,kryo260";
+ 			reg = <0x0 0x102>;
++			clocks = <&cpufreq_hw 1>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <1638>;
+ 			next-level-cache = <&l2_1>;
++			qcom,freq-domain = <&cpufreq_hw 1>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu7: cpu@103 {
+ 			device_type = "cpu";
+ 			compatible = "qcom,kryo260";
+ 			reg = <0x0 0x103>;
++			clocks = <&cpufreq_hw 1>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <1638>;
+ 			next-level-cache = <&l2_1>;
++			qcom,freq-domain = <&cpufreq_hw 1>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu-map {
+@@ -1632,6 +1656,22 @@ intc: interrupt-controller@f200000 {
+ 			interrupt-controller;
+ 			interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
++
++		cpufreq_hw: cpufreq@f521000 {
++			compatible = "qcom,sm6125-cpufreq-hw", "qcom,cpufreq-hw";
++			reg = <0x0 0x0f521000 0x0 0x1000>,
++			      <0x0 0x0f523000 0x0 0x1000>;
++			reg-names = "freq-domain0",
++				    "freq-domain1";
++
++			clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>,
++				 <&gcc GPLL0_OUT_EARLY>;
++			clock-names = "xo",
++				      "alternate";
++
++			#freq-domain-cells = <1>;
++			#clock-cells = <1>;
++		};
+ 	};
+ 
+ 	timer {
+-- 
+2.53.0
+

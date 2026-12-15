@@ -1,0 +1,90 @@
+From 5960ff2f02c00d5390046df44cebcb01c978261f Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 13 Dec 2026 08:21:01 +0000
+Subject: [PATCH] wifi: ath10k: take the MAC address from
+ androidboot.wifimacaddr
+
+On the Moto G8 Plus (doha) ath10k found no address (no DT
+local-mac-address, no NVMEM cell) and chose a random one at every boot,
+which Android then stores as the phone's factory MAC. Motorola's
+bootloader doesn't fill the DT; it passes each phone's own address on
+the command line as androidboot.wifimacaddr=<wlan0>,<second>, the value
+LineageOS and stock read as ro.boot.wifimacaddr.
+
+When device_get_mac_address() left the address empty, parse the first
+address from /chosen/bootargs and use that, so it becomes the wiphy's
+permanent address (what the framework reads as the factory MAC) and the
+vdev address. A missing or malformed argument keeps the random address.
+Nothing is printed of the address itself.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+---
+ drivers/net/wireless/ath/ath10k/core.c | 38 ++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath10k/core.c b/drivers/net/wireless/ath/ath10k/core.c
+index 0748fa08d..c879857a1 100644
+--- a/drivers/net/wireless/ath/ath10k/core.c
++++ b/drivers/net/wireless/ath/ath10k/core.c
+@@ -9,6 +9,7 @@
+ #include <linux/export.h>
+ #include <linux/module.h>
+ #include <linux/firmware.h>
++#include <linux/hex.h>
+ #include <linux/of.h>
+ #include <linux/property.h>
+ #include <linux/dmi.h>
+@@ -3351,6 +3352,42 @@ EXPORT_SYMBOL(ath10k_core_stop);
+  * necessary to load the firmware (and tear it down immediately since start
+  * hook will try to init it again) before registering
+  */
++/*
++ * Motorola's bootloader doesn't put the Wi-Fi address in the device tree;
++ * it passes it on the kernel command line as
++ * androidboot.wifimacaddr=<wlan0>,<second> (the same value LineageOS and
++ * stock read as ro.boot.wifimacaddr). Use the first one when neither the
++ * DT nor an NVMEM cell gave an address, so every phone keeps its own.
++ */
++static void ath10k_core_get_cmdline_mac(struct ath10k *ar)
++{
++	static const char key[] = "androidboot.wifimacaddr=";
++	const char *args, *p;
++	u8 mac[ETH_ALEN];
++	int i;
++
++	if (is_valid_ether_addr(ar->mac_addr))
++		return;
++	if (of_property_read_string(of_chosen, "bootargs", &args))
++		return;
++	p = strstr(args, key);
++	if (!p || (p != args && p[-1] != ' '))
++		return;
++	p += sizeof(key) - 1;
++	for (i = 0; i < ETH_ALEN; i++) {
++		int hi = hex_to_bin(p[0]), lo = hex_to_bin(p[1]);
++
++		if (hi < 0 || lo < 0 || (i < ETH_ALEN - 1 && p[2] != ':'))
++			return;
++		mac[i] = hi << 4 | lo;
++		p += 3;
++	}
++	if (!is_valid_ether_addr(mac))
++		return;
++	ether_addr_copy(ar->mac_addr, mac);
++	ath10k_info(ar, "using the MAC address from the bootloader's command line\n");
++}
++
+ static int ath10k_core_probe_fw(struct ath10k *ar)
+ {
+ 	struct bmi_target_info target_info = {};
+@@ -3451,6 +3488,7 @@ static int ath10k_core_probe_fw(struct ath10k *ar)
+ 	}
+ 
+ 	device_get_mac_address(ar->dev, ar->mac_addr);
++	ath10k_core_get_cmdline_mac(ar);
+ 
+ 	ret = ath10k_core_init_firmware_features(ar);
+ 	if (ret) {
+-- 
+2.53.0
+

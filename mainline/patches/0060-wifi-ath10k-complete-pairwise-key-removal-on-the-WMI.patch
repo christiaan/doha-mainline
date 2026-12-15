@@ -1,0 +1,197 @@
+From 55ee45a3cadc0f0ecae3e397a67f01a2fe891aae Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 13 Dec 2026 09:29:59 +0000
+Subject: [PATCH] wifi: ath10k: complete pairwise key removal on the WMI TLV
+ event
+
+Every disconnect on WCN3990 (Moto G8 Plus, firmware WLAN.HL.3.0.2)
+stalled for 3 s and logged "failed to install key for vdev 0 peer
+<mac>: -110" followed by mac80211's "failed to remove key (0, <mac>)
+from hardware (-110)". The same message is reported for QCA6174 and
+QCA9379, i.e. TLV firmware.
+
+ath10k_install_key() waits for install_key_done, which only the HTT
+security indication completes. The firmware sends that indication when
+it sets a peer's security type, which a key install does. Removing a
+pairwise key installs cipher NONE, and for that the firmware sends no
+security indication. It does answer the command: with the WMI debug
+mask the WMI_TLV_VDEV_INSTALL_KEY_COMPLETE_EVENTID for the removal
+(vdev 0, key index 0, status 0) arrives about 10 ms after the command,
+while the peer and vdev are still up (peer delete and vdev down only
+follow the timeout). ath10k only logged that event. qcacld-3.0, the
+vendor driver for this firmware, uses this event as the answer to its
+key installs.
+
+Record the pairwise removal being waited for and complete the wait
+when the TLV install key completion event for the same vdev, peer and
+key index arrives. Key installs keep waiting for the security
+indication as before, and non-TLV firmware is unchanged.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+---
+ drivers/net/wireless/ath/ath10k/core.h    | 12 ++++++
+ drivers/net/wireless/ath/ath10k/mac.c     | 29 +++++++++++---
+ drivers/net/wireless/ath/ath10k/wmi-tlv.c | 47 ++++++++++++++++++++++-
+ drivers/net/wireless/ath/ath10k/wmi-tlv.h |  8 ++++
+ 4 files changed, 89 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath10k/core.h b/drivers/net/wireless/ath/ath10k/core.h
+index 78010788e..255f18df2 100644
+--- a/drivers/net/wireless/ath/ath10k/core.h
++++ b/drivers/net/wireless/ath/ath10k/core.h
+@@ -1157,6 +1157,18 @@ struct ath10k {
+ 
+ 	struct completion install_key_done;
+ 
++	/* The pairwise key removal ath10k_install_key() is waiting for.
++	 * TLV firmware acknowledges it only with
++	 * WMI_TLV_VDEV_INSTALL_KEY_COMPLETE_EVENTID, not with an HTT security
++	 * indication. Protected by data_lock.
++	 */
++	struct {
++		bool pending;
++		u32 vdev_id;
++		u32 key_idx;
++		u8 addr[ETH_ALEN];
++	} key_removal;
++
+ 	int last_wmi_vdev_start_status;
+ 	struct completion vdev_setup_done;
+ 	struct completion vdev_delete_done;
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+index a18ad066d..1160e6eaa 100644
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -320,15 +320,32 @@ static int ath10k_install_key(struct ath10k_vif *arvif,
+ 	if (arvif->nohwcrypt)
+ 		return 1;
+ 
++	/* Removing a pairwise key installs cipher NONE. TLV firmware sends
++	 * no HTT security indication for that, only the WMI install key
++	 * completion event, which its handler matches against this.
++	 */
++	if (cmd == DISABLE_KEY && !(flags & WMI_KEY_GROUP)) {
++		spin_lock_bh(&ar->data_lock);
++		ar->key_removal.pending = true;
++		ar->key_removal.vdev_id = arvif->vdev_id;
++		ar->key_removal.key_idx = key->keyidx;
++		ether_addr_copy(ar->key_removal.addr, macaddr);
++		spin_unlock_bh(&ar->data_lock);
++	}
++
+ 	ret = ath10k_send_key(arvif, key, cmd, macaddr, flags);
+-	if (ret)
+-		return ret;
++	if (!ret) {
++		time_left = wait_for_completion_timeout(&ar->install_key_done,
++							3 * HZ);
++		if (time_left == 0)
++			ret = -ETIMEDOUT;
++	}
+ 
+-	time_left = wait_for_completion_timeout(&ar->install_key_done, 3 * HZ);
+-	if (time_left == 0)
+-		return -ETIMEDOUT;
++	spin_lock_bh(&ar->data_lock);
++	ar->key_removal.pending = false;
++	spin_unlock_bh(&ar->data_lock);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int ath10k_install_peer_wep_keys(struct ath10k_vif *arvif,
+diff --git a/drivers/net/wireless/ath/ath10k/wmi-tlv.c b/drivers/net/wireless/ath/ath10k/wmi-tlv.c
+index 01f2d1fa9..53267d3c6 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi-tlv.c
++++ b/drivers/net/wireless/ath/ath10k/wmi-tlv.c
+@@ -40,6 +40,8 @@ static const struct wmi_tlv_policy wmi_tlv_policies[] = {
+ 		= { .min_len = sizeof(struct wmi_vdev_start_response_event) },
+ 	[WMI_TLV_TAG_STRUCT_PEER_STA_KICKOUT_EVENT]
+ 		= { .min_len = sizeof(struct wmi_peer_sta_kickout_event) },
++	[WMI_TLV_TAG_STRUCT_VDEV_INSTALL_KEY_COMPLETE_EVENT]
++		= { .min_len = sizeof(struct wmi_tlv_vdev_install_key_complete_ev) },
+ 	[WMI_TLV_TAG_STRUCT_HOST_SWBA_EVENT]
+ 		= { .min_len = sizeof(struct wmi_host_swba_event) },
+ 	[WMI_TLV_TAG_STRUCT_TIM_INFO]
+@@ -614,6 +616,49 @@ static void ath10k_wmi_event_tdls_peer(struct ath10k *ar, struct sk_buff *skb)
+ 	kfree(tb);
+ }
+ 
++static void ath10k_wmi_tlv_event_vdev_install_key_complete(struct ath10k *ar,
++							   struct sk_buff *skb)
++{
++	const struct wmi_tlv_vdev_install_key_complete_ev *ev;
++	const void **tb;
++	u32 vdev_id, key_idx;
++
++	tb = ath10k_wmi_tlv_parse_alloc(ar, skb->data, skb->len, GFP_ATOMIC);
++	if (IS_ERR(tb)) {
++		ath10k_warn(ar, "failed to parse tlv: %ld\n", PTR_ERR(tb));
++		return;
++	}
++
++	ev = tb[WMI_TLV_TAG_STRUCT_VDEV_INSTALL_KEY_COMPLETE_EVENT];
++	if (!ev) {
++		kfree(tb);
++		return;
++	}
++
++	vdev_id = __le32_to_cpu(ev->vdev_id);
++	key_idx = __le32_to_cpu(ev->key_idx);
++
++	ath10k_dbg(ar, ATH10K_DBG_WMI,
++		   "wmi tlv install key complete vdev %u peer %pM idx %u flags 0x%x status %u\n",
++		   vdev_id, ev->peer_macaddr.addr, key_idx,
++		   __le32_to_cpu(ev->key_flags), __le32_to_cpu(ev->status));
++
++	/* Key installs are acknowledged by an HTT security indication. A
++	 * pairwise key removal gets none, only this event.
++	 */
++	spin_lock_bh(&ar->data_lock);
++	if (ar->key_removal.pending &&
++	    ar->key_removal.vdev_id == vdev_id &&
++	    ar->key_removal.key_idx == key_idx &&
++	    ether_addr_equal(ar->key_removal.addr, ev->peer_macaddr.addr)) {
++		ar->key_removal.pending = false;
++		complete(&ar->install_key_done);
++	}
++	spin_unlock_bh(&ar->data_lock);
++
++	kfree(tb);
++}
++
+ static int ath10k_wmi_tlv_event_peer_delete_resp(struct ath10k *ar,
+ 						 struct sk_buff *skb)
+ {
+@@ -755,7 +800,7 @@ static void ath10k_wmi_tlv_op_rx(struct ath10k *ar, struct sk_buff *skb)
+ 		ath10k_wmi_event_addba_complete(ar, skb);
+ 		break;
+ 	case WMI_TLV_VDEV_INSTALL_KEY_COMPLETE_EVENTID:
+-		ath10k_wmi_event_vdev_install_key_complete(ar, skb);
++		ath10k_wmi_tlv_event_vdev_install_key_complete(ar, skb);
+ 		break;
+ 	case WMI_TLV_SERVICE_READY_EVENTID:
+ 		ath10k_wmi_event_service_ready(ar, skb);
+diff --git a/drivers/net/wireless/ath/ath10k/wmi-tlv.h b/drivers/net/wireless/ath/ath10k/wmi-tlv.h
+index ea18ed893..582b3112a 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi-tlv.h
++++ b/drivers/net/wireless/ath/ath10k/wmi-tlv.h
+@@ -2190,6 +2190,14 @@ struct wmi_tlv_p2p_noa_ev {
+ 	__le32 vdev_id;
+ } __packed;
+ 
++struct wmi_tlv_vdev_install_key_complete_ev {
++	__le32 vdev_id;
++	struct wmi_mac_addr peer_macaddr;
++	__le32 key_idx;
++	__le32 key_flags;
++	__le32 status;
++} __packed;
++
+ struct wmi_tlv_roam_ev {
+ 	__le32 vdev_id;
+ 	__le32 reason;
+-- 
+2.53.0
+

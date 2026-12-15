@@ -1,0 +1,15 @@
+# doha on a mainline kernel (doha_android#158), installed as
+# /vendor/etc/ueventd.rc. AOSP's ueventd.rc already covers /dev/dri/*
+# and /dev/dma_heap/*, which replace /dev/kgsl-3d0 and /dev/ion of the
+# 4.14 build. Device nodes for later milestones go here (Bluetooth HCI,
+# rpmsg, the fingerprint and qseecom nodes).
+
+# Bluetooth (#182): the generic Bluetooth HAL (user bluetooth) opens
+# /dev/rfkill to unblock hci0 before it binds its HCI user channel; the
+# node is root-only by default.
+/dev/rfkill               0660   bluetooth  bluetooth
+
+# Sensors (#225, S3): hexagonrpcd runs as system and opens the ADSP's
+# FastRPC node (non-secure domain; the -secure one is its fallback).
+/dev/fastrpc-adsp         0660   system     system
+/dev/fastrpc-adsp-secure  0660   system     system

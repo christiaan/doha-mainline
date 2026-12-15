@@ -1,0 +1,62 @@
+From 30d349fc2accf8733b54c1d0dca7a32c5ee5c39d Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 4 Dec 2026 17:21:19 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: map the splash 1:1
+ for MDSS
+
+The bootloader leaves the display scanning out its splash at 0x5c000000
+through apps_smmu stream 0x400. When MDSS is added to its iommu group it
+gets an empty translated default domain, and every fetch faults until
+msm takes over:
+
+  arm-smmu c600000.iommu: Unhandled context fault: fsr=0x402,
+  iova=0x5c003000, fsynr=0x130021, cbfrsynra=0x400, cb=4
+
+Describe the splash region with iommu-addresses and point MDSS at it
+with memory-region, so the iommu core maps it 1:1 in the default domain
+and the scanout keeps working.
+
+An identity default domain (adding qcom,sm6125-mdss to
+qcom_smmu_client_of_match, as SM6115 has) also stops the faults, but on
+doha it hung the boot in two of three runs, right where msm resets
+MDSS. With the translated domain the same moment shows one context
+fault at iova 0, so the display most likely fetches address 0 during
+the reset; in bypass that is a read of physical address 0, here a
+harmless fault.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 0d36460e1..dd630e973 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -105,6 +105,15 @@ lcdb_ncp: regulator-lcdb-ncp {
+ 	};
+ };
+ 
++/*
++ * The bootloader leaves the display scanning out its splash here through
++ * apps_smmu. Map it 1:1 in MDSS's default domain, so the scanout keeps
++ * working until msm takes over, instead of faulting.
++ */
++&cont_splash_mem {
++	iommu-addresses = <&mdss 0x0 0x5c000000 0x0 0x00f00000>;
++};
++
+ &gpi_dma0 {
+ 	/* spi2 (touchscreen) lists GPI channels for when its SE runs in GPI mode */
+ 	status = "okay";
+@@ -126,6 +135,7 @@ &hsusb_phy1 {
+ };
+ 
+ &mdss {
++	memory-region = <&cont_splash_mem>;
+ 	status = "okay";
+ };
+ 
+-- 
+2.53.0
+

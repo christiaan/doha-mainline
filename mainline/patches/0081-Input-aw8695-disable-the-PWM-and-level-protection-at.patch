@@ -1,0 +1,70 @@
+From 746305cfee47ca8578ec9213239b08cc9b261906 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 20:49:57 +0000
+Subject: [PATCH] Input: aw8695 - disable the PWM and level protection at init
+
+On doha the AW8695 runs its RAM sequence (GO=1, GLB_STATE=7 for the
+whole play) but the motor does not move (doha_android #234). A register
+dump after our init showed PWMPRC (0x2d) = 0xa0 and PRLVL (0x3e) = 0xbf:
+the PRC (PWM protection) and PR (protection level) functions are still
+enabled from reset. The vendor driver turns both off at init
+(aw8695_haptic_swicth_motorprotect_config(aw8695, 0, 0) clears DETCTRL
+protect, PWMPRC bit 7 and PRLVL bit 7); we only set the DETCTRL "no
+action" bit. With protection active the chip can clamp or cut a
+continuously driven output, which is what we play (waveform 2 looped).
+
+Clear PWMPRC bit 7 and PRLVL bit 7 next to the DETCTRL write, as the
+vendor driver does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/input/misc/aw8695.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/input/misc/aw8695.c b/drivers/input/misc/aw8695.c
+index 7fbbd23c7..28727bc6e 100644
+--- a/drivers/input/misc/aw8695.c
++++ b/drivers/input/misc/aw8695.c
+@@ -51,6 +51,8 @@
+ #define AW8695_FIFO_AEL			0x24
+ #define AW8695_FIFO_AFH			0x25
+ #define AW8695_FIFO_AFL			0x26
++#define AW8695_PWMPRC			0x2d
++#define AW8695_PWMPRC_PRC_EN		BIT(7)
+ #define AW8695_PWMDBG			0x2e
+ #define AW8695_PWMDBG_MODE_MASK		GENMASK(6, 5)
+ #define AW8695_PWMDBG_24K		2
+@@ -64,6 +66,8 @@
+ #define AW8695_ANADBG_IOC_MASK		GENMASK(3, 2)
+ #define AW8695_ANADBG_IOC_4P65A		3
+ #define AW8695_DATDBG			0x39	/* playback gain */
++#define AW8695_PRLVL			0x3e
++#define AW8695_PRLVL_PR_EN		BIT(7)
+ #define AW8695_RAMADDRH			0x40
+ #define AW8695_RAMADDRL			0x41
+ #define AW8695_RAMDATA			0x42
+@@ -358,8 +362,20 @@ static int aw8695_hw_init(struct aw8695 *h)
+ 				 AW8695_BSTCFG_PEAKCUR_2A);
+ 	if (err)
+ 		return err;
+-	/* Motor protection off, as the vendor driver's default */
++	/*
++	 * Motor protection off, as the vendor driver's default
++	 * (swicth_motorprotect_config(0, 0)): no action on a protection
++	 * event, and the PWM protection (PRC) and protection level (PR)
++	 * functions disabled. Both are enabled at reset (PWMPRC 0xa0,
++	 * PRLVL 0xbf).
++	 */
+ 	err = regmap_set_bits(h->regmap, AW8695_DETCTRL, AW8695_DETCTRL_PROTECT_OFF);
++	if (err)
++		return err;
++	err = regmap_clear_bits(h->regmap, AW8695_PWMPRC, AW8695_PWMPRC_PRC_EN);
++	if (err)
++		return err;
++	err = regmap_clear_bits(h->regmap, AW8695_PRLVL, AW8695_PRLVL_PR_EN);
+ 	if (err)
+ 		return err;
+ 
+-- 
+2.53.0
+

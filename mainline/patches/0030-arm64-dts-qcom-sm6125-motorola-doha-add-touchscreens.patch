@@ -1,0 +1,150 @@
+From 80a4d856edc6049e346090c06e331aa43188d4b7 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:57:46 +0000
+Subject: [PATCH 30/31] arm64: dts: qcom: sm6125-motorola-doha: add
+ touchscreens
+
+doha comes with one of two in-cell panels whose display driver IC also
+does touch: Tianma with a FocalTech FT8719 or DS with a Himax HX83112A.
+Both touch controllers are on SPI2 chip select 0 with reset on GPIO 87
+and the interrupt on GPIO 88, so describe both on spi2 and enable only
+the FT8719, matching the Tianma panel the DT defaults to. Both nodes
+point at the panel so their drivers load the firmware each time the
+panel powers up.
+
+SPI mode, clock rates, pins and firmware file names follow the vendor
+trinket-doha-touch-overlay.dtsi. The GPI DMA controller is enabled
+because spi2 references it for GPI mode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 85 +++++++++++++++++--
+ 1 file changed, 80 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 4787f0e93..8af09c1fe 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -4,7 +4,8 @@
+  *
+  * Bring-up: ramoops at the same place as the stock 4.14 kernel, eMMC, SD
+  * card, keys, USB peripheral mode, the DSI panel (with the bootloader's
+- * framebuffer as fallback console), GPU, remote processors and Wi-Fi.
++ * framebuffer as fallback console), touchscreen, GPU, remote processors
++ * and Wi-Fi.
+  */
+ 
+ /dts-v1/;
+@@ -98,6 +99,11 @@ lcdb_ncp: regulator-lcdb-ncp {
+ 	};
+ };
+ 
++&gpi_dma0 {
++	/* spi2 (touchscreen) lists GPI channels for when its SE runs in GPI mode */
++	status = "okay";
++};
++
+ &gpu {
+ 	status = "okay";
+ };
+@@ -122,10 +128,10 @@ &mdss_dsi0 {
+ 	status = "okay";
+ 
+ 	/*
+-	 * doha ships with a Tianma/FT8719 or a Himax HX83112A panel; the
+-	 * bootloader tells them apart, the DT cannot. This is the Tianma
+-	 * one (the test unit). Units with the Himax panel need
+-	 * "motorola,doha-ds-hx83112a" here.
++	 * doha ships with a Tianma/FT8719 or a DS/Himax HX83112A panel; the
++	 * boot loader tells them apart, the DT cannot. The default is the
++	 * Tianma one; the variant selector switches the compatible to
++	 * "motorola,doha-ds-hx83112a" on DS units (see &spi2).
+ 	 */
+ 	panel: panel@0 {
+ 		compatible = "motorola,doha-tianma-ft8719";
+@@ -367,6 +373,61 @@ &sdhc_2 {
+ 	status = "okay";
+ };
+ 
++&spi2 {
++	status = "okay";
++
++	/*
++	 * doha has one of two in-cell panels, and the touch controller is
++	 * part of the panel's display driver IC: Tianma with a FocalTech
++	 * FT8719, or DS with a Himax HX83112A. Both sit on chip select 0 with
++	 * the same reset and interrupt lines, so only one node may be
++	 * enabled. The defaults match the Tianma panel@0 above; a board-level
++	 * variant selector is expected to flip both statuses and the panel
++	 * compatible from what the boot loader reports, before these devices
++	 * are created.
++	 *
++	 * Both controllers have no flash; their drivers load the firmware
++	 * each time the panel powers up (panel follower).
++	 */
++	touchscreen_ft8719: touchscreen-ft8719@0 {
++		compatible = "focaltech,ft8719-ts";
++		reg = <0>;
++		spi-max-frequency = <8000000>;
++
++		interrupts-extended = <&tlmm 88 IRQ_TYPE_EDGE_FALLING>;
++		reset-gpios = <&tlmm 87 GPIO_ACTIVE_LOW>;
++		pinctrl-0 = <&ts_int_default>, <&ts_reset_default>;
++		pinctrl-names = "default";
++
++		panel = <&panel>;
++		firmware-name = "qcom/sm6125/motorola/doha/focaltech-ft8719-a0-0000-doha.bin";
++
++		touchscreen-size-x = <1080>;
++		touchscreen-size-y = <2280>;
++
++		status = "okay";
++	};
++
++	touchscreen_hx83112a: touchscreen-hx83112a@0 {
++		compatible = "himax,hx83112a-ts";
++		reg = <0>;
++		spi-max-frequency = <10000000>;
++
++		interrupts-extended = <&tlmm 88 IRQ_TYPE_EDGE_FALLING>;
++		reset-gpios = <&tlmm 87 GPIO_ACTIVE_LOW>;
++		pinctrl-0 = <&ts_int_default>, <&ts_reset_default>;
++		pinctrl-names = "default";
++
++		panel = <&panel>;
++		firmware-name = "qcom/sm6125/motorola/doha/ds_Himax_firmware.bin";
++
++		touchscreen-size-x = <1080>;
++		touchscreen-size-y = <2280>;
++
++		status = "disabled";
++	};
++};
++
+ &tlmm {
+ 	gpio-reserved-ranges = <0 4>, <22 2>, <28 6>;
+ 
+@@ -390,6 +451,20 @@ mdss_dsi_sleep: mdss-dsi-sleep-state {
+ 		drive-strength = <2>;
+ 		bias-pull-down;
+ 	};
++
++	ts_int_default: ts-int-default-state {
++		pins = "gpio88";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-up;
++	};
++
++	ts_reset_default: ts-reset-default-state {
++		pins = "gpio87";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-up;
++	};
+ };
+ 
+ &uart4 {
+-- 
+2.53.0
+

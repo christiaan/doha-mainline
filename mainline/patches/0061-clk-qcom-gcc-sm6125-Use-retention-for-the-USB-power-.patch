@@ -1,0 +1,46 @@
+From a2976a3a4fe4baa92ef4837b8201d0c3380c3d6d Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 13 Dec 2026 13:42:33 +0000
+Subject: [PATCH] clk: qcom: gcc-sm6125: Use retention for the USB power domain
+
+The USB30_PRIM_GDSC is declared PWRSTS_OFF_ON, so genpd switches it off
+in system suspend (s2idle; dwc3 is no wakeup source). Controller state
+is lost across the collapse. dwc3 re-initialises its own core on
+resume, but its device endpoint commands then time out ("failed to
+enable ep0out (-110)") and the gadget never comes back.
+
+Use retention for the USB power domain
+
+The USB30_PRIM_GDSC is declared PWRSTS_OFF_ON, so genpd switches it off
+in system suspend (s2idle; dwc3 is no wakeup source). Controller
+state is lost across the collapse. dwc3 re-initialises its own core on
+resume, but its device endpoint commands then time out ("failed to enable ep0out (-110)") and the gadget
+never comes back.
+
+Use retention for the GDSC instead, as sc7180, sm6375, sm8250, sm8650
+and sc8180x do ("Use retention for USB power domains"), so the
+controller keeps its state across suspend.
+
+Tested on a Motorola Moto G8 Plus (doha, SM6125): USB gadget (adb)
+survived 10 of 10 s2idle suspend/RTC-wake cycles; with the GDSC
+powered off it died at the first suspend.
+---
+ drivers/clk/qcom/gcc-sm6125.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/clk/qcom/gcc-sm6125.c b/drivers/clk/qcom/gcc-sm6125.c
+index ee3cd0b00..514dc8db2 100644
+--- a/drivers/clk/qcom/gcc-sm6125.c
++++ b/drivers/clk/qcom/gcc-sm6125.c
+@@ -3770,7 +3770,7 @@ static struct gdsc usb30_prim_gdsc = {
+ 	.pd = {
+ 		.name = "usb30_prim_gdsc",
+ 	},
+-	.pwrsts = PWRSTS_OFF_ON,
++	.pwrsts = PWRSTS_RET_ON,
+ };
+ 
+ static struct gdsc ufs_phy_gdsc = {
+-- 
+2.53.0
+

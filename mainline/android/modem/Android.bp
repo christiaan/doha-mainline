@@ -1,0 +1,112 @@
+// Modem services for doha on a mainline kernel (doha_android#184, M7b):
+// rmtfs (the modem's EFS, read only), tqftpserv (its config files and the
+// WLAN PD image) and qrtr-lookup (lists QRTR services, for tests), from
+// linux-msm. mainline/android/build.sh sync copies this directory into
+// device/motorola/amogus_doha_mainline-modem/ of the source tree and
+// extracts the sources at the commits in mainline/userspace/pins.txt
+// into qrtr/, rmtfs/ and tqftpserv/ next to it, without their own
+// Android.bp files (these modules replace them: libqrtr static, -DANDROID
+// explicit, stdout and stderr to logcat). The QRTR name server and the
+// PD mapper are in the kernel (CONFIG_QRTR, CONFIG_QCOM_PD_MAPPER), so
+// qrtr-ns and pd-mapper aren't built. docs/mainline/MODEM.md, "Android".
+
+soong_namespace {
+}
+
+cc_defaults {
+    name: "doha_modem_defaults",
+    vendor: true,
+    compile_multilib: "64",
+    // ANDROID: rmtfs finds its shared memory through sysfs instead of
+    // libudev, tqftpserv serves /vendor/firmware and keeps its
+    // read-write files in /data/vendor/tmp/tqftpserv.
+    cflags: [
+        "-DANDROID",
+        "-Wno-error",
+    ],
+}
+
+cc_library_static {
+    name: "libqrtr_doha",
+    defaults: ["doha_modem_defaults"],
+    srcs: [
+        "qrtr/lib/logging.c",
+        "qrtr/lib/qmi.c",
+        "qrtr/lib/qrtr.c",
+    ],
+    export_include_dirs: ["qrtr/include"],
+}
+
+// Routes stdout and stderr to logcat, one line per entry, tagged with the
+// program's name: init sends a service's stdio to /dev/null, and
+// stdio_to_kmsg would flood the kernel log without a tag.
+cc_library_static {
+    name: "libdoha_stdio_logcat",
+    defaults: ["doha_modem_defaults"],
+    srcs: ["stdio_logcat.c"],
+    shared_libs: ["liblog"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+cc_defaults {
+    name: "doha_modem_binary_defaults",
+    defaults: ["doha_modem_defaults"],
+    static_libs: ["libqrtr_doha"],
+    // whole: the library has no symbol the program refers to, only a
+    // constructor
+    whole_static_libs: ["libdoha_stdio_logcat"],
+    shared_libs: ["liblog"],
+}
+
+cc_binary {
+    name: "rmtfs",
+    defaults: ["doha_modem_binary_defaults"],
+    srcs: [
+        "rmtfs/qmi_rmtfs.c",
+        "rmtfs/rmtfs.c",
+        "rmtfs/rproc.c",
+        "rmtfs/sharedmem.c",
+        "rmtfs/storage.c",
+        "rmtfs/util.c",
+    ],
+    init_rc: ["doha-modem.rc"],
+    required: ["doha-rmtfs-prep", "doha-modem-rfs"],
+}
+
+cc_binary {
+    name: "tqftpserv",
+    defaults: ["doha_modem_binary_defaults"],
+    // Without HAVE_XZ/HAVE_ZSTD: the firmware is installed uncompressed.
+    srcs: [
+        "tqftpserv/tqftpserv.c",
+        "tqftpserv/translate.c",
+    ],
+}
+
+// a command-line tool: no logcat redirection
+cc_binary {
+    name: "qrtr-lookup",
+    defaults: ["doha_modem_defaults"],
+    static_libs: ["libqrtr_doha"],
+    srcs: ["qrtr/src/lookup.c"],
+}
+
+// Sets the kernel's read-only flag on the EFS partitions and passes the
+// boot slot to rmtfs; doha-modem.rc starts rmtfs only after it succeeded.
+sh_binary {
+    name: "doha-rmtfs-prep",
+    vendor: true,
+    src: "doha-rmtfs-prep.sh",
+}
+
+// Copies the phone's own persist rfs/msm/mpss/ (read-only mount) into
+// tqftpserv's readwrite directory before it starts (doha_android#222).
+sh_binary {
+    name: "doha-modem-rfs",
+    vendor: true,
+    src: "doha-modem-rfs.sh",
+}

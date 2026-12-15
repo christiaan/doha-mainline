@@ -1,0 +1,26 @@
+# doha on a mainline kernel (doha_android#225, S3): hexagonrpcd for the
+# ADSP's sensors PD, as the test init's sensors_up() starts it
+# (docs/mainline/SENSORS.md, "Android"). Untested on hardware.
+#
+# Order: doha-sensors-prep (post-fs-data: builds the tree in
+# /data/vendor/sensors/tree, the registry copied from the phone's own
+# persist, mounted read only) -> vendor.hexagonrpcd, whose wrapper waits
+# for the ADSP remoteproc to be running. The ADSP itself is started by
+# doha-audio-init (doha-audio.rc, post-fs); the wrapper only starts it if
+# it is still offline after 20 s, so sensors also work with the audio
+# service removed, and the audio script stays as it is.
+#
+# Runs as system, not root: it needs only /dev/fastrpc-adsp (ueventd.doha.rc)
+# and the tree. Not oneshot: the wrapper loops itself, init also restarts it.
+service vendor.hexagonrpcd /vendor/bin/doha-sensors-run
+    class core
+    user system
+    group system
+    disabled
+
+on post-fs-data
+    mkdir /data/vendor/sensors 0750 root system
+    # exec blocks init until it is done (a second or so). Failure only
+    # logs: the tree then has no registry and the service still starts.
+    exec - root root -- /vendor/bin/doha-sensors-prep
+    start vendor.hexagonrpcd

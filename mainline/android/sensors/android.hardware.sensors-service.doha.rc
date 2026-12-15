@@ -1,0 +1,12 @@
+# doha on a mainline kernel (doha_android#225, S4): our AIDL sensors HAL
+# over the ADSP's SSC (QRTR, QMI service 400). Needs vendor.hexagonrpcd
+# (doha-sensors.rc) for the SSC to list its physical sensors; the HAL
+# itself waits for the SSC (ro.vendor.doha.sensors.wait_s) and follows
+# ADSP restarts through the QRTR name service. Untested on hardware.
+#
+# BLOCK_SUSPEND: EPOLLWAKEUP on the proximity socket (wake-up sensor).
+service vendor.sensors-doha /vendor/bin/hw/android.hardware.sensors-service.doha
+    class hal
+    user system
+    group system wakelock
+    capabilities BLOCK_SUSPEND

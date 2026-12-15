@@ -1,0 +1,11 @@
+// doha on a mainline kernel (doha_android#186): waits for wlan0, then
+// runs the Wi-Fi HAL (doha-wifi.rc).
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+sh_binary {
+    name: "doha-wifi-hal",
+    vendor: true,
+    src: "doha-wifi-hal.sh",
+}

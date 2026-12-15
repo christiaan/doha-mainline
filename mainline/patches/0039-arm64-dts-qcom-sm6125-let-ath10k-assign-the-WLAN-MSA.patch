@@ -1,0 +1,38 @@
+From 1f4ae30c7709a1aa7536a2f5474252cc144ac7d5 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 4 Dec 2026 21:25:47 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125: let ath10k assign the WLAN MSA
+ memory
+
+On SM6125 the WLAN firmware runs in the modem and keeps its state in
+the MSA region (wlan_msa_mem). With qcom,msa-fixed-perm, ath10k leaves
+that region with HLOS, expecting the boot firmware to have handed it
+to the modem already, as it does on SM6115. On a Moto G8 Plus (doha)
+it hasn't: as soon as ath10k downloaded the board data, the modem died
+with "EX:kernel:0x0:modem_sec_xpu_I" (an XPU access violation) and
+crashed again on every recovery.
+
+The downstream trinket DT (qcom,icnss) has no qcom,hyp_disabled, so
+the downstream driver hyp-assigns the MSA region to MSS_MSA, WLAN and
+WLAN_CE itself. Drop qcom,msa-fixed-perm so ath10k does the same.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 3d3e36651..e78e95854 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -2330,7 +2330,6 @@ wifi: wifi@c800000 {
+ 				     <GIC_SPI 368 IRQ_TYPE_LEVEL_HIGH>,
+ 				     <GIC_SPI 369 IRQ_TYPE_LEVEL_HIGH>;
+ 			iommus = <&apps_smmu 0x80 0x1>;
+-			qcom,msa-fixed-perm;
+ 			status = "disabled";
+ 		};
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,37 @@
+# doha on a mainline kernel (doha_android#225, S3): hexagonrpcd and its
+# helpers. Permissive-first like hal_radio_open: the bring-up product
+# runs permissive, so these rules are a start written from what the
+# service is known to do, not from denials. Never compiled or run yet;
+# when the first build boots, read `avc: denied` for these domains in
+# logcat/dmesg and complete the rules before going enforcing.
+type doha_hexagonrpcd, domain;
+type doha_hexagonrpcd_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_hexagonrpcd)
+permissive doha_hexagonrpcd;
+
+type doha_sensors_prep, domain;
+type doha_sensors_prep_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_sensors_prep)
+permissive doha_sensors_prep;
+
+type fastrpc_device, dev_type;
+type doha_sensors_data_file, file_type, data_file_type;
+
+# hexagonrpcd: the FastRPC node (ioctls, mmap of its buffers), the tree
+# it serves (read only), sysfs remoteproc state (wrapper) and logcat.
+allow doha_hexagonrpcd fastrpc_device:chr_file rw_file_perms;
+allow doha_hexagonrpcd doha_sensors_data_file:dir r_dir_perms;
+allow doha_hexagonrpcd doha_sensors_data_file:file r_file_perms;
+allow doha_hexagonrpcd sysfs:dir r_dir_perms;
+allow doha_hexagonrpcd sysfs:file r_file_perms;
+# the wrapper's fallback ADSP start (write to remoteproc state)
+allow doha_hexagonrpcd sysfs:file w_file_perms;
+# the ssc-list/ssc-stream tools run from an adb shell, not from here;
+# the sensors HAL's QRTR rules are in hal_sensors_doha.te (S4).
+
+# prep: writes the tree, reads persist (block device, read-only mount).
+allow doha_sensors_prep doha_sensors_data_file:dir create_dir_perms;
+allow doha_sensors_prep doha_sensors_data_file:file create_file_perms;
+allow doha_sensors_prep self:capability { chown fowner sys_admin };
+# persist block device: blockdev --setro and a mount; its label and the
+# mount point's (/mnt/vendor) rules are filled in from the denials.

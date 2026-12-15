@@ -1,0 +1,40 @@
+From bb43db16ba4cc7abf7c4b75e0b2d1a52251b1e78 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:44:12 +0000
+Subject: [PATCH 22/25] arm64: dts: qcom: sm6125: add interconnects to MDSS
+
+Give MDSS its MDP0-to-DDR path (MMRT virtual NoC) and its register bus
+path, so the DPU can vote for the bandwidth of the active display
+instead of relying on the bus rates the bootloader left behind.
+
+SM6125 has no display config slave on the config NoC; the vendor
+"mdss_reg" bus client votes for the display throttle config slave
+(MSM_BUS_SLAVE_DISPLAY_THROTTLE_CFG) instead, so the cpu-cfg path ends
+there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 03cc78e27..f7dd129a4 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -1743,6 +1743,13 @@ mdss: display-subsystem@5e00000 {
+ 
+ 			iommus = <&apps_smmu 0x400 0x0>;
+ 
++			interconnects = <&mmrt_virt MASTER_MDP_PORT0 RPM_ALWAYS_TAG
++					 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>,
++					<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++					 &config_noc SLAVE_DISPLAY_THROTTLE_CFG RPM_ALWAYS_TAG>;
++			interconnect-names = "mdp0-mem",
++					     "cpu-cfg";
++
+ 			#address-cells = <2>;
+ 			#size-cells = <2>;
+ 			ranges;
+-- 
+2.53.0
+

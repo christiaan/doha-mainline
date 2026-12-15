@@ -1,0 +1,104 @@
+From f0cb173de74ed4db66ed94822c5364a67c35141c Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 20:19:44 +0000
+Subject: [PATCH 13/15] dt-bindings: display: panel: add Motorola Moto G8 Plus
+ (doha) panels
+
+Document the two DSI panels the Moto G8 Plus ships with, for the
+generated drivers panel-motorola-doha-ft8719 and
+panel-motorola-doha-hx83112a: a Tianma panel with a FocalTech FT8719
+and a panel with a Himax HX83112A. Both need the reset GPIO, a 1.8 V
+I/O supply and the positive/negative LCD bias supplies (vsp/vsn), as
+in the vendor kernel's panel nodes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../display/panel/motorola,doha-panel.yaml    | 76 +++++++++++++++++++
+ 1 file changed, 76 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/display/panel/motorola,doha-panel.yaml
+
+diff --git a/Documentation/devicetree/bindings/display/panel/motorola,doha-panel.yaml b/Documentation/devicetree/bindings/display/panel/motorola,doha-panel.yaml
+new file mode 100644
+index 000000000..b6253d84d
+--- /dev/null
++++ b/Documentation/devicetree/bindings/display/panel/motorola,doha-panel.yaml
+@@ -0,0 +1,76 @@
++# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/display/panel/motorola,doha-panel.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Motorola Moto G8 Plus (doha) DSI display panels
++
++maintainers:
++  - Christiaan <christiaan@baartse.nl>
++
++description:
++  The Moto G8 Plus ships with one of two 6.3" 1080x2280 video mode LCD
++  panels on four DSI lanes, both with DCS brightness control. One is a
++  Tianma panel with a FocalTech FT8719 driver IC, the other a panel with
++  a Himax HX83112A driver IC ("ds" in the vendor kernel). Both take a
++  1.8 V I/O supply and the positive and negative LCD bias supplies.
++
++allOf:
++  - $ref: panel-common.yaml#
++
++properties:
++  compatible:
++    enum:
++      - motorola,doha-ds-hx83112a
++      - motorola,doha-tianma-ft8719
++
++  reg:
++    maxItems: 1
++
++  vddio-supply:
++    description: 1.8 V I/O supply
++
++  vsp-supply:
++    description: Positive LCD bias supply
++
++  vsn-supply:
++    description: Negative LCD bias supply
++
++required:
++  - compatible
++  - reg
++  - reset-gpios
++  - vddio-supply
++  - vsp-supply
++  - vsn-supply
++  - port
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/gpio/gpio.h>
++
++    dsi {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        panel@0 {
++            compatible = "motorola,doha-tianma-ft8719";
++            reg = <0>;
++
++            reset-gpios = <&tlmm 90 GPIO_ACTIVE_LOW>;
++
++            vddio-supply = <&vreg_l9a>;
++            vsp-supply = <&lcdb_ldo>;
++            vsn-supply = <&lcdb_ncp>;
++
++            port {
++                panel_in: endpoint {
++                    remote-endpoint = <&dsi0_out>;
++                };
++            };
++        };
++    };
++...
+-- 
+2.53.0
+

@@ -1,0 +1,90 @@
+From 98e2aa0c7f89e6a47ab2406face6a0e67e2623a5 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 4 Dec 2026 21:35:41 +0000
+Subject: [PATCH] wifi: ath10k: don't send quiet mode to WCN3990-family
+ firmware
+
+On a Moto G8 Plus (SM6125, WCN3950, WLAN firmware
+WLAN.HL.3.0.2-00467) the WLAN firmware crashes each time the
+interface is brought up:
+
+  PDM: service 'wlan_process' crash: 'EX:wlan_process:0x1:WLAN RT:0x208f:PC=0xb0006480'
+
+With the WMI debug mask the last command before the crash is
+WMI_PDEV_SET_QUIET_MODE (period 100, duration 0, enabled 0), sent by
+ath10k_thermal_set_throttling() from ath10k_start(). The firmware
+takes the module down 12 ms later, the modem restarts it, and the
+following vdev create fails with -ESHUTDOWN, so the interface never
+comes up. The same crash on quiet mode was reported for a OnePlus 7T
+(SM8150, WCN3990, WLAN.HL.3.2.0.c2) on the ath10k list in April 2026,
+"ath10k: skip quiet mode for WCN3990 to prevent firmware crash".
+
+Quiet mode is only used for thermal throttling. Skip it for
+WCN3990-family chips, so the interface comes up, and give their
+cooling device no throttle states (max state 0, other states rejected),
+so the thermal core doesn't count on a throttle that never happens.
+Other WCN3990 firmware versions may handle quiet mode; there is no way
+to tell them apart here, and the two seen crash on it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/thermal.c | 24 ++++++++++++++++++++---
+ 1 file changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath10k/thermal.c b/drivers/net/wireless/ath/ath10k/thermal.c
+index 9bb486f8e..22e4395d4 100644
+--- a/drivers/net/wireless/ath/ath10k/thermal.c
++++ b/drivers/net/wireless/ath/ath10k/thermal.c
+@@ -13,11 +13,24 @@
+ #include "debug.h"
+ #include "wmi-ops.h"
+ 
++/*
++ * WCN3990-family firmware (seen with WLAN.HL.3.0.2 and WLAN.HL.3.2.0)
++ * crashes on WMI_PDEV_SET_QUIET_MODE, even with quiet mode disabled,
++ * which is what every interface up sends. Throttling uses quiet mode,
++ * so these chips offer no throttle states.
++ */
++static bool ath10k_thermal_quiet_mode_ok(struct ath10k *ar)
++{
++	return ar->hw_rev != ATH10K_HW_WCN3990;
++}
++
+ static int
+ ath10k_thermal_get_max_throttle_state(struct thermal_cooling_device *cdev,
+ 				      unsigned long *state)
+ {
+-	*state = ATH10K_THERMAL_THROTTLE_MAX;
++	struct ath10k *ar = cdev->devdata;
++
++	*state = ath10k_thermal_quiet_mode_ok(ar) ? ATH10K_THERMAL_THROTTLE_MAX : 0;
+ 
+ 	return 0;
+ }
+@@ -41,9 +54,11 @@ ath10k_thermal_set_cur_throttle_state(struct thermal_cooling_device *cdev,
+ {
+ 	struct ath10k *ar = cdev->devdata;
+ 
+-	if (throttle_state > ATH10K_THERMAL_THROTTLE_MAX) {
++	if (throttle_state > ATH10K_THERMAL_THROTTLE_MAX ||
++	    (throttle_state && !ath10k_thermal_quiet_mode_ok(ar))) {
+ 		ath10k_warn(ar, "throttle state %ld is exceeding the limit %d\n",
+-			    throttle_state, ATH10K_THERMAL_THROTTLE_MAX);
++			    throttle_state, ath10k_thermal_quiet_mode_ok(ar) ?
++			    ATH10K_THERMAL_THROTTLE_MAX : 0);
+ 		return -EINVAL;
+ 	}
+ 	mutex_lock(&ar->conf_mutex);
+@@ -139,6 +154,9 @@ void ath10k_thermal_set_throttling(struct ath10k *ar)
+ 	if (ar->state != ATH10K_STATE_ON)
+ 		return;
+ 
++	if (!ath10k_thermal_quiet_mode_ok(ar))
++		return;
++
+ 	period = ar->thermal.quiet_period;
+ 	duration = (period * ar->thermal.throttle_state) / 100;
+ 	enabled = duration ? 1 : 0;
+-- 
+2.53.0
+

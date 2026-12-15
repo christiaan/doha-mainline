@@ -1,0 +1,9 @@
+# Clean-room GNSS HAL (#227). Permissive with the rest of the product.
+# It talks QMI LOC over QRTR only: no network, no files. Positions are
+# never logged by default (the HAL logs counts and states only).
+type hal_gnss_open, domain;
+type hal_gnss_open_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_gnss_open)
+hal_server_domain(hal_gnss_open, hal_gnss)
+permissive hal_gnss_open;
+allow hal_gnss_open self:qipcrtr_socket create_socket_perms_no_ioctl;

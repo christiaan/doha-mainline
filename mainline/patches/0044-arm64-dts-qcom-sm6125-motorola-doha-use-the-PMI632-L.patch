@@ -1,0 +1,105 @@
+From 989c0ca2609a439d7528933c97870d9424c4daa4 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 06:44:17 +0000
+Subject: [PATCH 44/44] arm64: dts: qcom: sm6125-motorola-doha: use the PMI632
+ LCDB for the panel bias
+
+Replace the two always-on fixed regulators that stood in for the panel
+bias with PMI632's LCDB block, so blanking the panel switches the bias
+off and unblanking restores it. Only the LCDB is described on SPMI
+slave 3: the rest of pmi632.dtsi would bind drivers that program PMIC
+registers we don't use yet. Both outputs are fixed at 5.5 V, the value
+the bootloader programs and the stock kernel keeps (the stock panel DT
+allows 4.6-6.0 V).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 65 +++++++++++--------
+ 1 file changed, 39 insertions(+), 26 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 6a7241f0f..ae99b9a15 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -96,32 +96,6 @@ key-volume-up {
+ 			wakeup-source;
+ 		};
+ 	};
+-
+-	/*
+-	 * The panel's +/-5.5 V bias comes from the PMI632 LCDB block, which
+-	 * has no mainline driver. The bootloader turns it on for its splash
+-	 * screen and leaves it on, so describe it as two always-on fixed
+-	 * regulators until a real LCDB driver exists. The panel driver's
+-	 * enable/disable calls are then no-ops, and the bias stays on even
+-	 * while the panel is off.
+-	 */
+-	lcdb_ldo: regulator-lcdb-ldo {
+-		compatible = "regulator-fixed";
+-		regulator-name = "lcdb_ldo";
+-		regulator-min-microvolt = <5500000>;
+-		regulator-max-microvolt = <5500000>;
+-		regulator-always-on;
+-		regulator-boot-on;
+-	};
+-
+-	lcdb_ncp: regulator-lcdb-ncp {
+-		compatible = "regulator-fixed";
+-		regulator-name = "lcdb_ncp";
+-		regulator-min-microvolt = <5500000>;
+-		regulator-max-microvolt = <5500000>;
+-		regulator-always-on;
+-		regulator-boot-on;
+-	};
+ };
+ 
+ /*
+@@ -419,6 +393,45 @@ &sdhc_2 {
+ 	status = "okay";
+ };
+ 
++/*
++ * PMI632's second SPMI slave holds the LCDB, the panel's +/-5.5 V bias.
++ * Only this block is described: the rest of PMI632 (pmi632.dtsi) isn't
++ * used yet, and its drivers would program PMIC registers outside the
++ * LCDB. The node merges with pmi632.dtsi's pmic@3 once that is included.
++ * 5.5 V is what the bootloader programs and LineageOS's 4.14 kernel
++ * keeps (LDO 0x71 = 0x15, NCP 0x81 = 0x95); the stock panel DT allows
++ * 4.6-6.0 V. The bootloader leaves the bias on for its splash, and the
++ * driver adopts that state, so the panel's first enable doesn't cycle it.
++ * Until a panel driver takes the bias (never with msm.modeset=0), only
++ * regulator_ignore_unused on the command line keeps the regulator core
++ * from switching it off at late init.
++ */
++&spmi_bus {
++	pmic@3 {
++		compatible = "qcom,pmi632", "qcom,spmi-pmic";
++		reg = <0x3 SPMI_USID>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		regulator@ec00 {
++			compatible = "qcom,pmi632-lcdb";
++			reg = <0xec00>;
++
++			lcdb_ldo: ldo {
++				regulator-name = "lcdb_ldo";
++				regulator-min-microvolt = <5500000>;
++				regulator-max-microvolt = <5500000>;
++			};
++
++			lcdb_ncp: ncp {
++				regulator-name = "lcdb_ncp";
++				regulator-min-microvolt = <5500000>;
++				regulator-max-microvolt = <5500000>;
++			};
++		};
++	};
++};
++
+ &spi2 {
+ 	status = "okay";
+ 
+-- 
+2.53.0
+

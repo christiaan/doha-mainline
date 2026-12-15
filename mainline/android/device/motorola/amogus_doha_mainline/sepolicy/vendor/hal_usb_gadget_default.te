@@ -1,0 +1,12 @@
+# USB gadget HAL (#254). AOSP's vendor/hal_usb_gadget_default.te declares
+# the domain; this adds what our patched UsbGadget.cpp does: set
+# vendor.usb.config and read sys.usb.state. Configfs and functionfs access
+# for hal_usb_gadget_server comes from system/sepolicy's hal_usb_gadget.te.
+set_prop(hal_usb_gadget_default, vendor_usb_config_prop)
+get_prop(hal_usb_gadget_default, usb_control_prop)
+
+# p1215a denials: the gadget HAL reads the Type-C port's
+# power_operation_mode (symlink under /sys/class/typec, real file is
+# plain sysfs) to report the port status.
+allow hal_usb_gadget_default sysfs_typec:dir search;
+allow hal_usb_gadget_default sysfs:file { open read getattr };

@@ -1,0 +1,1133 @@
+From 97f3071a0b6ddaf5610591a45400da346634abbb Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 14:23:44 +0000
+Subject: [PATCH 55/57] power: supply: add a minimal Qualcomm PMI632 charger
+ driver
+
+Nothing upstream drives the PMI632 charger: qcom_smbx only knows the
+SMB2 PMICs, and the SMB5 series posted for it (pm8150b/pm7250b,
+2025-06, not merged) has no PMI632 entry. Its probe also reprograms
+the charger, while on doha we first need a driver that can be loaded
+next to the bootloader's charger setup without changing it, and that
+charges only when asked and within conservative limits.
+
+This driver therefore:
+ - only reads at probe and in every property, and reports charger
+   state (online, status, charge type, USB input voltage and current,
+   input limit, programmed float voltage and current, charger
+   temperature) and a battery (present, status, health, voltage,
+   temperature, a rough voltage-based capacity);
+ - switches charging on only when "on" is written to charge_control,
+   after checking that the battery is present and its thermistor reads
+   a plausible temperature inside the charging zones, and then programs
+   float voltage 4.2 V, fast charge 500 mA and the USB 2.0 500 mA input
+   mode, each write read back;
+ - caps whatever user space asks at 4.2 V and 1 A (the cell is a 4.4 V
+   one, but the stock step logic that allows 4.4 V is not ported);
+ - applies doha's stock temperature zones (qcom,mmi-temp-zones, rows
+   read as upper bounds, as mmi_find_temp_zone() does) in a 5 s monitor:
+   no charging below 0 C or from 60 C, 2 C hysteresis, pause when the
+   charger itself passes 80 C;
+ - switches charging off and latches it off on an unreadable or
+   implausible battery temperature, a missing battery, a battery
+   voltage above the float voltage, or a float voltage register found
+   above the cap;
+ - never touches hardware JEITA or the safety timer, and switches
+   charging off on unbind and shutdown if it had switched it on.
+
+For the Motorola Moto G8 Plus (doha) out-of-tree work, doha_android #153
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/Kconfig               |   13 +
+ drivers/power/supply/Makefile              |    1 +
+ drivers/power/supply/qcom_pmi632_charger.c | 1041 ++++++++++++++++++++
+ 3 files changed, 1055 insertions(+)
+ create mode 100644 drivers/power/supply/qcom_pmi632_charger.c
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index ee7dc5f26..14e4634d0 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1182,6 +1182,19 @@ config CHARGER_QCOM_SMB2
+ 	  adds support for the SMB2 switch mode battery charger found
+ 	  in PMI8998 and related PMICs.
+ 
++config CHARGER_QCOM_PMI632
++	tristate "Qualcomm PMI632 charger driver (minimal, off by default)"
++	depends on MFD_SPMI_PMIC
++	depends on IIO
++	help
++	  Say Y here to enable a minimal driver for the switch-mode battery
++	  charger in the Qualcomm PMI632 PMIC (SMB5 family), with a
++	  voltage-based battery estimate. It reports the charger and battery
++	  state from read-only registers and leaves the charger as the
++	  bootloader set it up until charging is switched on through the
++	  charge_control attribute; it then charges with conservative limits
++	  and software temperature zones.
++
+ config FUEL_GAUGE_MM8013
+ 	tristate "Mitsumi MM8013 fuel gauge driver"
+ 	depends on I2C
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index f3c0d1006..db843c17c 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -132,6 +132,7 @@ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_CHARGER_SURFACE_RT) += surface-rt-ec.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
++obj-$(CONFIG_CHARGER_QCOM_PMI632)	+= qcom_pmi632_charger.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
+ obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+new file mode 100644
+index 000000000..80bb2eba2
+--- /dev/null
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -0,0 +1,1041 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal driver for the switch-mode battery charger in the Qualcomm PMI632
++ * PMIC (SCHG "gen3 lite", the SMB5 family), with a voltage-based battery
++ * estimate. Written for the Motorola Moto G8 Plus (doha).
++ *
++ * Safety model:
++ *  - Probe and every property read only read registers. Until user space
++ *    asks for it, the driver writes nothing and the charger keeps whatever
++ *    the bootloader programmed ("hands-off").
++ *  - Charging under this driver's control is switched on only by writing
++ *    "on" to the charge_control attribute. It then programs conservative
++ *    limits (float voltage 4.2 V, fast charge 500 mA, USB input 500 mA in
++ *    USB 2.0 mode) and enables the charger, after checking that the battery
++ *    is present and its thermistor reads a plausible temperature.
++ *  - Hard caps that no write can exceed: float voltage 4.2 V (the cell is
++ *    rated 4.4 V; 4.2 V until the step logic is verified), fast charge
++ *    1 A, input 500 mA.
++ *  - Software temperature zones from doha's stock DT (qcom,mmi-temp-zones)
++ *    limit the float voltage and current further and pause charging below
++ *    0 C and from 60 C, with 2 C hysteresis. Hardware JEITA and the safety
++ *    timer are never touched.
++ *  - A monitor rechecks every few seconds. An unreadable or implausible
++ *    battery temperature, a missing battery, a battery voltage above the
++ *    float voltage, or limits found changed behind our back switch
++ *    charging off and latch it off until user space asks again.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/device.h>
++#include <linux/iio/consumer.h>
++#include <linux/kernel.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/sysfs.h>
++#include <linux/workqueue.h>
++
++/* Offsets from the charger's base (reg = <0x1000>), see downstream smb5-reg.h */
++#define CHGR_PERPH_TYPE			0x004
++#define CHGR_PERPH_SUBTYPE		0x005
++#define CHGR_STATUS_1			0x006
++#define  CHGR_STATE_MASK		GENMASK(2, 0)
++#define CHGR_STATUS_2			0x007
++#define  CHGR_STATUS_2_BAT_OV		BIT(1)
++#define CHGR_STATUS_7			0x00d
++#define  CHGR_BAT_TEMP_HOT_SOFT		BIT(5)
++#define  CHGR_BAT_TEMP_COLD_SOFT	BIT(4)
++#define  CHGR_BAT_TEMP_TOO_HOT		BIT(3)
++#define  CHGR_BAT_TEMP_TOO_COLD		BIT(2)
++#define CHGR_CHARGING_ENABLE_CMD	0x042
++#define  CHGR_CHARGING_ENABLE_BIT	BIT(0)
++#define CHGR_FAST_CHARGE_CURRENT_CFG	0x061
++#define CHGR_FLOAT_VOLTAGE_CFG		0x070
++#define CHGR_JEITA_EN_CFG		0x090
++#define CHGR_SAFETY_TIMER_EN_CFG	0x0a0
++#define CHGR_SAFETY_TIMER_CFG		0x0a2
++
++#define DCDC_ICL_MAX_STATUS		0x106
++#define DCDC_ICL_STATUS			0x107
++#define DCDC_POWER_PATH_STATUS		0x10b
++
++#define BATIF_INT_RT_STS		0x210
++#define  BATIF_BAT_TERMINAL_MISSING	BIT(5)
++#define  BATIF_BAT_THERM_OR_ID_MISSING	BIT(4)
++
++#define USBIN_APSD_RESULT		0x308
++#define USBIN_INT_RT_STS		0x310
++#define  USBIN_PLUGIN_RT_STS		BIT(4)
++#define USBIN_CMD_IL			0x340
++#define  USBIN_SUSPEND_BIT		BIT(0)
++#define USBIN_CMD_ICL_OVERRIDE		0x342
++#define  USBIN_ICL_OVERRIDE_BIT		BIT(0)
++#define USBIN_OPTIONS_1_CFG		0x362
++#define USBIN_LOAD_CFG			0x365
++#define  USBIN_ICL_OVERRIDE_AFTER_APSD	BIT(4)
++#define USBIN_ICL_OPTIONS		0x366
++#define  USBIN_CFG_USB3P0_SEL		BIT(2)
++#define  USBIN_USB51_MODE		BIT(1)
++#define  USBIN_MODE_CHG			BIT(0)
++#define USBIN_CURRENT_LIMIT_CFG		0x370
++
++/* CHGR_STATUS_1 charger states */
++enum {
++	CHG_INHIBIT = 0,
++	CHG_TRICKLE,
++	CHG_PRE,
++	CHG_FULLON,
++	CHG_TAPER,
++	CHG_TERMINATE,
++	CHG_PAUSE,
++	CHG_DISABLE,
++};
++
++/* Register encodings, from downstream smb5_pmi632_params */
++#define FCC_STEP_UA		50000
++#define FV_MIN_UV		3600000
++#define FV_STEP_UV		10000
++#define ICL_STEP_UA		50000
++
++/*
++ * Hard limits of this driver. The battery (Motorola KD40, ATL or SCUD
++ * cell, 4000 mAh) is rated 4.4 V and 3.6 A, but until the stock step logic
++ * is ported and checked, never more than 4.2 V. The input stays at the
++ * USB 2.0 500 mA mode.
++ */
++#define FV_MAX_UV		4200000
++#define FV_DEFAULT_UV		4200000
++#define FV_USER_MIN_UV		3600000
++#define FCC_MAX_UA		1000000
++#define FCC_DEFAULT_UA		500000
++#define FCC_USER_MIN_UA		50000
++#define ICL_UA			500000
++
++/* Battery temperature plausibility (decidegrees C) and zone hysteresis */
++#define TEMP_PLAUSIBLE_MIN	(-250)
++#define TEMP_PLAUSIBLE_MAX	850
++#define TEMP_HYST		20
++/* Charger (SMB) temperature limit, stock qcom,charger-temp-max 80 C */
++#define CHG_TEMP_MAX		800
++#define CHG_TEMP_RESUME		700
++/* Battery voltage above the float voltage that counts as a fault */
++#define VBAT_OV_MARGIN_UV	100000
++
++#define MONITOR_PERIOD		msecs_to_jiffies(5000)
++
++/*
++ * doha's qcom,mmi-temp-zones (trinket-doha-common-overlay.dtsi):
++ * <0 4200 776 0> <10 4200 1940 776> <15 0 1940 1940> <45 4200 3000 2500>
++ * <60 4200 1940 0>. Each row's temperature is the zone's upper bound
++ * (mmi_find_temp_zone()); the second field is the step voltage up to which
++ * the row's current applies, 0 = no step (full 4.4 V). Stock charging
++ * continues above the step only with the taper current; we never go above
++ * the step. Stock charges down to -20 C in the first row once charging;
++ * we stop below 0 C, as stock does at the start of a charge.
++ */
++struct pmi632_zone {
++	int temp_max;	/* decidegrees C, exclusive */
++	int fv_uv;
++	int fcc_ua;
++};
++
++static const struct pmi632_zone pmi632_zones[] = {
++	{ 100, 4200000, 1940000 },	/*  0..10 C */
++	{ 150, 4400000, 1940000 },	/* 10..15 C */
++	{ 450, 4200000, 3000000 },	/* 15..45 C */
++	{ 600, 4200000, 1940000 },	/* 45..60 C */
++};
++
++#define ZONE_TEMP_MIN		0	/* decidegrees C, below: too cold */
++#define ZONE_TEMP_MAX		600	/* decidegrees C, from here: too hot */
++
++/* Rough open-circuit voltage to state of charge, 25 C column of the ATL
++ * profile (qg-batterydata-kd40-atl-4000mah.dtsi; SCUD is within 15 mV) */
++static const struct {
++	int uv;
++	int pct;
++} pmi632_ocv[] = {
++	{ 4382000, 100 }, { 4261000, 90 }, { 4145000, 80 }, { 4041000, 70 },
++	{ 3959000, 60 }, { 3863000, 50 }, { 3826000, 40 }, { 3802000, 30 },
++	{ 3770000, 20 }, { 3707000, 10 }, { 3669000, 5 }, { 3400000, 0 },
++};
++
++enum pmi632_control {
++	CTRL_HANDS_OFF,	/* never touched, bootloader state */
++	CTRL_ON,	/* charging under our limits (may be paused) */
++	CTRL_OFF,	/* charging disabled by us */
++};
++
++struct pmi632_chg {
++	struct device *dev;
++	struct regmap *regmap;
++	u32 base;
++	struct iio_channel *bat_therm;
++	struct iio_channel *vbat;
++	struct iio_channel *usbin_v;
++	struct iio_channel *usbin_i;
++	struct iio_channel *chg_temp;
++	struct power_supply *chg_psy;
++	struct power_supply *bat_psy;
++	struct delayed_work monitor;
++
++	struct mutex lock;	/* control state and register writes */
++	enum pmi632_control control;
++	bool paused;		/* CTRL_ON, but charging off for a zone */
++	bool chg_hot;		/* paused for the charger temperature */
++	bool applied;		/* our limits have been written since "on" */
++	bool dying;		/* unbind or shutdown: no more "on" */
++	int fcc_ua;		/* user request, clamped */
++	int fv_uv;		/* user request, clamped */
++	char reason[96];	/* why paused or switched off */
++};
++
++static int pmi632_read(struct pmi632_chg *chg, u16 off, unsigned int *val)
++{
++	return regmap_read(chg->regmap, chg->base + off, val);
++}
++
++static int pmi632_update(struct pmi632_chg *chg, u16 off, u8 mask, u8 val)
++{
++	return regmap_update_bits(chg->regmap, chg->base + off, mask, val);
++}
++
++static int pmi632_iio(struct iio_channel *ch, int *val)
++{
++	if (!ch)
++		return -ENODEV;
++	return iio_read_channel_processed(ch, val);
++}
++
++/* Battery temperature in decidegrees C, or an error if not plausible */
++static int pmi632_bat_temp(struct pmi632_chg *chg, int *temp)
++{
++	unsigned int rt;
++	int mdegc, ret;
++
++	ret = pmi632_read(chg, BATIF_INT_RT_STS, &rt);
++	if (ret)
++		return ret;
++	if (rt & BATIF_BAT_THERM_OR_ID_MISSING)
++		return -ENODEV;
++	ret = pmi632_iio(chg->bat_therm, &mdegc);
++	if (ret)
++		return ret;
++	*temp = mdegc / 100;
++	if (*temp < TEMP_PLAUSIBLE_MIN || *temp > TEMP_PLAUSIBLE_MAX)
++		return -ERANGE;
++	return 0;
++}
++
++static int pmi632_bat_present(struct pmi632_chg *chg)
++{
++	unsigned int rt;
++	int ret = pmi632_read(chg, BATIF_INT_RT_STS, &rt);
++
++	if (ret)
++		return ret;
++	return !(rt & (BATIF_BAT_TERMINAL_MISSING | BATIF_BAT_THERM_OR_ID_MISSING));
++}
++
++static int pmi632_usb_online(struct pmi632_chg *chg)
++{
++	unsigned int rt;
++	int ret = pmi632_read(chg, USBIN_INT_RT_STS, &rt);
++
++	if (ret)
++		return ret;
++	return !!(rt & USBIN_PLUGIN_RT_STS);
++}
++
++static int pmi632_status(struct pmi632_chg *chg)
++{
++	unsigned int st;
++	int online = pmi632_usb_online(chg);
++
++	if (online < 0 || pmi632_read(chg, CHGR_STATUS_1, &st))
++		return POWER_SUPPLY_STATUS_UNKNOWN;
++	switch (st & CHGR_STATE_MASK) {
++	case CHG_TRICKLE:
++	case CHG_PRE:
++	case CHG_FULLON:
++	case CHG_TAPER:
++		return POWER_SUPPLY_STATUS_CHARGING;
++	case CHG_TERMINATE:
++		return online ? POWER_SUPPLY_STATUS_FULL :
++				POWER_SUPPLY_STATUS_DISCHARGING;
++	default:
++		return online ? POWER_SUPPLY_STATUS_NOT_CHARGING :
++				POWER_SUPPLY_STATUS_DISCHARGING;
++	}
++}
++
++static int pmi632_charge_type(struct pmi632_chg *chg)
++{
++	unsigned int st;
++
++	if (pmi632_read(chg, CHGR_STATUS_1, &st))
++		return POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
++	switch (st & CHGR_STATE_MASK) {
++	case CHG_TRICKLE:
++	case CHG_PRE:
++		return POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
++	case CHG_FULLON:
++		return POWER_SUPPLY_CHARGE_TYPE_FAST;
++	case CHG_TAPER:
++		return POWER_SUPPLY_CHARGE_TYPE_STANDARD;
++	default:
++		return POWER_SUPPLY_CHARGE_TYPE_NONE;
++	}
++}
++
++/* The zone for temp, or NULL outside 0..60 C */
++static const struct pmi632_zone *pmi632_zone(int temp)
++{
++	int i;
++
++	if (temp < ZONE_TEMP_MIN || temp >= ZONE_TEMP_MAX)
++		return NULL;
++	for (i = 0; i < ARRAY_SIZE(pmi632_zones); i++)
++		if (temp < pmi632_zones[i].temp_max)
++			return &pmi632_zones[i];
++	return NULL;
++}
++
++static int pmi632_write_check(struct pmi632_chg *chg, u16 off, u8 mask, u8 val)
++{
++	unsigned int rb;
++	int ret = pmi632_update(chg, off, mask, val);
++
++	if (ret)
++		return ret;
++	ret = pmi632_read(chg, off, &rb);
++	if (ret)
++		return ret;
++	return (rb & mask) == val ? 0 : -EIO;
++}
++
++/*
++ * Called with chg->lock held: switch charging off, keep the control state.
++ * Both writes are read back. Suspending the USB input as well means the
++ * charger has no input even if the enable bit were not what controls it
++ * (the enable source configuration isn't documented for SMB5); the phone
++ * then runs from the battery. pmi632_apply() unsuspends again.
++ */
++static int pmi632_charge_off(struct pmi632_chg *chg)
++{
++	int ret = pmi632_write_check(chg, CHGR_CHARGING_ENABLE_CMD,
++				     CHGR_CHARGING_ENABLE_BIT, 0);
++	int ret2 = pmi632_write_check(chg, USBIN_CMD_IL, USBIN_SUSPEND_BIT,
++				      USBIN_SUSPEND_BIT);
++
++	return ret ? ret : ret2;
++}
++
++/* Called with chg->lock held: on a fault, switch off and latch CTRL_OFF */
++static void pmi632_fault(struct pmi632_chg *chg, const char *why, int val)
++{
++	int ret = pmi632_charge_off(chg);
++
++	chg->control = CTRL_OFF;
++	chg->paused = false;
++	snprintf(chg->reason, sizeof(chg->reason), "fault: %s (%d)", why, val);
++	dev_err(chg->dev, "charging switched off: %s (%d)%s\n", why, val,
++		ret ? ", and the disable write failed" : "");
++}
++
++/*
++ * Called with chg->lock held, control == CTRL_ON: program the limits for
++ * this zone and enable. Each write is read back.
++ */
++static int pmi632_apply(struct pmi632_chg *chg, const struct pmi632_zone *z)
++{
++	int fv = min3(chg->fv_uv, z->fv_uv, FV_MAX_UV);
++	int fcc = min3(chg->fcc_ua, z->fcc_ua, FCC_MAX_UA);
++	int ret;
++
++	/* Input: USB 2.0 500 mA mode, forced (as downstream for an SDP) */
++	ret = pmi632_write_check(chg, USBIN_CURRENT_LIMIT_CFG, 0xff,
++				 ICL_UA / ICL_STEP_UA);
++	if (!ret)
++		ret = pmi632_write_check(chg, USBIN_ICL_OPTIONS,
++					 USBIN_CFG_USB3P0_SEL | USBIN_USB51_MODE |
++					 USBIN_MODE_CHG, USBIN_USB51_MODE);
++	if (!ret)
++		ret = pmi632_write_check(chg, USBIN_LOAD_CFG,
++					 USBIN_ICL_OVERRIDE_AFTER_APSD, 0);
++	if (!ret)
++		ret = pmi632_write_check(chg, USBIN_CMD_ICL_OVERRIDE,
++					 USBIN_ICL_OVERRIDE_BIT,
++					 USBIN_ICL_OVERRIDE_BIT);
++	/* Limits before the enable */
++	if (!ret)
++		ret = pmi632_write_check(chg, CHGR_FLOAT_VOLTAGE_CFG, 0xff,
++					 (fv - FV_MIN_UV) / FV_STEP_UV);
++	if (!ret)
++		ret = pmi632_write_check(chg, CHGR_FAST_CHARGE_CURRENT_CFG, 0xff,
++					 fcc / FCC_STEP_UA);
++	if (!ret)
++		ret = pmi632_write_check(chg, USBIN_CMD_IL, USBIN_SUSPEND_BIT, 0);
++	if (!ret)
++		ret = pmi632_write_check(chg, CHGR_CHARGING_ENABLE_CMD,
++					 CHGR_CHARGING_ENABLE_BIT,
++					 CHGR_CHARGING_ENABLE_BIT);
++	return ret;
++}
++
++/*
++ * Called with chg->lock held, control == CTRL_ON. Returns true if the state
++ * changed (for power_supply_changed()).
++ */
++static bool pmi632_check(struct pmi632_chg *chg)
++{
++	const struct pmi632_zone *z;
++	bool was_paused = chg->paused;
++	int temp, ctemp = 0, vbat, ret;
++	unsigned int fv_raw;
++
++	ret = pmi632_bat_present(chg);
++	if (ret <= 0) {
++		pmi632_fault(chg, "battery missing or unreadable", ret);
++		return true;
++	}
++	ret = pmi632_bat_temp(chg, &temp);
++	if (ret) {
++		pmi632_fault(chg, "battery temperature unreadable or implausible", ret);
++		return true;
++	}
++	ret = pmi632_iio(chg->vbat, &vbat);
++	if (ret) {
++		pmi632_fault(chg, "battery voltage unreadable", ret);
++		return true;
++	}
++	/*
++	 * Once our limits are in, the register is the truth: someone else
++	 * may have written it. (Before the first pmi632_apply() it still
++	 * holds the bootloader's value, which may well be 4.4 V.)
++	 */
++	ret = pmi632_read(chg, CHGR_FLOAT_VOLTAGE_CFG, &fv_raw);
++	if (ret) {
++		pmi632_fault(chg, "float voltage unreadable", ret);
++		return true;
++	}
++	if (chg->applied && FV_MIN_UV + (int)fv_raw * FV_STEP_UV > FV_MAX_UV) {
++		pmi632_fault(chg, "float voltage register above the cap (raw)", fv_raw);
++		return true;
++	}
++	if (vbat > min(chg->fv_uv, FV_MAX_UV) + VBAT_OV_MARGIN_UV) {
++		pmi632_fault(chg, "battery voltage above the float voltage (uV)", vbat);
++		return true;
++	}
++
++	/*
++	 * Charger temperature: pause above 80 C, resume below 70 C. If it
++	 * can't be read, keep the last decision (the charger also has its
++	 * own thermal regulation).
++	 */
++	if (!pmi632_iio(chg->chg_temp, &ctemp)) {
++		ctemp /= 100;
++		if (ctemp >= CHG_TEMP_MAX)
++			chg->chg_hot = true;
++		else if (ctemp < CHG_TEMP_RESUME)
++			chg->chg_hot = false;
++	}
++
++	/* Zones, with hysteresis at the pause boundaries */
++	z = pmi632_zone(temp);
++	if (chg->paused && !chg->chg_hot &&
++	    (temp < ZONE_TEMP_MIN + TEMP_HYST || temp >= ZONE_TEMP_MAX - TEMP_HYST))
++		z = NULL;
++
++	if (!z || chg->chg_hot) {
++		ret = pmi632_charge_off(chg);
++		if (ret) {
++			pmi632_fault(chg, "disable write failed", ret);
++			return true;
++		}
++		if (chg->chg_hot)
++			snprintf(chg->reason, sizeof(chg->reason),
++				 "paused: charger temperature (last read %d.%d C)",
++				 ctemp / 10, abs(ctemp % 10));
++		else
++			snprintf(chg->reason, sizeof(chg->reason),
++				 "paused: battery %d.%d C outside 0..60 C",
++				 temp / 10, abs(temp % 10));
++		chg->paused = true;
++		if (!was_paused)
++			dev_warn(chg->dev, "charging %s\n", chg->reason);
++		return !was_paused;
++	}
++
++	ret = pmi632_apply(chg, z);
++	if (ret) {
++		pmi632_fault(chg, "programming the limits failed", ret);
++		return true;
++	}
++	chg->applied = true;
++	chg->paused = false;
++	chg->reason[0] = 0;
++	if (was_paused)
++		dev_info(chg->dev, "charging resumed at %d.%d C\n", temp / 10,
++			 abs(temp % 10));
++	return was_paused;
++}
++
++static void pmi632_monitor(struct work_struct *work)
++{
++	struct pmi632_chg *chg = container_of(work, struct pmi632_chg,
++					      monitor.work);
++	bool changed = false;
++
++	mutex_lock(&chg->lock);
++	if (chg->control == CTRL_ON) {
++		changed = pmi632_check(chg);
++		if (chg->control == CTRL_ON)
++			schedule_delayed_work(&chg->monitor, MONITOR_PERIOD);
++	}
++	mutex_unlock(&chg->lock);
++	if (changed) {
++		power_supply_changed(chg->chg_psy);
++		power_supply_changed(chg->bat_psy);
++	}
++}
++
++/* Called with chg->lock held */
++static int pmi632_control_on(struct pmi632_chg *chg)
++{
++	const struct pmi632_zone *z;
++	int temp, vbat, ret;
++
++	if (chg->dying)
++		return -ENODEV;
++	ret = pmi632_bat_present(chg);
++	if (ret <= 0) {
++		dev_warn(chg->dev, "not enabling: battery missing (%d)\n", ret);
++		return ret ? ret : -ENODEV;
++	}
++	ret = pmi632_bat_temp(chg, &temp);
++	if (ret) {
++		dev_warn(chg->dev, "not enabling: battery temperature unreadable or implausible (%d)\n",
++			 ret);
++		return ret;
++	}
++	z = pmi632_zone(temp);
++	if (!z || temp < ZONE_TEMP_MIN + TEMP_HYST ||
++	    temp >= ZONE_TEMP_MAX - TEMP_HYST) {
++		dev_warn(chg->dev, "not enabling: battery at %d.%d C\n", temp / 10,
++			 abs(temp % 10));
++		return -EPERM;
++	}
++	ret = pmi632_iio(chg->vbat, &vbat);
++	if (ret) {
++		dev_warn(chg->dev, "not enabling: battery voltage unreadable (%d)\n", ret);
++		return ret;
++	}
++	if (vbat > min(chg->fv_uv, FV_MAX_UV) + VBAT_OV_MARGIN_UV) {
++		dev_warn(chg->dev, "not enabling: battery at %d uV, above the float voltage\n",
++			 vbat);
++		return -EBUSY;
++	}
++
++	chg->control = CTRL_ON;
++	chg->paused = false;
++	chg->chg_hot = false;
++	chg->applied = false;
++	chg->reason[0] = 0;
++	pmi632_check(chg);
++	if (chg->control != CTRL_ON)
++		return -EIO;	/* pmi632_check() switched it off again */
++	dev_info(chg->dev, "charging on: %d.%d C, %d uV, limits %d uV %d uA, input %d uA\n",
++		 temp / 10, abs(temp % 10), vbat, min3(chg->fv_uv, z->fv_uv, FV_MAX_UV),
++		 min3(chg->fcc_ua, z->fcc_ua, FCC_MAX_UA), ICL_UA);
++	schedule_delayed_work(&chg->monitor, MONITOR_PERIOD);
++	return 0;
++}
++
++static const char *const pmi632_control_names[] = {
++	[CTRL_HANDS_OFF] = "hands-off",
++	[CTRL_ON] = "on",
++	[CTRL_OFF] = "off",
++};
++
++static ssize_t charge_control_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct pmi632_chg *chg = power_supply_get_drvdata(to_power_supply(dev));
++	ssize_t n;
++
++	mutex_lock(&chg->lock);
++	n = sysfs_emit(buf, "%s%s%s\n", pmi632_control_names[chg->control],
++		       chg->reason[0] ? " " : "", chg->reason);
++	mutex_unlock(&chg->lock);
++	return n;
++}
++
++static ssize_t charge_control_store(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	struct pmi632_chg *chg = power_supply_get_drvdata(to_power_supply(dev));
++	int ret = 0;
++
++	if (sysfs_streq(buf, "on")) {
++		mutex_lock(&chg->lock);
++		if (chg->control != CTRL_ON)
++			ret = pmi632_control_on(chg);
++		mutex_unlock(&chg->lock);
++	} else if (sysfs_streq(buf, "off")) {
++		/*
++		 * No cancel_delayed_work_sync() after the unlock: an "on" in
++		 * between would lose its monitor. The monitor takes the lock
++		 * and ends itself once control isn't CTRL_ON.
++		 */
++		mutex_lock(&chg->lock);
++		ret = pmi632_charge_off(chg);
++		chg->control = CTRL_OFF;
++		chg->paused = false;
++		if (ret)
++			snprintf(chg->reason, sizeof(chg->reason),
++				 "fault: the disable write failed (%d)", ret);
++		else
++			chg->reason[0] = 0;
++		cancel_delayed_work(&chg->monitor);
++		mutex_unlock(&chg->lock);
++		if (ret)
++			dev_err(chg->dev, "charging off (user): the disable write failed (%d)\n",
++				ret);
++		else
++			dev_info(chg->dev, "charging off (user)\n");
++	} else {
++		return -EINVAL;
++	}
++	power_supply_changed(chg->chg_psy);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(charge_control);
++
++/* One line of raw registers for test logs */
++static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	static const struct {
++		const char *name;
++		u16 off;
++	} r[] = {
++		{ "chg_en", CHGR_CHARGING_ENABLE_CMD },
++		{ "st1", CHGR_STATUS_1 },
++		{ "st2", CHGR_STATUS_2 },
++		{ "st7", CHGR_STATUS_7 },
++		{ "fcc", CHGR_FAST_CHARGE_CURRENT_CFG },
++		{ "fv", CHGR_FLOAT_VOLTAGE_CFG },
++		{ "jeita", CHGR_JEITA_EN_CFG },
++		{ "tmr_en", CHGR_SAFETY_TIMER_EN_CFG },
++		{ "tmr", CHGR_SAFETY_TIMER_CFG },
++		{ "icl_max", DCDC_ICL_MAX_STATUS },
++		{ "icl", DCDC_ICL_STATUS },
++		{ "path", DCDC_POWER_PATH_STATUS },
++		{ "batif_rt", BATIF_INT_RT_STS },
++		{ "apsd", USBIN_APSD_RESULT },
++		{ "usb_rt", USBIN_INT_RT_STS },
++		{ "usb_opt1", USBIN_OPTIONS_1_CFG },
++		{ "usb_il", USBIN_CMD_IL },
++		{ "icl_ovr", USBIN_CMD_ICL_OVERRIDE },
++		{ "load", USBIN_LOAD_CFG },
++		{ "icl_opt", USBIN_ICL_OPTIONS },
++		{ "icl_cfg", USBIN_CURRENT_LIMIT_CFG },
++	};
++	struct pmi632_chg *chg = power_supply_get_drvdata(to_power_supply(dev));
++	unsigned int v;
++	ssize_t n = 0;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(r); i++) {
++		if (pmi632_read(chg, r[i].off, &v))
++			n += sysfs_emit_at(buf, n, "%s=?? ", r[i].name);
++		else
++			n += sysfs_emit_at(buf, n, "%s=%02x ", r[i].name, v);
++	}
++	if (n)
++		buf[n - 1] = '\n';
++	return n;
++}
++static DEVICE_ATTR_RO(regs);
++
++static struct attribute *pmi632_chg_attrs[] = {
++	&dev_attr_charge_control.attr,
++	&dev_attr_regs.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(pmi632_chg);
++
++static const enum power_supply_property pmi632_chg_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_TEMP,
++};
++
++static int pmi632_chg_get(struct power_supply *psy,
++			  enum power_supply_property psp,
++			  union power_supply_propval *val)
++{
++	struct pmi632_chg *chg = power_supply_get_drvdata(psy);
++	unsigned int raw;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		ret = pmi632_usb_online(chg);
++		if (ret < 0)
++			return ret;
++		val->intval = ret;
++		return 0;
++	case POWER_SUPPLY_PROP_STATUS:
++		val->intval = pmi632_status(chg);
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_TYPE:
++		val->intval = pmi632_charge_type(chg);
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		return pmi632_iio(chg->usbin_v, &val->intval);
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		/* PMI632 USBIN_I: 0.4 V/A in buck mode (downstream smb5-lib.c) */
++		ret = pmi632_iio(chg->usbin_i, &val->intval);
++		if (ret)
++			return ret;
++		ret = pmi632_usb_online(chg);
++		if (ret < 0)
++			return ret;
++		val->intval = ret ? DIV_ROUND_CLOSEST(val->intval * 5, 2) : 0;
++		return 0;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		ret = pmi632_read(chg, DCDC_ICL_MAX_STATUS, &raw);
++		if (ret)
++			return ret;
++		val->intval = raw * ICL_STEP_UA;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		ret = pmi632_read(chg, CHGR_FAST_CHARGE_CURRENT_CFG, &raw);
++		if (ret)
++			return ret;
++		val->intval = raw * FCC_STEP_UA;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		val->intval = FCC_MAX_UA;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		ret = pmi632_read(chg, CHGR_FLOAT_VOLTAGE_CFG, &raw);
++		if (ret)
++			return ret;
++		val->intval = FV_MIN_UV + raw * FV_STEP_UV;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
++		val->intval = FV_MAX_UV;
++		return 0;
++	case POWER_SUPPLY_PROP_TEMP:
++		ret = pmi632_iio(chg->chg_temp, &val->intval);
++		if (ret)
++			return ret;
++		val->intval /= 100;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++/*
++ * Writes only store the request (clamped to the hard caps); the registers
++ * change when charging is on, at the next check. Reads show the registers.
++ */
++static int pmi632_chg_set(struct power_supply *psy,
++			  enum power_supply_property psp,
++			  const union power_supply_propval *val)
++{
++	struct pmi632_chg *chg = power_supply_get_drvdata(psy);
++
++	mutex_lock(&chg->lock);
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		chg->fcc_ua = clamp(val->intval, FCC_USER_MIN_UA, FCC_MAX_UA);
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		chg->fv_uv = clamp(val->intval, FV_USER_MIN_UV, FV_MAX_UV);
++		break;
++	default:
++		mutex_unlock(&chg->lock);
++		return -EINVAL;
++	}
++	if (chg->control == CTRL_ON)
++		mod_delayed_work(system_wq, &chg->monitor, 0);
++	mutex_unlock(&chg->lock);
++	return 0;
++}
++
++static int pmi632_chg_writeable(struct power_supply *psy,
++				enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT ||
++	       psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE;
++}
++
++static const struct power_supply_desc pmi632_chg_desc = {
++	.name = "pmi632-charger",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = pmi632_chg_props,
++	.num_properties = ARRAY_SIZE(pmi632_chg_props),
++	.get_property = pmi632_chg_get,
++	.set_property = pmi632_chg_set,
++	.property_is_writeable = pmi632_chg_writeable,
++};
++
++static const enum power_supply_property pmi632_bat_props[] = {
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_TEMP,
++};
++
++/* Rough, from the loaded voltage: wrong while charging or under load */
++static int pmi632_capacity(int uv)
++{
++	int i;
++
++	if (uv >= pmi632_ocv[0].uv)
++		return 100;
++	for (i = 1; i < ARRAY_SIZE(pmi632_ocv); i++) {
++		if (uv >= pmi632_ocv[i].uv) {
++			int du = pmi632_ocv[i - 1].uv - pmi632_ocv[i].uv;
++			int dp = pmi632_ocv[i - 1].pct - pmi632_ocv[i].pct;
++
++			return pmi632_ocv[i].pct +
++			       DIV_ROUND_CLOSEST((uv - pmi632_ocv[i].uv) * dp, du);
++		}
++	}
++	return 0;
++}
++
++static int pmi632_bat_get(struct power_supply *psy,
++			  enum power_supply_property psp,
++			  union power_supply_propval *val)
++{
++	struct pmi632_chg *chg = power_supply_get_drvdata(psy);
++	unsigned int st;
++	int ret, temp;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_PRESENT:
++		ret = pmi632_bat_present(chg);
++		if (ret < 0)
++			return ret;
++		val->intval = ret;
++		return 0;
++	case POWER_SUPPLY_PROP_STATUS:
++		val->intval = pmi632_status(chg);
++		return 0;
++	case POWER_SUPPLY_PROP_HEALTH:
++		ret = pmi632_read(chg, CHGR_STATUS_7, &st);
++		if (ret)
++			return ret;
++		if (st & CHGR_BAT_TEMP_TOO_HOT)
++			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
++		else if (st & CHGR_BAT_TEMP_TOO_COLD)
++			val->intval = POWER_SUPPLY_HEALTH_COLD;
++		else if (st & CHGR_BAT_TEMP_HOT_SOFT)
++			val->intval = POWER_SUPPLY_HEALTH_WARM;
++		else if (st & CHGR_BAT_TEMP_COLD_SOFT)
++			val->intval = POWER_SUPPLY_HEALTH_COOL;
++		else if (pmi632_bat_temp(chg, &temp))
++			val->intval = POWER_SUPPLY_HEALTH_UNKNOWN;
++		else if (temp >= ZONE_TEMP_MAX)
++			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
++		else if (temp < ZONE_TEMP_MIN)
++			val->intval = POWER_SUPPLY_HEALTH_COLD;
++		else
++			val->intval = POWER_SUPPLY_HEALTH_GOOD;
++		if (val->intval == POWER_SUPPLY_HEALTH_GOOD &&
++		    !pmi632_read(chg, CHGR_STATUS_2, &st) &&
++		    (st & CHGR_STATUS_2_BAT_OV))
++			val->intval = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++		return 0;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		return pmi632_iio(chg->vbat, &val->intval);
++	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
++		val->intval = 4400000;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		val->intval = 4000000;
++		return 0;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		ret = pmi632_iio(chg->vbat, &temp);
++		if (ret)
++			return ret;
++		val->intval = pmi632_capacity(temp);
++		return 0;
++	case POWER_SUPPLY_PROP_TEMP:
++		return pmi632_bat_temp(chg, &val->intval);
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct power_supply_desc pmi632_bat_desc = {
++	.name = "pmi632-battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = pmi632_bat_props,
++	.num_properties = ARRAY_SIZE(pmi632_bat_props),
++	.get_property = pmi632_bat_get,
++};
++
++static int pmi632_get_iio(struct pmi632_chg *chg, const char *name,
++			  struct iio_channel **ch)
++{
++	*ch = devm_iio_channel_get(chg->dev, name);
++	if (!IS_ERR(*ch))
++		return 0;
++	if (PTR_ERR(*ch) == -EPROBE_DEFER)
++		return -EPROBE_DEFER;
++	dev_warn(chg->dev, "no %s ADC channel (%ld)\n", name, PTR_ERR(*ch));
++	*ch = NULL;
++	return 0;
++}
++
++/*
++ * Unbind and shutdown: if we enabled charging, don't leave it on without
++ * the monitor. Registered after the power supplies, so on unbind it runs
++ * before they go away; "dying" keeps a late "on" from restarting it.
++ */
++static void pmi632_stop(void *data)
++{
++	struct pmi632_chg *chg = data;
++
++	mutex_lock(&chg->lock);
++	chg->dying = true;
++	if (chg->control == CTRL_ON && pmi632_charge_off(chg))
++		dev_err(chg->dev, "stop: the disable write failed\n");
++	if (chg->control != CTRL_HANDS_OFF)
++		chg->control = CTRL_OFF;
++	mutex_unlock(&chg->lock);
++	cancel_delayed_work_sync(&chg->monitor);
++}
++
++static int pmi632_chg_probe(struct platform_device *pdev)
++{
++	struct power_supply_config cfg = {};
++	struct device *dev = &pdev->dev;
++	struct pmi632_chg *chg;
++	unsigned int type, subtype, en, fv, fcc, st1;
++	int ret;
++
++	chg = devm_kzalloc(dev, sizeof(*chg), GFP_KERNEL);
++	if (!chg)
++		return -ENOMEM;
++	chg->dev = dev;
++	chg->control = CTRL_HANDS_OFF;
++	chg->fcc_ua = FCC_DEFAULT_UA;
++	chg->fv_uv = FV_DEFAULT_UV;
++	ret = devm_mutex_init(dev, &chg->lock);
++	if (ret)
++		return ret;
++	INIT_DELAYED_WORK(&chg->monitor, pmi632_monitor);
++	platform_set_drvdata(pdev, chg);
++
++	chg->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!chg->regmap)
++		return dev_err_probe(dev, -ENODEV, "no regmap\n");
++	ret = device_property_read_u32(dev, "reg", &chg->base);
++	if (ret)
++		return dev_err_probe(dev, ret, "no base address\n");
++
++	ret = pmi632_get_iio(chg, "bat_therm", &chg->bat_therm);
++	if (!ret)
++		ret = pmi632_get_iio(chg, "vbat", &chg->vbat);
++	if (!ret)
++		ret = pmi632_get_iio(chg, "usbin_v", &chg->usbin_v);
++	if (!ret)
++		ret = pmi632_get_iio(chg, "usbin_i", &chg->usbin_i);
++	if (!ret)
++		ret = pmi632_get_iio(chg, "chg_temp", &chg->chg_temp);
++	if (ret)
++		return ret;
++
++	/* Read only: log what the bootloader left */
++	ret = pmi632_read(chg, CHGR_PERPH_TYPE, &type);
++	if (!ret)
++		ret = pmi632_read(chg, CHGR_PERPH_SUBTYPE, &subtype);
++	if (!ret)
++		ret = pmi632_read(chg, CHGR_CHARGING_ENABLE_CMD, &en);
++	if (!ret)
++		ret = pmi632_read(chg, CHGR_FLOAT_VOLTAGE_CFG, &fv);
++	if (!ret)
++		ret = pmi632_read(chg, CHGR_FAST_CHARGE_CURRENT_CFG, &fcc);
++	if (!ret)
++		ret = pmi632_read(chg, CHGR_STATUS_1, &st1);
++	if (ret)
++		return dev_err_probe(dev, ret, "registers unreadable\n");
++	dev_info(dev, "type %#x/%#x, bootloader state: enable %u, float %u uV, fast charge %u uA, state %u; hands-off\n",
++		 type, subtype, (unsigned int)(en & CHGR_CHARGING_ENABLE_BIT),
++		 FV_MIN_UV + fv * FV_STEP_UV, fcc * FCC_STEP_UA,
++		 (unsigned int)(st1 & CHGR_STATE_MASK));
++
++	cfg.drv_data = chg;
++	cfg.fwnode = dev_fwnode(dev);
++	cfg.attr_grp = pmi632_chg_groups;
++	chg->chg_psy = devm_power_supply_register(dev, &pmi632_chg_desc, &cfg);
++	if (IS_ERR(chg->chg_psy))
++		return dev_err_probe(dev, PTR_ERR(chg->chg_psy),
++				     "failed to register the charger\n");
++
++	cfg.attr_grp = NULL;
++	cfg.fwnode = NULL;
++	chg->bat_psy = devm_power_supply_register(dev, &pmi632_bat_desc, &cfg);
++	if (IS_ERR(chg->bat_psy))
++		return dev_err_probe(dev, PTR_ERR(chg->bat_psy),
++				     "failed to register the battery\n");
++	return devm_add_action_or_reset(dev, pmi632_stop, chg);
++}
++
++static void pmi632_chg_shutdown(struct platform_device *pdev)
++{
++	pmi632_stop(platform_get_drvdata(pdev));
++}
++
++static const struct of_device_id pmi632_chg_of_match[] = {
++	{ .compatible = "qcom,pmi632-charger" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pmi632_chg_of_match);
++
++static struct platform_driver pmi632_chg_driver = {
++	.probe = pmi632_chg_probe,
++	.shutdown = pmi632_chg_shutdown,
++	.driver = {
++		.name = "qcom-pmi632-charger",
++		.of_match_table = pmi632_chg_of_match,
++	},
++};
++module_platform_driver(pmi632_chg_driver);
++
++MODULE_DESCRIPTION("Qualcomm PMI632 charger, minimal and off by default");
++MODULE_LICENSE("GPL");
++MODULE_IMPORT_NS("IIO_CONSUMER");
+-- 
+2.53.0
+

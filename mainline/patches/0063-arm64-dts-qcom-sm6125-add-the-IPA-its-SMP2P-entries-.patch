@@ -1,0 +1,148 @@
+From ce97ebdf8b11668631d0f7e2ebf7fb308f91cd78 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 5 Dec 2026 22:10:22 +0000
+Subject: [PATCH 2/3] arm64: dts: qcom: sm6125: add the IPA, its SMP2P entries
+ and IMEM tables
+
+Mobile data on SM6125 goes through the IPA v4.2, and sm6125.dtsi had no
+node for it. Values, checked against the downstream 4.14 tree
+(trinket.dtsi, the ipa_v3 driver) unless marked:
+ - reg: downstream maps the IPA registers at its "ipa-base" 0x5800000
+   plus ipahal_get_reg_base() (0x40000), and the shared SRAM at that
+   plus IPA_SW_AREA_RAM_DIRECT_ACCESS_n (0x7000); GSI at 0x5804000,
+   0x2c000. The ipa_fws image loads its GSI part at 0x5808000, the same
+   offset from the wrapper as on SC7180. Sizes as SC7180 (same version).
+ - interrupts: SPI 257 (ipa) and 259 (gsi); downstream gives no
+   trigger type, these are SC7180's.
+ - SMP2P "ipa" entries on the modem edge: in bit 0 is the clock query,
+   out bit 0 the response-complete (valid) and bit 1 the clock vote
+   (downstream IPA_SMP2P_OUT_CLK_RSP_CMPLT_IDX/_VOTE_IDX). Bit 1 in
+   (setup ready) is only used when the modem loads the GSI firmware.
+ - clock RPM_SMD_IPA_CLK (in the sm6125 rpmcc table).
+ - interconnects: the downstream bus vectors IPA->EBI_CH0,
+   IPA->OCIMEM and AMPSS_M0->IPA_CFG, on the NoCs that hold those
+   nodes in the sm6125 interconnect driver.
+ - SMMU stream ids 0xe0 (AP) and 0xe2 (uC) from the ipa_smmu_* nodes;
+   the stream ids of other devices (GPI DMA) match between the trees.
+ - modem tables in IMEM at 0xc123000, 0x2000 (ipa_smmu_ap's additional
+   mapping), described as a partial IMEM node because the start of
+   IMEM isn't known; downstream's msm-imem page follows at 0xc125000.
+ - the AP loads ipa_fws through PAS into ipa_fw_mem, as downstream's
+   qcom,ipa_fws pil node did (pas-id 0xf, the driver's IPA_PAS_ID).
+
+Checked on hardware (2026-12-13, test unit, image m9c-197a): the IPA
+probes, the ipa and gsi interrupts fire, the modem reports "running" to
+the IPA over SMP2P and registers QMI service 49, and rmnet_ipa0 appears.
+That confirms the IMEM modem-tables address 0xc123000 (taken from the
+downstream DT's IPA SMMU mapping), the interrupt trigger types (from
+SC7180) and SMP2P in bit 1. Still untested: a real data session, and
+whether the interconnect votes (tags 0) are right under load.
+
+For the Motorola Moto G8 Plus (doha) out-of-tree work, doha_android #197
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 73 ++++++++++++++++++++++++++++
+ 1 file changed, 73 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 37e8ba28b..cb4690d8e 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -474,6 +474,17 @@ modem_smp2p_in: slave-kernel {
+ 			interrupt-controller;
+ 			#interrupt-cells = <2>;
+ 		};
++
++		ipa_smp2p_out: ipa-ap-to-modem {
++			qcom,entry-name = "ipa";
++			#qcom,smem-state-cells = <1>;
++		};
++
++		ipa_smp2p_in: ipa-modem-to-ap {
++			qcom,entry-name = "ipa";
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
+ 	};
+ 
+ 	soc@0 {
+@@ -1702,6 +1713,50 @@ sram@4690000 {
+ 			reg = <0x0 0x04690000 0x0 0x10000>;
+ 		};
+ 
++		ipa: ipa@5840000 {
++			compatible = "qcom,sm6125-ipa", "qcom,sc7180-ipa";
++
++			iommus = <&apps_smmu 0x0e0 0x0>,
++				 <&apps_smmu 0x0e2 0x0>;
++			reg = <0x0 0x05840000 0x0 0x7000>,
++			      <0x0 0x05847000 0x0 0x2000>,
++			      <0x0 0x05804000 0x0 0x2c000>;
++			reg-names = "ipa-reg",
++				    "ipa-shared",
++				    "gsi";
++
++			interrupts-extended = <&intc GIC_SPI 257 IRQ_TYPE_EDGE_RISING>,
++					      <&intc GIC_SPI 259 IRQ_TYPE_LEVEL_HIGH>,
++					      <&ipa_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
++					      <&ipa_smp2p_in 1 IRQ_TYPE_EDGE_RISING>;
++			interrupt-names = "ipa",
++					  "gsi",
++					  "ipa-clock-query",
++					  "ipa-setup-ready";
++
++			clocks = <&rpmcc RPM_SMD_IPA_CLK>;
++			clock-names = "core";
++
++			interconnects = <&system_noc MASTER_IPA 0 &bimc SLAVE_EBI_CH0 0>,
++					<&system_noc MASTER_IPA 0 &system_noc SLAVE_OCIMEM 0>,
++					<&bimc MASTER_AMPSS_M0 0 &config_noc SLAVE_IPA_CFG 0>;
++			interconnect-names = "memory",
++					     "imem",
++					     "config";
++
++			qcom,smem-states = <&ipa_smp2p_out 0>,
++					   <&ipa_smp2p_out 1>;
++			qcom,smem-state-names = "ipa-clock-enabled-valid",
++						"ipa-clock-enabled";
++
++			qcom,gsi-loader = "self";
++			memory-region = <&ipa_fw_mem>;
++
++			sram = <&ipa_modem_tables>;
++
++			status = "disabled";
++		};
++
+ 		gpu: gpu@5900000 {
+ 			compatible = "qcom,adreno-610.0", "qcom,adreno";
+ 			reg = <0x0 0x05900000 0x0 0x40000>,
+@@ -2315,6 +2370,24 @@ compute-cb@6 {
+ 			};
+ 		};
+ 
++		/*
++		 * Only the part of IMEM that downstream names: the IPA's
++		 * modem tables (ipa_smmu_ap's additional mapping) and the
++		 * msm-imem page after them. The start of IMEM is not known.
++		 */
++		sram@c123000 {
++			compatible = "qcom,sm6125-imem", "syscon", "simple-mfd";
++			reg = <0x0 0x0c123000 0x0 0x3000>;
++			ranges = <0x0 0x0 0x0c123000 0x3000>;
++
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			ipa_modem_tables: modem-tables@0 {
++				reg = <0x0 0x2000>;
++			};
++		};
++
+ 		apps_smmu: iommu@c600000 {
+ 			compatible = "qcom,sm6125-smmu-500", "qcom,smmu-500", "arm,mmu-500";
+ 			reg = <0x0 0x0c600000 0x0 0x80000>;
+-- 
+2.53.0
+

@@ -1,0 +1,368 @@
+From b8ead18561e6b0b4305c42e79de7b05955cc84c5 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 1 Dec 2026 21:00:03 +0000
+Subject: [PATCH 31/31] soc: qcom: add Motorola Moto G8 Plus (doha) panel
+ variant selection
+
+doha ships with one of two in-cell panels, each with its touch
+controller in the same display driver IC: Tianma with a FocalTech
+FT8719, or DS with a Himax HX83112A. Both panels would be panel@0 of
+DSI0 and both touch controllers share SPI2 chip select 0, so one DT can
+enable only one pair, and a kernel that should run on every unit can't
+hard-code either.
+
+The boot loader knows the panel and passes it on twice: as
+/chosen/mmi,panel_name (which the vendor kernel's touch drivers read)
+and as the vendor display node in msm_drm.dsi_display0= on the command
+line (which selected the panel in the vendor DSI driver). At
+arch_initcall, before the platform devices are populated and long
+before the DSI host and SPI controller create their children, map
+either value to a variant and apply one OF changeset that sets the
+panel compatible and enables the matching touchscreen node while
+disabling the other. /chosen wins; the command line is the fallback.
+With neither value known, the DT defaults (Tianma) stay and both raw
+values are logged.
+
+Nodes are looked up by compatible and only accepted when all their
+parents are enabled, so copies left by the boot loader's dtbo overlay
+in a disabled holding node are never touched.
+
+This follows the changeset approach of the ChromeOS hardware prober,
+but takes the answer from the boot loader instead of probing the bus;
+it is board-specific glue and is not meant for upstream as is.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    |   8 +-
+ drivers/soc/qcom/Kconfig                      |  12 +
+ drivers/soc/qcom/Makefile                     |   1 +
+ drivers/soc/qcom/motorola-doha-variant.c      | 263 ++++++++++++++++++
+ 4 files changed, 280 insertions(+), 4 deletions(-)
+ create mode 100644 drivers/soc/qcom/motorola-doha-variant.c
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 8af09c1fe..524df75f4 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -381,10 +381,10 @@ &spi2 {
+ 	 * part of the panel's display driver IC: Tianma with a FocalTech
+ 	 * FT8719, or DS with a Himax HX83112A. Both sit on chip select 0 with
+ 	 * the same reset and interrupt lines, so only one node may be
+-	 * enabled. The defaults match the Tianma panel@0 above; a board-level
+-	 * variant selector is expected to flip both statuses and the panel
+-	 * compatible from what the boot loader reports, before these devices
+-	 * are created.
++	 * enabled. The defaults match the Tianma panel@0 above; the board's
++	 * variant selector (drivers/soc/qcom/motorola-doha-variant.c) flips
++	 * both statuses and the panel compatible from what the boot loader
++	 * reports, before these devices are created.
+ 	 *
+ 	 * Both controllers have no flash; their drivers load the firmware
+ 	 * each time the panel powers up (panel follower).
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+index 535c86191..b60ab2672 100644
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -66,6 +66,18 @@ config QCOM_LLCC
+ 	  SDM845. This provides interfaces to clients that use the LLCC.
+ 	  Say yes here to enable LLCC slice driver.
+ 
++config QCOM_MOTOROLA_DOHA_VARIANT
++	bool "Motorola Moto G8 Plus (doha) panel variant selection"
++	depends on ARCH_QCOM || COMPILE_TEST
++	depends on OF
++	select OF_DYNAMIC
++	help
++	  The Motorola Moto G8 Plus ships with one of two in-cell panels, each
++	  with its own touch controller, and one device tree describes both.
++	  Say Y here to pick the panel and touchscreen nodes at boot from the
++	  panel name the boot loader passes in /chosen or on the command line.
++	  Without it the device tree's default variant (Tianma) is used.
++
+ config QCOM_OCMEM
+ 	tristate "Qualcomm On Chip Memory (OCMEM) driver"
+ 	select QCOM_SCM
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index bddd6f0a5..f15d57336 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -6,6 +6,7 @@ obj-$(CONFIG_QCOM_GENI_SE) +=	qcom-geni-se.o
+ obj-$(CONFIG_QCOM_COMMAND_DB) += cmd-db.o
+ obj-$(CONFIG_QCOM_GSBI)	+=	qcom_gsbi.o
+ obj-$(CONFIG_QCOM_MDT_LOADER)	+= mdt_loader.o
++obj-$(CONFIG_QCOM_MOTOROLA_DOHA_VARIANT)	+= motorola-doha-variant.o
+ obj-$(CONFIG_QCOM_OCMEM)	+= ocmem.o
+ obj-$(CONFIG_QCOM_PD_MAPPER)	+= qcom_pd_mapper.o
+ obj-$(CONFIG_QCOM_PDR_HELPERS)	+= pdr_interface.o
+diff --git a/drivers/soc/qcom/motorola-doha-variant.c b/drivers/soc/qcom/motorola-doha-variant.c
+new file mode 100644
+index 000000000..5f1d16149
+--- /dev/null
++++ b/drivers/soc/qcom/motorola-doha-variant.c
+@@ -0,0 +1,263 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Panel and touchscreen variant selection for the Motorola Moto G8 Plus
++ * (doha).
++ *
++ * doha ships with one of two in-cell panels, and the touch controller is
++ * part of the panel's display driver IC: Tianma with a FocalTech FT8719, or
++ * DS with a Himax HX83112A. Both panels are panel@0 of the same DSI host and
++ * both touch controllers sit on the same SPI chip select, so the DT can only
++ * enable one of each. It enables the Tianma pair.
++ *
++ * The boot loader knows which panel is fitted and tells the kernel twice: in
++ * /chosen/mmi,panel_name, and as the vendor display node on the command line
++ * (msm_drm.dsi_display0=<node>:). Before the panel and touchscreen devices
++ * are created, apply one OF changeset that switches the panel compatible and
++ * the status of the two touchscreen nodes to the variant the boot loader
++ * reported. Without a known answer the DT defaults stay as they are.
++ *
++ * Copyright (C) 2026 Christiaan <christiaan@baartse.nl>
++ */
++
++#define pr_fmt(fmt) "doha-variant: " fmt
++
++#include <linux/array_size.h>
++#include <linux/cleanup.h>
++#include <linux/init.h>
++#include <linux/of.h>
++#include <linux/printk.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++struct doha_variant {
++	const char *name;
++	const char *chosen_name;	/* /chosen/mmi,panel_name */
++	const char *dsi_display;	/* msm_drm.dsi_display0=<node>: */
++	const char *panel_compatible;
++	const char *touch_compatible;
++};
++
++/* The first entry is what the DT enables by default. */
++static const struct doha_variant doha_variants[] __initconst = {
++	{
++		.name = "Tianma FT8719",
++		.chosen_name = "tm_ft8719_fhd_vid",
++		.dsi_display = "dsi_ft8719_tm_vid_display",
++		.panel_compatible = "motorola,doha-tianma-ft8719",
++		.touch_compatible = "focaltech,ft8719-ts",
++	},
++	{
++		.name = "DS HX83112A",
++		.chosen_name = "ds_hx83112a_fhd_vid",
++		.dsi_display = "dsi_hx83112a_ds_vid_display",
++		.panel_compatible = "motorola,doha-ds-hx83112a",
++		.touch_compatible = "himax,hx83112a-ts",
++	},
++};
++
++/* Applied once and never reverted, so it lives as long as the system. */
++static struct of_changeset doha_variant_ocs;
++
++static const struct doha_variant * __init doha_variant_by_chosen(const char *s)
++{
++	int i;
++
++	for (i = 0; s && i < ARRAY_SIZE(doha_variants); i++)
++		if (!strcmp(s, doha_variants[i].chosen_name))
++			return &doha_variants[i];
++	return NULL;
++}
++
++static const struct doha_variant * __init doha_variant_by_display(const char *s)
++{
++	int i;
++
++	for (i = 0; s && i < ARRAY_SIZE(doha_variants); i++)
++		if (!strcmp(s, doha_variants[i].dsi_display))
++			return &doha_variants[i];
++	return NULL;
++}
++
++/*
++ * The display node named by the last msm_drm.dsi_display0= on the command
++ * line, without the ":<config>" suffix, or NULL. Arguments after "--" are
++ * for init and are not looked at.
++ */
++static char * __init doha_cmdline_display(void)
++{
++	char *param, *val, *found = NULL;
++	char *args;
++
++	char *buf __free(kfree) = kstrdup(saved_command_line, GFP_KERNEL);
++	if (!buf)
++		return NULL;
++
++	args = skip_spaces(buf);
++	while (*args) {
++		args = next_arg(args, &param, &val);
++		if (!val && !strcmp(param, "--"))
++			break;
++		if (val && !strcmp(param, "msm_drm.dsi_display0"))
++			found = val;
++	}
++	if (!found)
++		return NULL;
++
++	*strchrnul(found, ':') = '\0';
++	return kstrdup(found, GFP_KERNEL);
++}
++
++/*
++ * True if every ancestor of @np is enabled. This leaves out nodes that can
++ * never be populated, such as copies of the vendor nodes that the boot
++ * loader's dtbo overlay drops into a disabled holding node.
++ */
++static bool __init doha_parents_available(struct device_node *np)
++{
++	struct device_node *p;
++
++	for (p = of_get_parent(np); p; p = of_get_next_parent(p)) {
++		if (!of_device_is_available(p)) {
++			of_node_put(p);
++			return false;
++		}
++	}
++	return true;
++}
++
++/* The one usable node with @compatible, or NULL if there are none or many. */
++static struct device_node * __init doha_find_node(const char *compatible)
++{
++	struct device_node *np, *found = NULL;
++
++	for_each_compatible_node(np, NULL, compatible) {
++		if (!doha_parents_available(np))
++			continue;
++		if (found) {
++			pr_warn("more than one %s node\n", compatible);
++			of_node_put(np);
++			of_node_put(found);
++			return NULL;
++		}
++		found = of_node_get(np);
++	}
++	return found;
++}
++
++static int __init doha_set_string(struct of_changeset *ocs,
++				  struct device_node *np, const char *prop,
++				  const char *val)
++{
++	const char *cur;
++
++	if (!of_property_read_string(np, prop, &cur) && !strcmp(cur, val))
++		return 0;
++	return of_changeset_update_prop_string(ocs, np, prop, val);
++}
++
++static int __init doha_variant_apply(const struct doha_variant *v)
++{
++	struct device_node *touch[ARRAY_SIZE(doha_variants)] = {};
++	struct device_node *panel = NULL, *np;
++	int ret = -ENODEV;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(doha_variants); i++) {
++		np = doha_find_node(doha_variants[i].panel_compatible);
++		if (!np)
++			continue;
++		if (panel) {
++			pr_warn("more than one panel node\n");
++			of_node_put(np);
++			goto out;
++		}
++		panel = np;
++	}
++	if (!panel) {
++		pr_warn("no panel node\n");
++		goto out;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(doha_variants); i++) {
++		touch[i] = doha_find_node(doha_variants[i].touch_compatible);
++		if (!touch[i]) {
++			pr_warn("no single usable %s node\n",
++				doha_variants[i].touch_compatible);
++			goto out;
++		}
++	}
++
++	of_changeset_init(&doha_variant_ocs);
++	ret = doha_set_string(&doha_variant_ocs, panel, "compatible",
++			      v->panel_compatible);
++	for (i = 0; !ret && i < ARRAY_SIZE(doha_variants); i++)
++		ret = doha_set_string(&doha_variant_ocs, touch[i], "status",
++				      v == &doha_variants[i] ? "okay" : "disabled");
++	if (!ret)
++		ret = of_changeset_apply(&doha_variant_ocs);
++	if (ret)
++		of_changeset_destroy(&doha_variant_ocs);
++
++out:
++	of_node_put(panel);
++	for (i = 0; i < ARRAY_SIZE(doha_variants); i++)
++		of_node_put(touch[i]);
++	return ret;
++}
++
++/*
++ * The panel is created when the DSI host probes and the touchscreens when
++ * the SPI controller registers, both after the platform devices are
++ * populated at arch_initcall_sync, so arch_initcall is early enough.
++ */
++static int __init doha_variant_init(void)
++{
++	const struct doha_variant *by_chosen, *by_cmdline, *v;
++	const char *chosen_name = NULL;
++	const char *source, *raw;
++	int ret;
++
++	if (!of_machine_is_compatible("motorola,doha"))
++		return 0;
++
++	of_property_read_string(of_chosen, "mmi,panel_name", &chosen_name);
++	char *display __free(kfree) = doha_cmdline_display();
++
++	by_chosen = doha_variant_by_chosen(chosen_name);
++	by_cmdline = doha_variant_by_display(display);
++
++	if (by_chosen) {
++		v = by_chosen;
++		source = "/chosen/mmi,panel_name";
++		raw = chosen_name;
++	} else if (by_cmdline) {
++		v = by_cmdline;
++		source = "msm_drm.dsi_display0";
++		raw = display;
++	} else {
++		pr_warn("unknown panel (mmi,panel_name \"%s\", msm_drm.dsi_display0 \"%s\"), keeping the DT default %s\n",
++			chosen_name ?: "(none)", display ?: "(none)",
++			doha_variants[0].name);
++		return 0;
++	}
++
++	if (chosen_name && !by_chosen)
++		pr_warn("unknown mmi,panel_name \"%s\"\n", chosen_name);
++	if (display && !by_cmdline)
++		pr_warn("unknown msm_drm.dsi_display0 \"%s\"\n", display);
++	if (by_chosen && by_cmdline && by_chosen != by_cmdline)
++		pr_warn("boot loader disagrees: msm_drm.dsi_display0 \"%s\" is %s\n",
++			display, by_cmdline->name);
++
++	ret = doha_variant_apply(v);
++	if (ret) {
++		pr_err("%s panel from %s \"%s\", but the DT could not be changed (%d), keeping the DT default %s\n",
++		       v->name, source, raw, ret, doha_variants[0].name);
++		return 0;
++	}
++
++	pr_info("%s panel and touchscreen, from %s \"%s\"\n",
++		v->name, source, raw);
++	return 0;
++}
++arch_initcall(doha_variant_init);
+-- 
+2.53.0
+

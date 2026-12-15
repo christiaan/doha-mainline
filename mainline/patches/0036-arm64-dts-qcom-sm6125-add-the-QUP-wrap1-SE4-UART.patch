@@ -1,0 +1,89 @@
+From 9e2048b9a748809cc48099af9bd9cb3fbe126335 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 4 Dec 2026 17:54:51 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125: add the QUP wrap1 SE4 UART
+
+SE4 of the second QUP wrapper (0x4c90000) is described only as i2c9 and
+spi9 so far. On Moto G8 Plus (doha), as on Qualcomm's trinket reference
+design, it is a 4-wire high-speed UART to the Bluetooth core of the
+WCN39xx-family connectivity chip (a WCN3950 on doha; downstream
+qupv3_se9_4uart, "qcom,msm-geni-serial-hs").
+
+Add it as uart9 with its 4-pin state on gpio10-13 (function qup14:
+CTS, RTS, TX, RX). The pin biases follow sdm845's 4-pin UART: a
+pull-down on CTS and a pull-up on RX, so the line idles high and no
+garbage is read while the Bluetooth chip is off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 47 ++++++++++++++++++++++++++++
+ 1 file changed, 47 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 1efcf6ac6..3d3e36651 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -769,6 +769,36 @@ qup_uart4_default: qup-uart4-default-state {
+ 				drive-strength = <2>;
+ 				bias-disable;
+ 			};
++
++			qup_uart9_default: qup-uart9-default-state {
++				cts-pins {
++					pins = "gpio10";
++					function = "qup14";
++					drive-strength = <2>;
++					bias-pull-down;
++				};
++
++				rts-pins {
++					pins = "gpio11";
++					function = "qup14";
++					drive-strength = <2>;
++					bias-disable;
++				};
++
++				tx-pins {
++					pins = "gpio12";
++					function = "qup14";
++					drive-strength = <2>;
++					bias-disable;
++				};
++
++				rx-pins {
++					pins = "gpio13";
++					function = "qup14";
++					drive-strength = <2>;
++					bias-pull-up;
++				};
++			};
+ 		};
+ 
+ 		gcc: clock-controller@1400000 {
+@@ -1571,6 +1601,23 @@ &clk_virt SLAVE_QUP_CORE_1 RPM_ALWAYS_TAG>,
+ 				#size-cells = <0>;
+ 				status = "disabled";
+ 			};
++
++			uart9: serial@4c90000 {
++				compatible = "qcom,geni-uart";
++				reg = <0x0 0x04c90000 0x0 0x4000>;
++				clocks = <&gcc GCC_QUPV3_WRAP1_S4_CLK>;
++				clock-names = "se";
++				interrupts = <GIC_SPI 312 IRQ_TYPE_LEVEL_HIGH>;
++				pinctrl-0 = <&qup_uart9_default>;
++				pinctrl-names = "default";
++				interconnects = <&clk_virt MASTER_QUP_CORE_1 RPM_ALWAYS_TAG
++						 &clk_virt SLAVE_QUP_CORE_1 RPM_ALWAYS_TAG>,
++						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
++						 &config_noc SLAVE_QUP_1 RPM_ALWAYS_TAG>;
++				interconnect-names = "qup-core",
++						     "qup-config";
++				status = "disabled";
++			};
+ 		};
+ 
+ 		usb3: usb@4ef8800 {
+-- 
+2.53.0
+
