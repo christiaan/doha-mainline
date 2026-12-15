@@ -43,6 +43,10 @@ Start with:
   results)
 - `docs/mainline/SM6125-STATUS.md`: kernel subsystem status
 - `docs/mainline/FIRST-BOOT.md`: how the kernel and boot image are built
+- `docs/clean-room/`: interface documents for the closed Qualcomm/Motorola
+  daemons (radio, GNSS, sensors, netmgrd, fingerprint, ...), written so
+  open replacements can be built without reading the binaries. Read its
+  README for the clean-room rules before you write code from it.
 - one doc per subsystem: `TOUCH.md`, `PANEL-SELECT.md`, `AUDIO.md`,
   `MODEM.md`, `WIFI.md`, `SENSORS.md`, `PMI632-CHARGER.md`, ...
 
