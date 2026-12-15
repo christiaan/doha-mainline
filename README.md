@@ -91,6 +91,73 @@ flashes the B slot's system and vendor**, then `fastboot boot`s the mainline
 kernel; the active slot stays A, so a plain reboot returns to your installed
 ROM (whose data is gone). Only do this on a phone whose data you don't need.
 
+### 4. Testing with your own firmware (kernel-only boot)
+
+The full Android image is heavy to build (a LineageOS 24.0 tree, ~100 GB
+of memory plus swap). The light route is the **kernel-only test boot**:
+a mainline kernel with a small initramfs that probes the hardware and
+writes a report to the kernel log. You start it with `fastboot boot`: it
+runs from RAM, writes nothing to the phone, and the next reboot is back on
+your installed ROM. This is how our first boots were tested
+(`docs/mainline/FIRST-BOOT.md`, `BOOT2.md` ... `BOOT6.md`), and it's
+enough to check e.g. the Himax panel and touch.
+
+**Your firmware stays with you.** The partitions and everything extracted
+from them, and any boot image built with them, contain Qualcomm/Motorola
+firmware (and your phone's own data): never share, upload or attach them,
+not in an issue either. Send logs only.
+
+1. **Copy three partitions off the phone.** Boot LineageOS recovery, turn
+   on ADB there (Advanced > Enable ADB), and check the active slot
+   (`adb shell getprop ro.boot.slot_suffix`, e.g. `_a`). Then, for that
+   slot:
+
+   ```
+   adb exec-out "dd if=/dev/block/by-name/modem_a bs=1M 2>/dev/null" > modem_a.img
+   adb exec-out "dd if=/dev/block/by-name/bluetooth_a bs=1M 2>/dev/null" > bluetooth_a.img
+   adb exec-out "dd if=/dev/block/by-name/vendor_a bs=1M 2>/dev/null" > vendor_a.img
+   ```
+
+   This only reads. If `/dev/block/by-name` is missing, look under
+   `ls /dev/block/platform/*/by-name/`. Compare `sha256sum` on the phone
+   and on the PC to be sure the copy is complete.
+
+2. **Extract the firmware** (`docs/mainline/FIRMWARE.md`):
+
+   ```
+   mainline/firmware/extract.sh --out ~/fw-stage \
+       --vendor vendor_a.img --modem modem_a.img --bt bluetooth_a.img
+   ```
+
+3. **Build the kernel and boot image** (`docs/mainline/FIRST-BOOT.md`,
+   "Build from scratch"): clone torvalds/linux, check out `693c2e04e3f1`
+   (the series is against it), `git am mainline/patches/*.patch`, then
+
+   ```
+   KSRC=~/linux FW_STAGE=~/fw-stage FW_EFS=0 FW_SENSORS=0 \
+       mainline/build.sh all
+   ```
+
+   `FW_STAGE` reuses step 2's output; `FW_EFS=0 FW_SENSORS=0` leave out
+   the per-phone files (IMEI copies, sensor calibration) that would
+   otherwise be read from the partition images. `build.sh` expects our
+   AOSP tree for clang and `mkbootimg` (`~/android/doha-24.0`): point it at
+   your own LLVM/clang and an `mkbootimg.py`, and adjust paths; patches
+   for that are welcome.
+
+4. **Boot it** from fastboot (power + volume down):
+   `fastboot boot ~/doha/mainline/boot-mainline-7.img` (`OUTDIR` changes
+   that folder). Don't use `fastboot
+   flash`. The init runs its checks and reboots after a while; a long
+   press on power also brings you back.
+
+5. **Collect the report.** Back on your ROM, the kernel log of the
+   mainline boot is in ramoops: with root adb (LineageOS: Developer
+   options > Rooted debugging, then `adb root`),
+   `adb pull /sys/fs/pstore/` right after the first boot back, before
+   another reboot clears it. Attach those files to an issue, plus which
+   variant you have and what you saw on the screen.
+
 ### Using an AI assistant (Gemini etc.)
 
 The docs are plain markdown and were written to be self-contained: upload
