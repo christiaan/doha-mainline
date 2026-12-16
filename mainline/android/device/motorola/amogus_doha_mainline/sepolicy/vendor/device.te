@@ -1,0 +1,14 @@
+# The ADSP's FastRPC node (hexagonrpcd).
+type fastrpc_device, dev_type;
+# /dev/qcom_rmtfs_mem*: the shared memory of the modem's remote file system.
+type rmtfs_device, dev_type;
+# /dev/rfkill, which the Bluetooth HAL opens to unblock hci0.
+type rfkill_device, dev_type;
+
+# The whole eMMC: the boot HAL keeps the A/B slot attributes in its GPT.
+type gpt_block_device, dev_type;
+# The modem's EFS (modemst1/2, fsc, fsg): IMEI and calibration. Nothing may
+# write it, see the neverallow in doha_modem.te.
+type modem_efs_block_device, dev_type;
+# persist: sensor registry and modem files of this phone; read only.
+type persist_block_device, dev_type;

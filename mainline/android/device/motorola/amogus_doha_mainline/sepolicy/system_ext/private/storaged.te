@@ -1,0 +1,4 @@
+# storaged reads the eMMC's I/O counters and revision in sysfs
+# (sysfs_devices_block, vendor/genfs_contexts). In system_ext's private
+# policy because the vendor policy can't name storaged.
+r_dir_file(storaged, sysfs_devices_block)

@@ -1,0 +1,58 @@
+From db0d4e6b2ff7904d5ad2605eea30ac387d53d8e0 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 21:59:46 +0000
+Subject: [PATCH 112/115] arm64: dts: qcom: sm6125-motorola-doha: add the
+ VoiceMMode1 front end
+
+The voice session on the ADSP is started from ALSA: opening both
+streams of a q6voice front end creates and starts the MVM/CVP session
+for that path. Add a VoiceMMode1 dai-link (PCM device 3, after
+MultiMedia1-3); it has no codec and no data, the audio flows inside
+the ADSP between the modem and the AFE ports.
+
+VoiceMMode1 is the path stock doha uses for calls (its mixer_paths.xml
+"voicemmode1-call handset": PRI_MI2S_RX downlink, TX_CDC_DMA_TX_3
+uplink). The existing back-end fixups already give the 48 kHz port
+rates that q6cvp announces to the ADSP (48 kHz, 2 ch RX, 1 ch TX).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 6f3f0fcb6..d35b1bd37 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -17,6 +17,7 @@
+ #include <dt-bindings/input/gpio-keys.h>
+ #include <dt-bindings/interrupt-controller/irq.h>
+ #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
++#include <dt-bindings/sound/qcom,q6voice.h>
+ #include "sm6125.dtsi"
+ #include "pm6125.dtsi"
+ #include "pmi632.dtsi"
+@@ -215,6 +216,20 @@ cpu {
+ 			};
+ 		};
+ 
++		/*
++		 * Voice call front end (PCM device 3), no data: opening its
++		 * playback and capture streams starts the ADSP voice session
++		 * (MVM + CVP). Stock doha routes calls to PRI_MI2S_RX and
++		 * takes the uplink from TX_CODEC_DMA_TX_3.
++		 */
++		voicemmode1-dai-link {
++			link-name = "VoiceMMode1";
++
++			cpu {
++				sound-dai = <&q6voicedai VOICEMMODE1>;
++			};
++		};
++
+ 		pri-mi2s-dai-link {
+ 			link-name = "Primary MI2S Playback";
+ 
+-- 
+2.53.0
+

@@ -16,9 +16,11 @@
 #   holds none of it and it works on any doha. Like doha-modem-rfs.
 #
 # persist holds per-device calibration and IDs and must never be
-# written: the kernel read-only flag is set first, then it is mounted
-# ro,noload at a private 0700 mountpoint, copied, unmounted. Nothing but
-# counts is logged. hexagonrpcd serves the tree read only, so the DSP's
+# written: doha-sensors.rc sets the kernel read-only flag first
+# (doha-partition-ro), then init mounts it ro,noload on
+# /mnt/vendor/persist-sns while this runs. SELinux lets only init mount, and
+# no vendor service ignore file modes, so this runs as the files' owner,
+# system. Nothing but counts is logged. hexagonrpcd serves the tree read only, so the DSP's
 # registry writes (calibration updates) are dropped (S8 later).
 #
 # The read-only flag stays set until reboot, on purpose: fstab.doha does
@@ -26,7 +28,6 @@
 # ever added to fstab (S8 or others), mount it ro there too: a rw mount
 # would fail with EROFS, and fs_mgr runs before this script, so a rw
 # mount made there would make this one fail instead (registry empty).
-dev=/dev/block/by-name/persist
 mnt=/mnt/vendor/persist-sns
 tree=/data/vendor/sensors/tree
 tag=doha-sensors-prep
@@ -48,28 +49,13 @@ echo 65536 > "$tree.new/socinfo/platform_version"
 echo 394 > "$tree.new/socinfo/soc_id"
 echo 1.0 > "$tree.new/socinfo/revision"
 
-if ! blockdev --setro "$dev" || [ "$(blockdev --getro "$dev")" != 1 ]; then
-	log -p e -t $tag "$dev: could not make it read-only, registry not copied"
+if [ -d "$mnt/sensors/registry/registry" ] &&
+	cp -a "$mnt/sensors/registry/registry/." "$tree.new/sensors/registry/"; then
+	n=$(ls -A "$tree.new/sensors/registry" | wc -l)
+	log -p i -t $tag "registry: $n files copied from persist"
+	setprop vendor.doha.sensors.registry persist
 else
-	mkdir -p "$mnt" && chmod 0700 "$mnt"
-	if mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$dev" "$mnt"; then
-		if [ -d "$mnt/sensors/registry/registry" ] &&
-			cp -a "$mnt/sensors/registry/registry/." "$tree.new/sensors/registry/"; then
-			n=$(ls -A "$tree.new/sensors/registry" | wc -l)
-			log -p i -t $tag "registry: $n files copied from persist"
-			setprop vendor.doha.sensors.registry persist
-		else
-			log -p e -t $tag "no sensors/registry/registry in persist, registry empty"
-		fi
-		umount "$mnt"
-	else
-		log -p e -t $tag "$dev: read-only mount failed, registry empty"
-	fi
+	log -p e -t $tag "no sensors/registry/registry in persist (or it isn't mounted), registry empty"
 fi
-# root:system with group read: hexagonrpcd (system) only reads the tree,
-# and root then needs no CAP_DAC_OVERRIDE to replace it next boot (the
-# platform's neverallow forbids that capability for vendor domains).
-chown -R root:system "$tree.new"
-chmod -R g+rX "$tree.new"
 rm -rf "$tree"
 mv "$tree.new" "$tree"

@@ -128,11 +128,117 @@ print the power mode; the committed driver prints it only with DEBUG.
   the console text three times, about 3 s each.
 - Side note, not from the LCDB: `actual_brightness` (a DCS brightness
   read) returned 3584/3585 or 14 for the same brightness 4095, so the
-  generated driver's 16-bit brightness read-back is unreliable on this
-  panel (its own TODO says so); it isn't used as proof here.
+  generated driver's 16-bit brightness read-back didn't match the level
+  set (its own TODO says so); it wasn't used as proof here. Unexplained
+  at the time. The DCS 0x52 read-back with the stock byte order is in
+  "FT8719 brightness byte order" below.
 - The Himax HX83112A unit (`<himax-unit>`) wasn't tested: it gets the
   same supplies and power order, but its panel's power cycle is
   unverified.
+
+## FT8719 brightness byte order (#285)
+
+The generated FT8719 driver sent DCS 0x51 as a big-endian value. Stock
+sets `qcom,bklt-dcs-2bytes-0xff0f-enabled` for this panel
+(`dsi-panel-ft8719-tm-fhd-video.dtsi`, handled in `dsi_panel.c`
+`dsi_panel_update_backlight()`): the upper 8 bits, then the lower 4 bits.
+
+| level | stock, and ours with patch 0084 | ours before | before, read in stock's format |
+|---|---|---|---|
+| 0 | `51 00 00` | `51 00 00` | 0 |
+| 1 | `51 00 01` | `51 00 01` | 1 |
+| 255 | `51 0f 0f` | `51 00 ff` | 15 |
+| 2047 | `51 7f 0f` | `51 07 ff` | 127 |
+| 4095 | `51 ff 0f` | `51 0f ff` | 255 (6 %) |
+
+So before the patch the level was `16 * (v >> 8) + (v & 15)`: never above
+255, rising in steps of 16 with a small sawtooth (255 gives 15, 256 gives
+16, 272 gives 16 again). This assumes the panel ignores the upper 4 bits
+of the second byte.
+
+- **Verified in source:** both byte orders, and that 4095 is stock's
+  maximum for both panels. Stock's high-brightness mode is a separate
+  GPIO (PMI632 GPIO 2), which mainline doesn't touch. The HX83112A
+  has `qcom,bklt-dcs-2bytes-enabled` (`doha-panel.dtsi`): plain
+  big-endian, `51 0f ff`, as our driver sends. It needs no change.
+- **Himax:** the HX83112A has `qcom,bklt-dcs-2bytes-enabled`
+  (`doha-panel.dtsi`, stock DT source): plain big-endian, `51 0f ff`, as
+  our driver sends. It needs no change; not tested on hardware.
+- **Measured (kernel bl-285, image p1216bl, test unit with the FT8719,
+  logs `~/doha/mainline/logs/p1216-bl/out/`):** brightness read back
+  with DCS 0x52, same boot, all 5 reads equal in each case:
+
+  | level set | stock order (patch 0084) | old mainline order |
+  |---|---|---|
+  | 4095 | 3791 (93 %) | 236 (6 %) |
+  | 2048 | 1896 | 119 |
+  | 1024 | 948 | 59 |
+  | 256 | 237 | 15 |
+  | 240 | 222 | 0 |
+  | 16 | 15 | 0 |
+
+  The stock order gives about 93 % of the level at 4095, the old order
+  6 %, which confirms the table above. The earlier odd reads of 0x52
+  (`0e 00`, `0e 01`, `0d 0e`, single values 13 and 14) are not
+  explained; no claim is made about them.
+- **Product image p1216a** (patch 0084 plus the `ueventd.doha.rc` line;
+  logs `~/doha/mainline/logs/p1216a-run1/p285-*.txt`):
+  - the ueventd line works: `brightness` is `system:system` 0664 at
+    boot, and there are 0 `Failed to set brightness` lines (13 failed
+    writes before, EACCES);
+  - Android lowers the level from 4095 by itself after boot;
+  - slider 1.0 / 0.5 / 0.1 / 0.02 / 0.0 gives 4095 / 3569 / 2228 / 1003 /
+    0 (the composer applies an HLG curve);
+  - the level survives screen off and on;
+  - `cmd display set-brightness` has no effect while the display policy
+    is DIM (idle screen): wake the screen first.
+- **SELinux:** the composer's writes to `brightness` are denied by label
+  `sysfs` (SELinux is permissive, so they still work now). Tracked in
+  #231.
+- **Curve and minimum (p1217a, measured 2026-12-16).** Light from the
+  panel is close to linear in the level, but the composer bent the value
+  for a perceptual scale, and 0 gave a black panel. Patch 0121 reports
+  `scale` = `linear` for both panels, and
+  `patches/external/drm_hwcomposer/0001` maps 0..1 to 1..100 % of
+  `max_brightness`, so the lowest level is 1 % (41 of 4095) and never 0
+  while the screen is on. Off is a negative value: it sets `bl_power`, so
+  the panel still gets 0.
+
+  **Measured** with the phone's own light sensor and white paper in front
+  of the screen (Settings app, light theme; set with `cmd display
+  set-brightness`; two rounds; logs `~/doha/mainline/logs/p1216-bl/lux/`
+  before and `~/doha/mainline/logs/p1217a/phone/` after). Screen off reads
+  0.0 to 0.2 lux, so the rest is the screen. The LineageOS 24.0 column is
+  one round with adaptive brightness on (its sensor is only read then,
+  last event taken): approximate.
+
+  | value | level before | lux before | level now | lux now | LineageOS lux |
+  |---|---|---|---|---|---|
+  | 1.0 | 4095 | 47.1 / 45.6 | 4095 | 44.0 / 44.3 | 36.6 |
+  | 0.5 | 3569 | 40.6 / 38.1 | 2068 | 18.1 / 14.1 | 19.2 |
+  | 0.25 | 3024 | 33.1 / 30.8 | 1054 | 5.5 | 5.7 |
+  | 0.1 | 2228 | 22.5 / 19.8 | 446 | 2.5 | 2.1 |
+  | 0.05 | 1585 | 13.4 / 8.0 | not read | 1.4 | 1.1 |
+  | 0.02 | 1003 | 5.7 / 4.5 | not read | not measured | |
+  | 0.0 | 0 | 0.0 / 0.0 (black) | 41 | 0.4 / 0.3 | 0.4 |
+
+  Before the fix, 0.1 gave about half the full-brightness light and 0
+  turned the panel black; now the curve follows LineageOS and 0 stays
+  dimly lit. The level survives screen off and on. Levels for 0.05 and
+  rows for 0.02 and 0.01 were not recorded after the fix.
+- **Not verified:** the picture by eye (the owner's first look at the low
+  end, on 2026-12-16 with p1216d before the fix, was "looks off"; not
+  looked at since); whether the panel lights evenly at level 41; whether
+  the slider in the UI reaches the same values as `set-brightness`; heat
+  and power use at the higher level; the Himax unit (its light per level
+  was never measured). The SIM-session script that checked levels itself
+  failed (it read 1585 for every setting); the walk-through by hand with
+  the light sensor is the result that counts.
+
+Test: image dir `~/doha/mainline/logs/p1216-bl/img`, script
+`~/doha/mainline/logs/p1216-bl/tools/bl285.sh`. That kernel also has a
+test-only commit (not in the series) that logs the raw read bytes and has
+a `bl_old_order` switch, so both orders are compared in one boot.
 
 ## Open
 

@@ -1,0 +1,31 @@
+# /vendor/firmware: loaded by the kernel, served to the modem by tqftpserv.
+type vendor_firmware_file, vendor_file_type, file_type;
+
+# Vendor tools that a domain runs without leaving it.
+type vendor_iw_exec, exec_type, vendor_file_type, file_type;
+type vendor_tinymix_exec, exec_type, vendor_file_type, file_type;
+
+# /data/vendor
+type doha_sensors_data_file, file_type, data_file_type;
+type tqftpserv_data_file, file_type, data_file_type;
+
+# Read-only mounts of persist and fsg. Their files carry Motorola's
+# labels, which this policy doesn't know (`unlabeled`), so the rc files mount
+# them with context=.
+type doha_persist_file, fs_type, contextmount_type;
+type doha_fsg_file, fs_type, contextmount_type;
+# /mnt/vendor/rmtfs: links to the EFS partitions and the unpacked FSG image
+type doha_rmtfs_file, file_type;
+
+# sysfs
+type sysfs_backlight, fs_type, sysfs_type;
+# The modem and the CDSP (what /class/remoteproc and their directories carry),
+# and the ADSP apart: the audio and sensor scripts start and stop the ADSP and
+# must not be able to stop the modem.
+type sysfs_remoteproc, fs_type, sysfs_type;
+type sysfs_remoteproc_adsp, fs_type, sysfs_type;
+type sysfs_rmtfs, fs_type, sysfs_type;
+# /sys/module/firmware_class/parameters/path
+type sysfs_firmware_path, fs_type, sysfs_type;
+# The device tree's compatible and model strings
+type sysfs_dt_machine, fs_type, sysfs_type;

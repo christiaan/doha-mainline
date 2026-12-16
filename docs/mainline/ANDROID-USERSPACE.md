@@ -213,7 +213,7 @@ SurfaceFlinger (HWC3 AIDL client)
 
 ### Modem, RIL, IMS
 
-**Status (#222):** the clean-room radio service (qcom-open-daemons `radio-hal-open`, pinned in `mainline/userspace/pins.txt`) runs in the product and the modem goes online (SMEM item 134, kernel patch 0072; `MODEM.md`, "Bringing the modem online (#222)"). Tested without SIM: emergency-only service state. SIM registration, SMS (#228) and data (#229) are open.
+**Status (#222):** the clean-room radio service (qcom-open-daemons `radio-hal-open`, pinned in `mainline/userspace/pins.txt`) runs in the product and the modem goes online (SMEM item 134, kernel patch 0072; `MODEM.md`, "Bringing the modem online (#222)"). Tested without SIM: emergency-only service state. **SIM session 2026-12-16 (image p1216d):** SIM, registration, outgoing and incoming call, SMS send and the hearing side of call audio work; the far side did not hear us (microphone bias missing, fixed since, not retested); answering, rejecting, receiving SMS, data (#229) and SIM re-insert are untested. Details: `MODEM.md`, "SIM session of 2026-12-16".
 
 - **Mainline path.** Remoteproc `qcom_q6v5_pas` boots MPSS from firmware in the
   vendor partition; `qrtr` and glink/smd connect it to Linux; IPA needs its
@@ -543,8 +543,7 @@ new product with AOSP generic HALs only.
   lights or vibrator HAL yet.
 - **VINTF** target level 202604 (Android 17's FCM): every HAL above is
   current AIDL, so no older level is needed.
-- **SELinux:** `sepolicy/vendor` has only a commented `file_contexts`;
-  permissive by command line until M4.
+- **SELinux:** permissive by command line; the policy is in section 24.
 - **AVB off** (`BOARD_AVB_ENABLE := false`, no `avb` flags in the
   fstab): no vbmeta image, no dm-verity during bring-up.
 - **fstab.doha:** the four logical partitions with `first_stage_mount`;
@@ -1422,11 +1421,7 @@ images, `boot_b` is untouched.
 - **Owner check:** how smooth the UI looks on the panel (taps, scrolling,
   the shade) compared with M4's SwiftShader build; nothing above looks
   at the panel itself.
-- SELinux: permissive. Enforcing needs at least `gpu_device` labels for
-  `/dev/dri/*` (SurfaceFlinger and apps open `renderD128`, which is
-  `device` now), `same_process_hal_file` for `gralloc.minigbm.so` and
-  `libminigbm_gralloc.so` (apps load them through Mesa), and read access
-  to `vendor_default_prop` for the `ro.hardware.*` lookups.
+- SELinux: permissive; labels and rules since #231 (section 24).
 - UBWC (drop `nocompression`): faster, needs DPU/GPU layout agreement.
 - HWUI logs "Device claims wide gamut support, cannot find matching
   config": no 10-bit EGL config; harmless, a property may silence it.
@@ -1850,6 +1845,63 @@ after the return to LineageOS):
 The host-side wedge on a deliberate UDC unbind about 100 ms after bind
 may be a dwc3 bug: separate kernel ticket.
 
+## 24. SELinux policy for enforcing (#231)
+
+The image still boots permissive (`androidboot.selinux=permissive`). The
+policy in `sepolicy/vendor` and `sepolicy/system_ext/private` was written
+from the denials of image p1217a and checked without the phone: it
+compiles with the tree's tools, passes the platform's neverallows (user
+variant) and `sepolicy_tests`, and allows the recorded denials except
+harmless ones. **No image has booted enforcing yet.**
+
+First image with it: `p1218a-adbkey` (2026-12-16, branch combo-1218), still
+permissive. The build's neverallow check passed and only `su` and Lineage's
+`backuptool` are permissive domains. It booted permissive and then ran with
+`setenforce 1`. What that found is fixed in the policy, compiled and replayed
+offline, **not yet in an image**:
+
+- An enforcing boot would have had no modem and no Wi-Fi: `doha-partition-ro`
+  and `doha-rmtfs-prep` may not use the read-only ioctls (BLKROSET,
+  BLKROGET), and `rmtfs` may not bind QRTR port 14, which needs
+  CAP_NET_ADMIN. `setenforce` after boot can't show either.
+- The hardware decoder may not map the message queues of apps (memfd), so
+  video stalled. The platform has that rule for its software codecs only.
+- `iw` may not look up `wlan0`, so there would be no `wlan1` (hotspot).
+- Smaller: KeyMint reads the serial number, the USB HAL looks for a power
+  supply, SurfaceFlinger reads `vendor.display.vds_allow_hwc`, installd asks
+  fsg for quotas (silenced).
+- Found by reading, never seen: the radio HAL may not open the rtnetlink
+  socket that makes the `rmnet_data*` links of mobile data.
+
+The boot log has every audit number from the first on, so it holds all
+denials of that boot (which formatted and checked `/data`), except a few lost
+around 70 s after boot and in states it didn't reach.
+
+- Labels do most of the work: `/dev/dri`, the block devices by name, the
+  sysfs paths of this DT, Mesa and minigbm as same-process libraries,
+  firmware, properties. AOSP's own rules then apply.
+- `policy_capabilities` declares `memfd_class`, as Cuttlefish does. The
+  kernel supports it; without it every memfd counts as a `tmpfs` file and
+  the HALs' message queues (audio, sensors, power, codecs) are denied.
+- init refuses to start a service without a domain once enforcing, so
+  each of our services has one. The platform forbids vendor services to
+  mount or to override file modes, so the rc files mount persist and
+  fsg, and the scripts run as the files' owner. The owners in `/data`
+  changed: **wipe `/data`** when coming from an older image.
+- The bring-up helpers (`doha_timeout`, `doha_return`, `doha_rtc`,
+  `doha_usb_bind`, `doha_stayon`, `doha_adbwifi`) run as `u:r:su:s0`,
+  which is permissive on userdebug policy, so the timer and root adb keep
+  working when enforcing. A `user` build has no `su`: they need their
+  own domains or must go first.
+
+Order of tests: (1) boot this build permissive with the timer, check
+`ps -AZ` (nothing of ours in `u:r:init:s0`), `ls -Z` and the avc lines;
+(2) `setenforce 1` at runtime, timer running, and use everything (undo:
+`setenforce 0` from root adb, or the timer); restart HALs one at a time;
+(3) only then `fastboot boot` an image without the permissive flag. (2)
+doesn't cover what happens early in boot: labels of userdata, misc and
+metadata, the boot HAL, KeyMint, the allocator, SurfaceFlinger.
+
 ## Sources
 
 - [Linaro: Dragonboard 845c in AOSP](https://old.linaro.org/blog/dragonboard-845c-in-aosp)
@@ -1942,3 +1994,28 @@ closes the session, `MtpServer: request read returned -1, errno: 108`
 function after a disconnect; not a bug. A tool run straight after
 `adb root` once saw 4ee1 (MTP without adb) and failed to open a session;
 waiting for 4ee2 after `setFunctions mtp` avoids it.
+
+### p1215f: bind race and ncm state (review follow-ups of #272)
+
+1. **doha_usb_bind race**: init ignores `start` of a running oneshot
+   service. A quick `ffsmtp` -> `ffsptp` switch while the first instance
+   polled ep3 made it drop the stale bind and exit, and the second
+   `start` was a no-op, so the UDC stayed unbound. The script is now a
+   loop: after each wait it re-reads `sys.usb.config`, follows a change
+   (up to 10 rounds), exits when the config is no longer an ffs mode,
+   and checks once more after binding for a switch that arrived late.
+2. **ncm state on a failed bind**: the ncm actions in `init.doha.rc` set
+   `sys.usb.state` after the verify exec whatever it found. The verify
+   mode now sets the state itself, only when the UDC reads back as the
+   controller. A failed bind leaves the state alone, so the HAL's 1 s
+   wait fails and the framework gets `FUNCTIONS_NOT_APPLIED`.
+3. **Not changed, documented**: ffs modes still answer SUCCESS before the
+   bind (MtpServer only starts after the HAL call returns, so the HAL
+   can't wait; the framework never sees the 5 s fallback to adb, it only
+   sees the phone stay reachable on adb). Fixing it needs the bind result
+   reported back asynchronously, not a small change.
+4. **Not changed, documented**: the "already in that mode" check reads
+   `sys.usb.config` and `sys.usb.state` separately. A switch between the
+   two reads can make it skip a teardown it needed. The window is
+   microseconds and the HAL calls come from one framework thread; a
+   proper fix needs a single property that carries both.

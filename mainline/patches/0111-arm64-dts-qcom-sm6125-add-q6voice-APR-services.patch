@@ -1,0 +1,67 @@
+From b4da15b35ccdea480b42cafbd3e768341bfeaddf Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 21:59:46 +0000
+Subject: [PATCH 111/115] arm64: dts: qcom: sm6125: add q6voice APR services
+
+Voice calls need the ADSP's voice services: MVM (multimode voice
+manager, APR service 9), CVS (stream, 0xa) and CVP (processor, 0xb).
+Add them under the APR node like sdm670 does, with the q6voice DAIs
+below MVM.
+
+SM6125's ADSP speaks CVD 2.3 (the downstream Moto G8 Plus ACDB loader
+logs "cvd_version:2.3"), so set qcom,cvd-v2.3: q6voice then creates the
+CVP session with the v3 command and sends channel info and the port
+media format before the topology commit, as CVD 2.3 requires.
+
+Unlike sdm670 the services carry the same qcom,protection-domain as
+the other APR services here: they live in the ADSP audio PD, and the
+APR bus should only create them once that PD is up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 29 ++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 0addecd75..900b7fb9c 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -2641,6 +2641,35 @@ q6routing: routing {
+ 							#sound-dai-cells = <0>;
+ 						};
+ 					};
++
++					q6mvm: service@9 {
++						compatible = "qcom,q6mvm";
++						reg = <APR_SVC_ADSP_MVM>;
++						qcom,protection-domain = "avs/audio",
++									 "msm/adsp/audio_pd";
++
++						q6voicedai: dais {
++							compatible = "qcom,q6voice-dais";
++							qcom,cvd-v2.3;
++							#address-cells = <1>;
++							#size-cells = <0>;
++							#sound-dai-cells = <1>;
++						};
++					};
++
++					q6cvs: service@a {
++						compatible = "qcom,q6cvs";
++						reg = <APR_SVC_ADSP_CVS>;
++						qcom,protection-domain = "avs/audio",
++									 "msm/adsp/audio_pd";
++					};
++
++					q6cvp: service@b {
++						compatible = "qcom,q6cvp";
++						reg = <APR_SVC_ADSP_CVP>;
++						qcom,protection-domain = "avs/audio",
++									 "msm/adsp/audio_pd";
++					};
+ 				};
+ 
+ 				fastrpc {
+-- 
+2.53.0
+

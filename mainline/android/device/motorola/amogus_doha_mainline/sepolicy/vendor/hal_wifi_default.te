@@ -1,0 +1,3 @@
+# libwifi_hal's nl80211 implementation looks up interfaces over rtnetlink.
+allow hal_wifi_default self:netlink_route_socket { create_socket_perms_no_ioctl nlmsg_read };
+set_prop(hal_wifi_default, vendor_wlan_version_prop)

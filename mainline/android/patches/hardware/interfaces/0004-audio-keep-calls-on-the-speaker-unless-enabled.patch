@@ -1,0 +1,36 @@
+audio: keep calls on the speaker unless the earpiece is enabled (#224)
+
+The policy engine prefers the earpiece for calls, so with patch 0003 every
+call would start there. Nobody has heard it on mainline and its level at
+an ear is unknown, so that must not happen before a listening test is
+agreed. Until then the speaker stays the output for calls.
+
+setprop vendor.doha.callaudio.earpiece true (before the call) enables it.
+Without it the phone app still shows earpiece and speakerphone, but the
+button changes nothing. Drop this patch once the level is checked.
+
+diff --git a/audio/aidl/default/primary/DohaCallAudio.cpp b/audio/aidl/default/primary/DohaCallAudio.cpp
+index ee0c3c3..c965744 100644
+--- a/audio/aidl/default/primary/DohaCallAudio.cpp
++++ b/audio/aidl/default/primary/DohaCallAudio.cpp
+@@ -73,6 +73,9 @@ constexpr int kEarpieceDigitalCap = 769;
+ constexpr int kEarpieceDigitalCall = 625;
+ constexpr int kEarpieceDigitalIdle = 577;
+ constexpr char kEarpieceProperty[] = "vendor.doha.callaudio.earpiece_volume";
++// Calls only use the earpiece if this is true (default false): its level at an
++// ear has not been measured yet. Read at each mode or device change.
++constexpr char kEarpieceEnableProperty[] = "vendor.doha.callaudio.earpiece";
+ 
+ // Digital gain of the microphone's decimator: 84 is 0 dB, 0 is -84 dB.
+ constexpr char kMicGain[] = "TX_DEC0 Volume";
+@@ -206,6 +209,10 @@ void DohaCallAudio::run() {
+         // Outside a call everything plays on the speaker, whatever the policy says.
+         bool earpiece = mEarpiece && (mInCall || mInCommunication);
+         l.unlock();
++        if (earpiece && !::android::base::GetBoolProperty(kEarpieceEnableProperty, false)) {
++            LOG(INFO) << "earpiece requested but not enabled, using the speaker";
++            earpiece = false;
++        }
+ 
+         bool retry = false;
+         if (!inCall) {

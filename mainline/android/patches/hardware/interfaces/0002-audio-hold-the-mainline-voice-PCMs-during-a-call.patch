@@ -1,0 +1,449 @@
+audio: hold the mainline voice PCMs during a call (doha_android#268)
+
+Call samples go between modem and ADSP directly, but on a mainline
+kernel the ADSP's voice session only runs while something keeps both
+directions of the PCM VoiceMMode1 open and prepared (q6voice, #266). The
+example HAL ignores the audio mode, so a call was silent.
+
+Do it here and not in a separate daemon: ITelephony.switchAudioMode() and
+IModule.setMicMute() are where the framework reports the call and its
+mute, for dialing and answering alike, and it also reports the end when
+the radio service dies. The PCMs belong to this process, so the kernel
+closes them if it crashes; audioserver then restarts with it and the
+framework sets the mode again.
+
+The only output is the loudspeaker (the earpiece amp isn't in the card),
+at a fixed gain 12 dB below doha-audio-init's cap.
+
+diff --git a/audio/aidl/default/Android.bp b/audio/aidl/default/Android.bp
+index f46c2ee..9998447 100644
+--- a/audio/aidl/default/Android.bp
++++ b/audio/aidl/default/Android.bp
+@@ -75,6 +75,7 @@ cc_library {
+         "bluetooth/ModuleBluetooth.cpp",
+         "bluetooth/StreamBluetooth.cpp",
+         "deprecated/StreamSwitcher.cpp",
++        "primary/DohaCallAudio.cpp",
+         "primary/PrimaryMixer.cpp",
+         "primary/StreamPrimary.cpp",
+         "r_submix/ModuleRemoteSubmix.cpp",
+@@ -114,6 +115,7 @@ cc_library {
+         "liblog",
+         "libmedia_helper",
+         "libmediautils_vendor",
++        "libpower",
+         "libstagefright_foundation",
+     ],
+     export_shared_lib_headers: [
+@@ -196,6 +198,7 @@ cc_binary {
+         "libbluetooth_audio_session_aidl",
+         "liblog",
+         "libmedia_helper",
++        "libpower",
+         "libstagefright_foundation",
+     ],
+     srcs: ["main.cpp"],
+diff --git a/audio/aidl/default/ModulePrimary.cpp b/audio/aidl/default/ModulePrimary.cpp
+index 9e4e9e7..b4aba79 100644
+--- a/audio/aidl/default/ModulePrimary.cpp
++++ b/audio/aidl/default/ModulePrimary.cpp
+@@ -27,6 +27,7 @@
+ #include "core-impl/StreamPrimary.h"
+ #include "core-impl/StreamStub.h"
+ #include "core-impl/Telephony.h"
++#include "primary/DohaCallAudio.h"
+ 
+ using aidl::android::hardware::audio::common::areAllBitPositionFlagsSet;
+ using aidl::android::hardware::audio::common::hasMmapFlag;
+@@ -55,6 +56,11 @@ ndk::ScopedAStatus ModulePrimary::getTelephony(std::shared_ptr<ITelephony>* _aid
+     return ndk::ScopedAStatus::ok();
+ }
+ 
++ndk::ScopedAStatus ModulePrimary::setMicMute(bool in_mute) {
++    primary::DohaCallAudio::getInstance().setMicMute(in_mute);
++    return Module::setMicMute(in_mute);
++}
++
+ ndk::ScopedAStatus ModulePrimary::calculateBufferSizeFrames(
+         const ::aidl::android::media::audio::common::AudioFormatDescription& format,
+         const ::aidl::android::media::audio::common::AudioIoFlags& flags, int32_t latencyMs,
+diff --git a/audio/aidl/default/Telephony.cpp b/audio/aidl/default/Telephony.cpp
+index f13b326..fa34def 100644
+--- a/audio/aidl/default/Telephony.cpp
++++ b/audio/aidl/default/Telephony.cpp
+@@ -21,6 +21,7 @@
+ #include <Utils.h>
+ 
+ #include "core-impl/Telephony.h"
++#include "primary/DohaCallAudio.h"
+ 
+ using aidl::android::hardware::audio::common::isValidAudioMode;
+ using aidl::android::media::audio::common::AudioMode;
+@@ -33,6 +34,8 @@ Telephony::Telephony() {
+     mTelecomConfig.voiceVolume = Float{TelecomConfig::VOICE_VOLUME_MAX};
+     mTelecomConfig.ttyMode = TelecomConfig::TtyMode::OFF;
+     mTelecomConfig.isHacEnabled = Boolean{false};
++    // Starts its worker, which cleans up if the last HAL process died in a call.
++    primary::DohaCallAudio::getInstance();
+ }
+ 
+ ndk::ScopedAStatus Telephony::getSupportedAudioModes(std::vector<AudioMode>* _aidl_return) {
+@@ -49,6 +52,7 @@ ndk::ScopedAStatus Telephony::switchAudioMode(AudioMode in_mode) {
+     if (std::find(mSupportedAudioModes.begin(), mSupportedAudioModes.end(), in_mode) !=
+         mSupportedAudioModes.end()) {
+         LOG(DEBUG) << __func__ << ": " << toString(in_mode);
++        primary::DohaCallAudio::getInstance().setInCall(in_mode == AudioMode::IN_CALL);
+         return ndk::ScopedAStatus::ok();
+     }
+     LOG(ERROR) << __func__ << ": unsupported mode " << toString(in_mode);
+diff --git a/audio/aidl/default/include/core-impl/ModulePrimary.h b/audio/aidl/default/include/core-impl/ModulePrimary.h
+index 0d2bf67..07c4aa5 100644
+--- a/audio/aidl/default/include/core-impl/ModulePrimary.h
++++ b/audio/aidl/default/include/core-impl/ModulePrimary.h
+@@ -31,6 +31,7 @@ class ModulePrimary final : public Module {
+ 
+   protected:
+     ndk::ScopedAStatus getTelephony(std::shared_ptr<ITelephony>* _aidl_return) override;
++    ndk::ScopedAStatus setMicMute(bool in_mute) override;
+ 
+     ndk::ScopedAStatus calculateBufferSizeFrames(
+             const ::aidl::android::media::audio::common::AudioFormatDescription& format,
+diff --git a/audio/aidl/default/primary/DohaCallAudio.cpp b/audio/aidl/default/primary/DohaCallAudio.cpp
+new file mode 100644
+index 0000000..9ce09aa
+--- /dev/null
++++ b/audio/aidl/default/primary/DohaCallAudio.cpp
+@@ -0,0 +1,259 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#define LOG_TAG "AHAL_DohaCallAudio"
++
++#include "DohaCallAudio.h"
++
++#include <chrono>
++#include <cstring>
++#include <memory>
++#include <thread>
++
++#include <Log.h>
++#include <android-base/properties.h>
++#include <hardware_legacy/power.h>
++
++extern "C" {
++#include <tinyalsa/mixer.h>
++#include <tinyalsa/pcm.h>
++}
++
++namespace aidl::android::hardware::audio::core::primary {
++
++namespace {
++
++constexpr unsigned int kCard = 0;
++constexpr unsigned int kVoiceDevice = 3;  // VoiceMMode1
++constexpr int kMaxAttempts = 3;
++constexpr auto kRetryDelay = std::chrono::seconds(1);
++constexpr char kWakeLock[] = "doha-call-audio";
++
++constexpr char kDownlinkRoute[] = "PRI_MI2S_RX Voice Mixer VoiceMMode1";
++constexpr char kUplinkRoute[] = "VoiceMMode1 Capture Mixer TX_CODEC_DMA_TX_3";
++
++// Speaker gain. The amplifier runs without its protection firmware, so
++// doha-audio-init caps it at analog 10 (10.5 dB) and digital 769 (-6 dB;
++// 817 is 0 dB, 8 steps per dB). A call starts 12 dB below that cap: a
++// full-scale downlink is then about as loud as #155's quiet test tone. The
++// property sets another level for tests, never above the cap.
++constexpr char kAnalogGain[] = "SPK Analog PCM Volume";
++constexpr char kDigitalGain[] = "SPK Digital PCM Volume";
++constexpr int kAnalogCap = 10;
++constexpr int kDigitalCap = 769;
++constexpr int kDigitalCall = 673;
++constexpr char kDigitalCallProperty[] = "vendor.doha.callaudio.spk_volume";
++
++// Digital gain of the microphone's decimator: 84 is 0 dB, 0 is -84 dB.
++constexpr char kMicGain[] = "TX_DEC0 Volume";
++constexpr int kMicGainOn = 84;
++constexpr int kMicGainMuted = 0;
++
++using MixerPtr = std::unique_ptr<struct mixer, decltype(&mixer_close)>;
++
++// Opened for each use: the card is a new one after an ADSP restart.
++MixerPtr openMixer() {
++    MixerPtr mixer(mixer_open(kCard), &mixer_close);
++    if (mixer != nullptr && strstr(mixer_get_name(mixer.get()), "doha") == nullptr) {
++        LOG(ERROR) << "card " << kCard << " is " << mixer_get_name(mixer.get());
++        mixer.reset();
++    }
++    return mixer;
++}
++
++// Sets all values of a control and reads them back.
++bool set(struct mixer* mixer, const char* name, int value) {
++    struct mixer_ctl* ctl = mixer_get_ctl_by_name(mixer, name);
++    const unsigned int count = ctl != nullptr ? mixer_ctl_get_num_values(ctl) : 0;
++    bool ok = count > 0;
++    for (unsigned int i = 0; i < count; i++) {
++        ok = mixer_ctl_set_value(ctl, i, value) == 0 && mixer_ctl_get_value(ctl, i) == value && ok;
++    }
++    if (!ok) LOG(ERROR) << "failed to set '" << name << "' to " << value;
++    return ok;
++}
++
++bool set(struct mixer* mixer, const char* name, const char* value) {
++    struct mixer_ctl* ctl = mixer_get_ctl_by_name(mixer, name);
++    const bool ok = ctl != nullptr && mixer_ctl_set_enum_by_string(ctl, value) == 0;
++    if (!ok) LOG(ERROR) << "failed to set '" << name << "' to " << value;
++    return ok;
++}
++
++bool setMicGain(struct mixer* mixer, bool mute) {
++    return set(mixer, kMicGain, mute ? kMicGainMuted : kMicGainOn);
++}
++
++struct pcm* openVoicePcm(unsigned int direction) {
++    // The only format the front end takes; no data is ever transferred.
++    struct pcm_config config = {};
++    config.channels = 1;
++    config.rate = 8000;
++    config.period_size = 1024;
++    config.period_count = 2;
++    config.format = PCM_FORMAT_S16_LE;
++    struct pcm* pcm = pcm_open(kCard, kVoiceDevice, direction, &config);
++    if (!pcm_is_ready(pcm)) {
++        LOG(ERROR) << "failed to open the voice " << (direction == PCM_IN ? "capture" : "playback")
++                   << ": " << pcm_get_error(pcm);
++        pcm_close(pcm);
++        return nullptr;
++    }
++    return pcm;
++}
++
++}  // namespace
++
++// static
++DohaCallAudio& DohaCallAudio::getInstance() {
++    // Never destroyed, the worker thread uses it.
++    static DohaCallAudio* const gInstance = new DohaCallAudio();
++    return *gInstance;
++}
++
++DohaCallAudio::DohaCallAudio() {
++    std::thread([this] { run(); }).detach();
++}
++
++void DohaCallAudio::setInCall(bool inCall) {
++    std::lock_guard l(mLock);
++    if (mInCall == inCall) return;
++    mInCall = inCall;
++    mGeneration++;
++    mCond.notify_one();
++}
++
++void DohaCallAudio::setMicMute(bool mute) {
++    std::lock_guard l(mLock);
++    if (mMicMute == mute) return;
++    mMicMute = mute;
++    mGeneration++;
++    mCond.notify_one();
++}
++
++void DohaCallAudio::run() {
++    // A previous HAL process may have died during a call.
++    stop();
++
++    bool active = false;
++    bool appliedMute = false;
++    int attempts = 0;
++    std::unique_lock l(mLock);
++    while (true) {
++        const uint32_t generation = mGeneration;
++        const bool inCall = mInCall;
++        const bool micMute = mMicMute;
++        l.unlock();
++
++        bool retry = false;
++        if (!inCall) {
++            if (active) stop();
++            active = false;
++            attempts = 0;
++        } else if (!active && attempts < kMaxAttempts) {
++            active = start(micMute);
++            appliedMute = micMute;
++            if (!active) {
++                stop();
++                retry = ++attempts < kMaxAttempts;
++                LOG(ERROR) << "no call audio, attempt " << attempts << " of " << kMaxAttempts;
++            }
++        } else if (active && micMute != appliedMute) {
++            auto mixer = openMixer();
++            if (mixer != nullptr && setMicGain(mixer.get(), micMute)) {
++                LOG(INFO) << "microphone " << (micMute ? "muted" : "on");
++                appliedMute = micMute;
++            } else if (micMute) {
++                // Better no call audio than an open microphone that shows as muted.
++                LOG(ERROR) << "mute failed, ending the call audio";
++                stop();
++                active = false;
++                attempts = kMaxAttempts;
++            }
++        }
++
++        l.lock();
++        const auto changed = [&] { return mGeneration != generation; };
++        if (retry) {
++            mCond.wait_for(l, kRetryDelay, changed);
++        } else {
++            mCond.wait(l, changed);
++        }
++    }
++}
++
++bool DohaCallAudio::start(bool micMute) {
++    const auto mixer = openMixer();
++    if (mixer == nullptr) {
++        LOG(ERROR) << "no sound card";
++        return false;
++    }
++    struct mixer* const m = mixer.get();
++
++    // The voice route doesn't pass doha-audio-init's gate, so nothing may be
++    // routed to the amplifier before the gain is known to be low.
++    const int volume = ::android::base::GetIntProperty(kDigitalCallProperty, kDigitalCall, 0,
++                                                       kDigitalCap);
++    if (!set(m, kAnalogGain, kAnalogCap) || !set(m, kDigitalGain, volume)) return false;
++
++    // Main microphone: WCD9370 ADC1 over SoundWire to the TX macro's
++    // decimator 0, as in mic-test.sh (#224). Powered only while a capture
++    // runs, so stop() leaves it set.
++    if (!setMicGain(m, micMute) || !set(m, "TX DEC0 MUX", "SWR_MIC") ||
++        !set(m, "TX SMIC MUX0", "SWR_MIC0") || !set(m, "TX_AIF1_CAP Mixer DEC0", 1) ||
++        !set(m, "ADC1 Switch", 1) || !set(m, "ADC1_MIXER Switch", 1) ||
++        !set(m, "ADC1 Volume", 8)) {
++        return false;
++    }
++
++    // Before opening: the front end looks up its back end on open.
++    if (!set(m, kDownlinkRoute, 1) || !set(m, kUplinkRoute, 1)) return false;
++
++    if (acquire_wake_lock(PARTIAL_WAKE_LOCK, kWakeLock) < 0) {
++        LOG(WARNING) << "no wake lock, the call goes silent if the phone suspends";
++    }
++    mPlayback = openVoicePcm(PCM_OUT);
++    if (mPlayback == nullptr) return false;
++    mCapture = openVoicePcm(PCM_IN);
++    if (mCapture == nullptr) return false;
++    // Opening starts the ADSP's voice session, preparing starts the ports.
++    for (struct pcm* pcm : {mPlayback, mCapture}) {
++        if (pcm_prepare(pcm) != 0) {
++            LOG(ERROR) << "failed to prepare the voice PCMs: " << pcm_get_error(pcm);
++            return false;
++        }
++    }
++    LOG(INFO) << "call audio on, speaker gain " << volume << (micMute ? ", microphone muted" : "");
++    return true;
++}
++
++// Also cleans up after a failed start() and after a dead HAL process.
++void DohaCallAudio::stop() {
++    const bool wasOpen = mPlayback != nullptr;
++    if (mCapture != nullptr) pcm_close(mCapture);
++    if (mPlayback != nullptr) pcm_close(mPlayback);
++    mCapture = mPlayback = nullptr;
++    if (const auto mixer = openMixer(); mixer != nullptr) {
++        set(mixer.get(), kDownlinkRoute, 0);
++        set(mixer.get(), kUplinkRoute, 0);
++        setMicGain(mixer.get(), false);
++        set(mixer.get(), kDigitalGain, kDigitalCap);
++    }
++    release_wake_lock(kWakeLock);
++    if (wasOpen) LOG(INFO) << "call audio off";
++}
++
++}  // namespace aidl::android::hardware::audio::core::primary
+diff --git a/audio/aidl/default/primary/DohaCallAudio.h b/audio/aidl/default/primary/DohaCallAudio.h
+new file mode 100644
+index 0000000..91c84c4
+--- /dev/null
++++ b/audio/aidl/default/primary/DohaCallAudio.h
+@@ -0,0 +1,68 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <condition_variable>
++#include <cstdint>
++#include <mutex>
++
++struct pcm;
++
++namespace aidl::android::hardware::audio::core::primary {
++
++/**
++ * Circuit-switched call audio on doha with a mainline kernel (doha_android#268).
++ *
++ * The voice samples never reach the CPU: modem and ADSP exchange them
++ * directly. The kernel's q6voice driver runs the ADSP voice session while
++ * both directions of the PCM "VoiceMMode1" are open; their back ends (speaker
++ * and microphone ports) run once the PCMs are prepared. This class holds the
++ * two PCMs, and sets their mixer routes, while the audio mode is IN_CALL.
++ *
++ * All ALSA work is done on one worker thread, because a refusing ADSP takes
++ * seconds to time out and audioserver aborts on slow HAL calls. The PCMs
++ * belong to this process, so the kernel ends the session if it dies; the next
++ * HAL process then puts the mixer back.
++ */
++class DohaCallAudio {
++  public:
++    static DohaCallAudio& getInstance();
++
++    void setInCall(bool inCall);
++    void setMicMute(bool mute);
++
++  private:
++    DohaCallAudio();
++    [[noreturn]] void run();
++
++    // Worker thread only.
++    bool start(bool micMute);
++    void stop();
++
++    std::mutex mLock;
++    std::condition_variable mCond;
++    // Guarded by mLock. mGeneration counts the requests.
++    bool mInCall = false;
++    bool mMicMute = false;
++    uint32_t mGeneration = 0;
++
++    // Worker thread only.
++    struct pcm* mPlayback = nullptr;
++    struct pcm* mCapture = nullptr;
++};
++
++}  // namespace aidl::android::hardware::audio::core::primary

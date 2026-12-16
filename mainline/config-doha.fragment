@@ -162,6 +162,18 @@ CONFIG_QCOM_APR=y
 CONFIG_SND_SOC_QCOM=y
 CONFIG_SND_SOC_QDSP6=y
 CONFIG_SND_SOC_MOTOROLA_DOHA=y
+# Built-in microphones (#224): WCD9370 on the LPASS TX macro's SoundWire
+# master. The doha card depends on SOUNDWIRE, so without it =y the card
+# itself drops to a module (and out of the images).
+CONFIG_SOUNDWIRE=y
+CONFIG_SOUNDWIRE_QCOM=y
+CONFIG_SND_SOC_WCD937X_SDW=y
+CONFIG_SND_SOC_LPASS_TX_MACRO=y
+CONFIG_SND_SOC_LPASS_RX_MACRO=y
+CONFIG_SND_SOC_LPASS_VA_MACRO=y
+# Voice calls (#266): the ADSP voice services (MVM/CVS/CVP) and the
+# VoiceMMode1 front end that starts a call's audio path.
+CONFIG_SND_SOC_QDSP6_Q6VOICE=y
 
 # Smaller image: only the Qualcomm platform
 CONFIG_ARCH_ACTIONS=n
@@ -251,3 +263,20 @@ CONFIG_VIDEO_QCOM_VENUS=y
 CONFIG_QCOM_MMI_UNIT_INFO=y
 # Awinic AW8695 haptic driver (#234, patches 0073/0074)
 CONFIG_INPUT_AW8695=y
+
+# RPM sleep counters for the idle drain runs (#232): defconfig has the
+# first as a module, which our images don't ship. Both only read.
+# debugfs: qcom_stats/{vmin,vlow}, qcom_rpm_master_stats/<master>
+CONFIG_QCOM_STATS=y
+CONFIG_QCOM_RPM_MASTER_STATS=y
+
+# APSS watchdog: resets a phone that hangs completely (docs/mainline/
+# WATCHDOG.md). Built in because our images ship no modules. It stays off
+# until Android's watchdogd opens it. SYSFS shows the time left. One second
+# before the reset the panic governor puts the hang's backtrace in pstore,
+# if the kernel still takes interrupts.
+CONFIG_QCOM_WDT=y
+CONFIG_WATCHDOG_SYSFS=y
+CONFIG_WATCHDOG_PRETIMEOUT_GOV=y
+CONFIG_WATCHDOG_PRETIMEOUT_GOV_PANIC=y
+CONFIG_WATCHDOG_PRETIMEOUT_DEFAULT_GOV_PANIC=y

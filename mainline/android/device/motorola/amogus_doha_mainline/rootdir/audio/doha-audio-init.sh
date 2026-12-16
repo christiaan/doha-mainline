@@ -25,10 +25,13 @@
 #    that connects MultiMedia2 to primary MI2S RX. That switch is the
 #    gate: without it no stream reaches the amp, so it is turned off
 #    before the caps are (re)written and only turned on at the end.
-# 4. Capture: primary MI2S TX -> MultiMedia1 (the HAL's input). The
-#    built-in mics are not on this port (they are recorded by the
-#    WCD937x, AUDIO.md 2.2), so the "Built-In Mic" records silence until
-#    M8b; tests route the speaker amp's IMON/VMON here instead.
+# 4. Capture: main microphone (WCD9370 ADC1, SoundWire, TX macro
+#    decimator 0) -> TX_CODEC_DMA_TX_3 -> MultiMedia1 (the HAL's input).
+#    Until #224 this was primary MI2S TX, which carries no microphone, so
+#    apps recorded zeros. DAPM powers the path only while something
+#    captures. Same values as a call sets (DohaCallAudio), so neither
+#    changes the other's path; ADC1 volume 8 is also stock's. A call's
+#    mute owns "TX_DEC0 Volume" (driver default 84 = 0 dB): not touched.
 #
 # The card is found by its ALSA id (/proc/asound/Motoroladoha, a link
 # to cardN; ALSA drops the '-' of the name Motorola-doha), not assumed
@@ -54,7 +57,8 @@
 # nothing is written), to test that the route stays off. It is read at
 # every setup (also after an ADSP restart); restart the service to
 # apply it now.
-TINYMIX=/system/bin/tinymix
+# The vendor copy: SELinux lets a vendor service run only vendor tools (#231).
+TINYMIX=/vendor/bin/tinymix
 CARD_ID=Motoroladoha
 ANALOG_CAP=10
 DIGITAL_CAP=769
@@ -120,8 +124,15 @@ setup() {
 		verify "PRI_MI2S_RX Audio Mixer MultiMedia2" Off ||
 			log "ERROR: the speaker route is not off"
 	fi
-	# Capture
-	mix "MultiMedia1 Mixer PRI_MI2S_TX" 1 || fail=1
+	# Capture. q6routing keeps one port per front end: the old one off first.
+	mix "MultiMedia1 Mixer PRI_MI2S_TX" 0 || fail=1
+	mix "TX DEC0 MUX" SWR_MIC || fail=1
+	mix "TX SMIC MUX0" SWR_MIC0 || fail=1
+	mix "TX_AIF1_CAP Mixer DEC0" 1 || fail=1
+	mix "ADC1 Switch" 1 || fail=1
+	mix "ADC1_MIXER Switch" 1 || fail=1
+	mix "ADC1 Volume" 8 || fail=1
+	mix "MultiMedia1 Mixer TX_CODEC_DMA_TX_3" 1 || fail=1
 
 	if [ "$capfail" = 1 ]; then
 		state=capfail

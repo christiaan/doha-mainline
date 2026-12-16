@@ -101,6 +101,9 @@ mix "SPK ASP TX2 Source" VMON
 a1=$(tinymix -D $C -v "ASP1TX1 Input 1" | head -1) a2=$(tinymix -D $C -v "ASP1TX2 Input 1" | head -1)
 mix "ASP1TX1 Input 1" ASP2RX1
 mix "ASP1TX2 Input 1" ASP2RX2
+# doha-audio-init has the microphone on MultiMedia1
+mix "MultiMedia1 Mixer TX_CODEC_DMA_TX_3" 0
+mix "MultiMedia1 Mixer PRI_MI2S_TX" 1
 $T play -n 3 > $D/play2.txt 2>&1 &
 p=$!
 tinycap $D/imon.wav -D $C -d 0 -c 2 -r 48000 -b 16 -p 960 -n 4 -T 4 > $D/tinycap.txt 2>&1
@@ -120,6 +123,8 @@ wait $r; echo "record exit $?"
 wait $p
 mix "ASP1TX1 Input 1" "${a1:-None}"
 mix "ASP1TX2 Input 1" "${a2:-None}"
+mix "MultiMedia1 Mixer PRI_MI2S_TX" 0
+mix "MultiMedia1 Mixer TX_CODEC_DMA_TX_3" 1
 [ -n "$s1" ] && mix "SPK ASP TX1 Source" "$s1"
 [ -n "$s2" ] && mix "SPK ASP TX2 Source" "$s2"
 

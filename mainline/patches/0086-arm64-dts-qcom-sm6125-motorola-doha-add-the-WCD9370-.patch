@@ -1,0 +1,155 @@
+From b05d39fbfee9e8b972e9723dc2411fd7c88844f5 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 20:54:52 +0000
+Subject: [PATCH 086/115] arm64: dts: qcom: sm6125-motorola-doha: add the
+ WCD9370 codec
+
+The two built-in microphones of the Moto G8 Plus go into a WCD9370
+(downstream wcd937x, handset-mic = AMIC1/ADC1, speaker-mic =
+AMIC3/ADC2), which the mainline wcd937x driver handles over SoundWire.
+Describe it with the downstream supplies (L9A rxtx/px, L14A buck),
+reset line (tlmm 120, 16 mA) and 2.8 V mic bias levels, enable the
+LPASS macros and both SoundWire masters, and add the TX and RX slaves.
+The driver needs both slaves (qcom,rx-device and qcom,tx-device are
+required) even though only capture is wired up for now.
+
+The TX port and channel maps follow downstream (tx_swr_ch_map plus
+the trinket master port map: ADC1 on master port 2 ch 1, ADC2/3 on
+port 3), not the qcm6490 values, because the trinket TX master keeps
+port 1 for PCM_OUT1. The mic bias supply is a guess (downstream names
+none): the board's BOB rail, which is always on anyway.
+
+Not yet tested on the phone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 92 +++++++++++++++++++
+ 1 file changed, 92 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 3886b5706..10d842dc9 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -136,6 +136,39 @@ vreg_codec_bob: regulator-codec-bob {
+ 		pinctrl-names = "default";
+ 	};
+ 
++	/*
++	 * WCD9370 audio codec: records the two built-in analog mics (AMIC1
++	 * main, AMIC3 second mic through ADC2 MUX INP3) and the headset mic,
++	 * over SoundWire (TX slave on swr1, RX slave on swr0). Supplies and
++	 * reset line as downstream (L9A rxtx/px, L14A buck, tlmm 120). The
++	 * built-in mics are biased by the CS48L31 (MICBIAS1A/1B), not by the
++	 * WCD; its own bias levels (2.8 V downstream) are for the headset mic.
++	 * vdd-mic-bias: downstream lists no supply, BOB is the guess.
++	 */
++	wcd9370: audio-codec {
++		compatible = "qcom,wcd9370-codec";
++
++		pinctrl-0 = <&wcd_reset_n>;
++		pinctrl-names = "default";
++
++		reset-gpios = <&tlmm 120 GPIO_ACTIVE_LOW>;
++
++		vdd-buck-supply = <&vreg_l14a>;
++		vdd-rxtx-supply = <&vreg_l9a>;
++		vdd-px-supply = <&vreg_l9a>;
++		vdd-mic-bias-supply = <&vreg_codec_bob>;
++
++		qcom,micbias1-microvolt = <2800000>;
++		qcom,micbias2-microvolt = <2800000>;
++		qcom,micbias3-microvolt = <2800000>;
++		qcom,micbias4-microvolt = <2800000>;
++
++		qcom,rx-device = <&wcd937x_rx>;
++		qcom,tx-device = <&wcd937x_tx>;
++
++		#sound-dai-cells = <1>;
++	};
++
+ 	/*
+ 	 * ADSP primary MI2S -> CS48L31 ASP1; CS48L31 ASP2 -> CS35L41
+ 	 * speaker amplifier (codec-to-codec link, the codec drives the
+@@ -377,6 +410,18 @@ vibrator@5a {
+ 	};
+ };
+ 
++&lpass_rx_macro {
++	status = "okay";
++};
++
++&lpass_tx_macro {
++	status = "okay";
++};
++
++&lpass_va_macro {
++	status = "okay";
++};
++
+ &pmi632_gpios {
+ 	haptics_reset_default: haptics-reset-default-state {
+ 		pins = "gpio4";
+@@ -795,6 +840,46 @@ cs48l32: codec@0 {
+ 	};
+ };
+ 
++&swr0 {
++	status = "okay";
++
++	wcd937x_rx: codec@0,4 {
++		compatible = "sdw20217010a00";
++		reg = <0 4>;
++
++		/*
++		 * WCD9370 RX ports 1-5 (HPH, CLSH, COMP, LO, DSD) on SWR
++		 * ports 1-5, as downstream (rx_swr_ch_map).
++		 */
++		qcom,rx-port-mapping = <1 2 3 4 5>;
++
++		/* hph_l, hph_r, clsh, comp_l, comp_r, lo, dsd_r, dsd_l */
++		qcom,rx-channel-mapping = /bits/ 8 <1 2 1 1 2 1 1 2>;
++	};
++};
++
++&swr1 {
++	status = "okay";
++
++	wcd937x_tx: codec@0,3 {
++		compatible = "sdw20217010a00";
++		reg = <0 3>;
++
++		/*
++		 * Downstream tx_swr_ch_map and master port map: WCD TX port
++		 * 1 (ADC1) -> SWR port 2 ch 1, TX port 2 (ADC2/3) -> SWR
++		 * port 3, TX port 3 (DMIC0-3, MBHC) -> 4, TX port 4 -> 5.
++		 */
++		qcom,tx-port-mapping = <2 3 4 5>;
++
++		/*
++		 * adc1, adc2, adc3, dmic0, dmic1, mbhc, dmic2, dmic3, dmic4,
++		 * dmic5, dmic6, dmic7
++		 */
++		qcom,tx-channel-mapping = /bits/ 8 <1 1 2 1 2 3 3 4 1 2 3 4>;
++	};
++};
++
+ &tlmm {
+ 	gpio-reserved-ranges = <0 4>, <22 2>, <28 6>;
+ 
+@@ -833,6 +918,13 @@ amp_spk_reset: amp-spk-reset-state {
+ 		bias-pull-up;
+ 	};
+ 
++	wcd_reset_n: wcd-reset-n-state {
++		pins = "gpio120";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++	};
++
+ 	codec_irq: codec-irq-state {
+ 		pins = "gpio123";
+ 		function = "gpio";
+-- 
+2.53.0
+

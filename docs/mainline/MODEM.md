@@ -299,10 +299,14 @@ firmware (as since M5): don't publish them.
      `/dev/block/by-name/<partlabel>` (modemst1, modemst2, fsc, fsg; fsg
      is tried as `fsg`, then `fsg_<slot>`). Nothing else in rmtfs opens
      a block device.
-  2. `doha-rmtfs-prep` (`modem/doha-rmtfs-prep.sh`) sets the kernel's
-     read-only flag (`blockdev --setro`) on modemst1, modemst2, fsc,
-     fsg_a and fsg_b and checks it with `--getro`; only then does it set
-     `vendor.doha.efs_ro=1`, so if any partition can't be made read-only
+  2. `doha-partition-ro` (`modem/doha-partition-ro.sh`, at
+     `post-fs`) sets the kernel's read-only flag (`blockdev
+     --setro`) on persist, modemst1, modemst2, fsc, fsg_a and fsg_b, and
+     `vendor.doha.ro.<name>=1` for each that took it. init mounts persist
+     and fsg only then: on a writable device even a `ro,noload` ext4
+     mount writes when there are orphan inodes.
+     `doha-rmtfs-prep` checks it with `--getro`; only then does it set
+     `vendor.doha.efs_ro=1`, so if any partition isn't read-only
      rmtfs and the modem stay off. With the flag the block layer refuses
      writes (`EPERM`), should rmtfs ever run without `-r`. The flag
      lasts until the next reboot. It also passes the slot to `-S`
@@ -345,15 +349,15 @@ cause):
 - **persist rfs copy** (`doha-modem-rfs`): the modem asks tqftpserv for
   `/readwrite/` files, which on stock and LineageOS are persist's
   `rfs/msm/mpss/`. `doha-modem-rfs` (run from `doha-modem.rc` before
-  `start vendor.tqftpserv`) copies that directory from the phone's own
+  `start vendor.tqftpserv`, as uid 2903, the files' owner) copies that directory from the phone's own
   persist into tqftpserv's directory, only when it is empty (first boot
   after a wipe). Upstream precedent: linux-msm/tqftpserv #41/#55,
   postmarketOS `moto-modem-rfs-setup`.
 - **FSG image via rmtfs**: `fsg_a`/`fsg_b` are ext4 filesystems holding
   gzipped images `<device>[_dsds]_<radio>.img.gz`; stock's rmt_storage
   serves the gunzipped image as `/boot/modem_fsg`, while rmtfs served the
-  raw ext4. `doha-rmtfs-prep` mounts `fsg_<slot>` at `/mnt/vendor/fsg`,
-  picks the image from `ro.boot.device`, `ro.boot.dualsim` (adds `dsds_`)
+  raw ext4. `doha-modem.rc` mounts `fsg_<slot>` at `/mnt/vendor/fsg`;
+  `doha-rmtfs-prep` picks the image from `ro.boot.device`, `ro.boot.dualsim` (adds `dsds_`)
   and `ro.boot.radio` (lower-cased; `ro.boot.fsg-id` variant first) and
   puts the unpacked image (a RAM copy, ~110 KB) in `/mnt/vendor/rmtfs`
   next to symlinks for `modemst1`, `modemst2`, `fsc`; rmtfs runs
@@ -386,9 +390,14 @@ Safety (persist holds per-device calibration and IDs, EFS the IMEI):
   each checked with `--getro` before use; if one can't be made read-only,
   `vendor.doha.efs_ro` stays unset and rmtfs and the modem stay off. The
   flag lasts until reboot; the block layer refuses writes (EPERM).
-- persist is mounted `ext4 -o ro,noload,nosuid,nodev,noexec` (`noload`:
+- init mounts persist `ext4 ro,noload,nosuid,nodev,noexec` (`noload`:
   no journal replay, which would write) at `/mnt/vendor/persist-ro`
-  (0700), copied with `cp -a`, unmounted. fsg is mounted `ro,noload`.
+  (0700), `doha-modem-rfs` copies, init unmounts. fsg is mounted
+  `ro,noload`. Since #231 only init mounts: the platform's SELinux rules
+  forbid it to vendor services, as they do `CAP_DAC_OVERRIDE`.
+- SELinux (#231): a neverallow in `sepolicy/vendor/doha_modem.te` stops
+  the build if any domain (except `su` on test builds) may write persist
+  or the EFS partitions.
 - rmtfs always runs with `-r`: it reads the EFS partitions into RAM and
   its writes never reach storage.
 - `doha-modem-rfs` logs only the entry count, never names or contents.
@@ -402,3 +411,40 @@ SIM provisioning (#222, qcom-open-daemons `radio-hal-222e`): once the modem
 is online, radio-hal-open activates the USIM application itself through a
 UIM provisioning session (logical channels and PIN lock included), because
 nothing else on mainline does it; without it the modem reports no SIM.
+
+## SIM session of 2026-12-16 (#222, #228, #251, #267, #268)
+
+Image p1216d, test unit, with the owner and a SIM in. Logs:
+`~/doha/mainline/logs/sim-session-2026-12-16/` (`results.txt`). Mobile data
+stayed off throughout. The session script (`sim-session/`) reported its own
+brightness check as FAIL because it read the wrong level; that check was
+redone by hand (see `LCDB.md`). The table is what was seen; the owner's
+ear and eye were the instrument for the call and SMS lines.
+
+| Area | Result | Note |
+|---|---|---|
+| Registration (#222) | **works** | Home LTE about 2 s after the USIM became active; still registered minutes later. The modem reports data-centric usage after Android pushes the overlay value `config_default_cellular_usage_setting=2` (it was voice-centric before). |
+| Outgoing call (#267) | **works** | The other phone rang, the call connected, and it ended here within half a second after the other side hung up. |
+| Incoming call (#267) | **rings** | Rings, stops when the caller hangs up. Not answered. |
+| Network during a call | as expected | Falls back from LTE to UMTS/HSPA for the call and returns to LTE. |
+| Hearing the other side (#268) | **works** | On the loudspeaker. |
+| The other side hearing us (#268) | **failed, twice** | Confirmed in a second call. Cause found afterwards: no microphone bias (`AUDIO.md` section 11). Not retested. |
+| SMS send (#228) | **works** | Sent from the Messaging app, arrived on the owner's phone, marked as sent. |
+| SIM inserted while running (#251) | **works** | No "restart device" dialog; card state error, absent, present; LOADED with the SIM's name about 20 s later. |
+| SIM removed while running (#251) | **works, with a flaw** | No dialog, card absent at once, name cleared, no crash. 13 s later the modem reports card state error code 3 with no applications and Android shows `CARD_IO_ERROR` instead of `ABSENT`. The same happens when the phone starts without a SIM. Code 3 is probably "no ATR received" in libqmi (to check). Proposed: report that combination as absent; downside, a dead SIM would also show as absent. |
+| Network name | **flaw** | `gsm.operator.alpha` has garbage bytes, probably a text-encoding fault in the radio service. The SIM's own name is fine. |
+
+**Not tested yet** (a list, not a failure):
+
+- answering an incoming call, rejecting one, hanging up on this phone;
+- receiving an SMS, and sending to a non-existing number;
+- mobile data (#229), alarm and keys (#256);
+- putting the SIM back after removing it (#251);
+- registration with another SIM (the earlier LTE drop after about 16 s),
+  and after 15 minutes or airplane mode on and off;
+- the far side hearing us, with the 0119, 0120 and 0122 fixes together;
+- the card-state-to-absent fix; the earpiece (calls stay on the loudspeaker
+  unless `vendor.doha.callaudio.earpiece` is true, so the speakerphone
+  button does nothing for now).
+
+Only the test unit (XT2019-1, dual SIM) and one SIM were used.

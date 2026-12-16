@@ -1,0 +1,23 @@
+hal: don't log the attestation IDs (doha_android#231)
+
+The software KeyMint HAL hands the phone's IDs to its TA at each boot and
+logged the whole request at info level, so the serial number was in every
+logcat and bug report. (Both IMEIs in that line are a constant from
+Cuttlefish, in hardware/interfaces/security/keymint/aidl/default/hal/lib.rs,
+but a HAL that fills in real ones would leak those too.) Log only that the
+IDs are sent.
+
+diff --git a/hal/src/lib.rs b/hal/src/lib.rs
+index e87437c..df11982 100644
+--- a/hal/src/lib.rs
++++ b/hal/src/lib.rs
+@@ -356,7 +356,8 @@ pub fn send_attest_ids<T: SerializedChannel>(
+     ids: kmr_wire::AttestationIdInfo,
+ ) -> binder::Result<()> {
+     let req = kmr_wire::SetAttestationIdsRequest { ids };
+-    info!("provision->attestation IDs are {req:?}");
++    // Not the IDs themselves: they hold the serial number and the IMEIs.
++    info!("provision->TA: sending attestation IDs");
+     let _rsp: kmr_wire::SetAttestationIdsResponse = channel_execute(channel, req)?;
+     Ok(())
+ }

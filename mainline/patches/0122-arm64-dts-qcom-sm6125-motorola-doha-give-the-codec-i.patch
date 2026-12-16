@@ -1,0 +1,110 @@
+From e8542523504f9ba9b108e335e8789c8e8cdae6dc Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 16:30:15 +0000
+Subject: [PATCH 122/122] arm64: dts: qcom: sm6125-motorola-doha: give the codec its 32
+ kHz clock
+
+The built-in microphones are dead on mainline: a 1 kHz tone from the
+phone's own speaker reaches the recording at -89 dBFS, and the input is
+quieter than the vendor kernel's. Their bias comes from the CS48L32's
+charge pump CP2. Its data sheet (DS1219F4, 4.12.1) says: "The 32 kHz
+clock must be configured and enabled if CP2 is enabled in its normal
+operating mode."
+
+The driver takes that clock from the MCLK1 pin, but nothing drives the
+pin: the vendor DT muxes PM6125 GPIO5 to func1 for it, we didn't. So add
+the pin state and describe the clock.
+
+The pin state is the same as in the vendor's dtbo entry 0, which every
+retail phone seen uses, whatever its panel or fingerprint sensor. Nothing
+else is on GPIO5 there: volume up is GPIO9 (GPIO5 only on EVT1).
+
+That func1 is the 32 kHz sleep clock isn't documented. It follows from
+the vendor machine driver, which locks the FLL to MCLK1 at 32768 Hz when
+no I2S clock runs, with the clock divider disabled. Not tested on
+hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 37 ++++++++++++++++---
+ 1 file changed, 32 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 4fe99b202..878201812 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -137,6 +137,18 @@ vreg_codec_bob: regulator-codec-bob {
+ 		pinctrl-names = "default";
+ 	};
+ 
++	/*
++	 * MCLK1 of the CS48L32, from PM6125 GPIO5 (codec_mclk below). Not the
++	 * PMIC's 9.6 MHz divider clock, which only EVT1 used: on every other
++	 * board the vendor kernel locks the codec's FLL to this pin at
++	 * 32768 Hz. No clock driver turns it on there, only the pin mux.
++	 */
++	codec_mclk1: clock-codec-mclk1 {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <32768>;
++	};
++
+ 	/*
+ 	 * WCD9370 audio codec: records the two built-in analog mics (AMIC1
+ 	 * main, AMIC3 second mic through ADC2 MUX INP3) and the headset mic,
+@@ -487,6 +499,17 @@ haptics_reset_default: haptics-reset-default-state {
+ };
+ 
+ &pm6125_gpios {
++	/* As the vendor's dtbo entry 0, the one retail phones use */
++	codec_mclk: codec-mclk-state {
++		pins = "gpio5";
++		function = "func1";
++		power-source = <0>;
++		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
++		bias-disable;
++		output-low;
++		input-disable;
++	};
++
+ 	codec_bob_en: codec-bob-en-state {
+ 		pins = "gpio6";
+ 		function = "normal";
+@@ -869,10 +892,10 @@ &spi8 {
+ 
+ 	/*
+ 	 * Cirrus CS48L32 audio DSP: ASP1 to the SoC's primary MI2S, ASP2 to
+-	 * the two CS35L41 amplifiers. No MCLK on retail boards: the stock
+-	 * dtbo's entry 0 disables the PM6125 clock divider (only EVT1 used
+-	 * it), and the FLL runs from ASP1's bit clock. Interrupt on tlmm
+-	 * 123 from DVT2 on (tlmm 97 on EVT boards).
++	 * the two CS35L41 amplifiers. MCLK1 is 32 kHz only on retail
++	 * boards: the stock dtbo's entry 0 disables the PM6125 clock divider
++	 * (only EVT1 used it). The FLL runs from ASP1's bit clock. Interrupt
++	 * on tlmm 123 from DVT2 on (tlmm 97 on EVT boards).
+ 	 */
+ 	cs48l32: codec@0 {
+ 		compatible = "cirrus,cs48l32";
+@@ -882,7 +905,7 @@ cs48l32: codec@0 {
+ 
+ 		reset-gpios = <&tlmm 117 GPIO_ACTIVE_HIGH>;
+ 		interrupts-extended = <&tlmm 123 IRQ_TYPE_LEVEL_LOW>;
+-		pinctrl-0 = <&codec_reset>, <&codec_irq>;
++		pinctrl-0 = <&codec_reset>, <&codec_irq>, <&codec_mclk>;
+ 		pinctrl-names = "default";
+ 
+ 		vdd-a-supply = <&vreg_codec_1p2>;
+@@ -890,6 +913,10 @@ cs48l32: codec@0 {
+ 		vdd-io-supply = <&vreg_l9a>;
+ 		vdd-cp-supply = <&vreg_l9a>;
+ 
++		/* 32 kHz: the charge pump behind the mic bias needs it */
++		clocks = <&codec_mclk1>;
++		clock-names = "mclk1";
++
+ 		cirrus,in-type = <0 0 0 0>;
+ 
+ 		/*
+-- 
+2.53.0
+

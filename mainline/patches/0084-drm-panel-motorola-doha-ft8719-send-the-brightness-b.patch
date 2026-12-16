@@ -1,0 +1,87 @@
+From 06d1fe1dc9fb481a73a6246d0d394005cff25e53 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 08:28:37 +0000
+Subject: [PATCH] drm/panel: motorola-doha-ft8719: send the brightness bytes in
+ the panel's order
+
+The generated driver sends the 12-bit level as a big-endian 16-bit value,
+so full brightness goes out as "51 0f ff". The stock kernel sets
+qcom,bklt-dcs-2bytes-0xff0f-enabled for this panel and sends the upper
+8 bits first, then the lower 4 bits in their own byte: "51 ff 0f". The
+driver generator does not know that Motorola property.
+
+Read in stock's format, our 4095 is 0x0ff = 255, about 6 % of the range,
+and no level can get above that. Brightness reads fit: the second byte
+was always below 0x10 (0x0e01, 0x0e04, 0x0d0e for a level of 4095).
+
+Convert the level before the write, and back after a read. The HX83112A
+panel is not affected: stock uses plain big-endian there
+(qcom,bklt-dcs-2bytes-enabled), as our driver does.
+
+From the stock source and old logs; not yet checked on a phone (#285).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../drm/panel/panel-motorola-doha-ft8719.c    | 25 ++++++++++++++++---
+ 1 file changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c b/drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c
+index 72b4a3b6c..e2ef9a611 100644
+--- a/drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c
++++ b/drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c
+@@ -231,6 +231,21 @@ static const struct drm_panel_funcs doha_ft8719_panel_funcs = {
+ 	.get_modes = doha_ft8719_get_modes,
+ };
+ 
++/*
++ * The FT8719 takes the 12-bit level as its upper 8 bits followed by its lower
++ * 4 bits in a byte of their own, not as a big-endian 16-bit value: 4095 is
++ * "51 ff 0f" (qcom,bklt-dcs-2bytes-0xff0f-enabled in the stock device tree).
++ */
++static u16 doha_ft8719_level_to_dcs(u16 level)
++{
++	return (level >> 4) << 8 | (level & 0xf);
++}
++
++static u16 doha_ft8719_dcs_to_level(u16 dcs)
++{
++	return (dcs >> 8) << 4 | (dcs & 0xf);
++}
++
+ static int doha_ft8719_bl_update_status(struct backlight_device *bl)
+ {
+ 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+@@ -239,6 +254,7 @@ static int doha_ft8719_bl_update_status(struct backlight_device *bl)
+ 
+ 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+ 
++	brightness = doha_ft8719_level_to_dcs(brightness);
+ 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+ 	if (ret < 0)
+ 		return ret;
+@@ -248,8 +264,11 @@ static int doha_ft8719_bl_update_status(struct backlight_device *bl)
+ 	return 0;
+ }
+ 
+-// TODO: Check if /sys/class/backlight/.../actual_brightness actually returns
+-// correct values. If not, remove this function.
++/*
++ * Assumes the panel answers in the format it is written in. The value read is
++ * lower than the one set, probably because of content adaptive dimming, and
++ * some reads seem shifted by one byte: don't rely on a single one.
++ */
+ static int doha_ft8719_bl_get_brightness(struct backlight_device *bl)
+ {
+ 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+@@ -264,7 +283,7 @@ static int doha_ft8719_bl_get_brightness(struct backlight_device *bl)
+ 
+ 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+ 
+-	return brightness;
++	return doha_ft8719_dcs_to_level(brightness);
+ }
+ 
+ static const struct backlight_ops doha_ft8719_bl_ops = {
+-- 
+2.53.0
+

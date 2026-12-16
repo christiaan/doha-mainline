@@ -8,10 +8,12 @@
  * the generic Bluetooth HAL (android.hardware.bluetooth-service.default)
  * would wait for hci0 forever. Motorola's bootloader passes each phone's
  * own address on the command line (androidboot.btmacaddr=, i.e.
- * ro.boot.btmacaddr); this sets it with MGMT_OP_SET_PUBLIC_ADDRESS, as
- * "btmgmt public-addr" or postmarketOS's bootmac do. The kernel then
- * marks hci0 configured and programs the address at every power-on
- * (hci_qca downloads the firmware again each time). Nothing is written to
+ * ro.boot.btmacaddr; the rc file passes it as the argument, because
+ * SELinux keeps that property from vendor services); this sets it with
+ * MGMT_OP_SET_PUBLIC_ADDRESS, as "btmgmt public-addr" or postmarketOS's
+ * bootmac do. The kernel then marks hci0 configured and programs the
+ * address at every power-on (hci_qca downloads the firmware again each
+ * time). Nothing is written to
  * the phone's storage. Same steps as bt_up() in mainline/initramfs/init.c
  * (#152). docs/mainline/BLUETOOTH.md, "BD address" and "Android".
  *
@@ -29,7 +31,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <cutils/properties.h>
 #include <log/log.h>
 
 /* <net/bluetooth/{bluetooth,hci_sock,mgmt}.h> aren't in bionic's UAPI */
@@ -130,8 +131,8 @@ static int first_index(int s, uint16_t op) {
     return best;
 }
 
-int main(void) {
-    char prop[PROPERTY_VALUE_MAX];
+int main(int argc, char** argv) {
+    const char* arg = argc > 1 ? argv[1] : "";
     uint8_t addr[6];
     struct sockaddr_hci sa = {
             .hci_family = AF_BLUETOOTH,
@@ -142,10 +143,9 @@ int main(void) {
     int s, idx, r;
 
     /* The address isn't logged: it identifies the phone. */
-    property_get("ro.boot.btmacaddr", prop, "");
-    if (parse_addr(prop, addr)) {
+    if (parse_addr(arg, addr)) {
         ALOGE("ro.boot.btmacaddr missing or invalid (%zu chars); hci0 stays unconfigured",
-              strlen(prop));
+              strlen(arg));
         return 1;
     }
 

@@ -1,6 +1,7 @@
 # doha-adbwifi (doha_android#220): adb over Wi-Fi wakes the phone.
-# "adb shell setprop persist.doha.adbwifi 1" (as root; persist.doha.* needs
-# a property_contexts entry for shell) arms it, now and after each boot;
+# "adb shell setprop persist.vendor.doha.adbwifi 1" (as root) arms it, now
+# and after each boot. persist.vendor.*: a vendor rc may not read other
+# persist.* names once SELinux enforces (#231).
 # "... 0" disarms it. Runs in the permissive su domain like doha_timeout
 # until it has its own sepolicy (nl80211 for iw, /sys/power/wake_lock,
 # /proc/net/tcp*, /dev/kmsg).
@@ -15,9 +16,9 @@ service doha_adbwifi_off /system/bin/sh /vendor/bin/doha-adbwifi.sh off
     disabled
     seclabel u:r:su:s0
 
-on property:persist.doha.adbwifi=1
+on property:persist.vendor.doha.adbwifi=1
     start doha_adbwifi
 
-on property:persist.doha.adbwifi=0
+on property:persist.vendor.doha.adbwifi=0
     stop doha_adbwifi
     start doha_adbwifi_off

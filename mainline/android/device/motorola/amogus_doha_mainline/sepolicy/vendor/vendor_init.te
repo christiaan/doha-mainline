@@ -1,0 +1,7 @@
+# init drops a trigger whose property the rc file's domain can't read: the
+# modem services and the USB modes start on these.
+get_prop(vendor_init, vendor_doha_modem_prop)
+get_prop(vendor_init, vendor_doha_ro_prop)
+get_prop(vendor_init, vendor_usb_config_prop)
+# PRODUCT_VENDOR_PROPERTIES: vendor.minigbm.debug
+set_prop(vendor_init, vendor_graphics_prop)

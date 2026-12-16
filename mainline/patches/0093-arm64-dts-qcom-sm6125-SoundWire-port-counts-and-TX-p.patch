@@ -1,0 +1,131 @@
+From ecc85259e82d50d19234daca375fb8588c0bf793 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 21:40:24 +0000
+Subject: [PATCH 093/115] arm64: dts: qcom: sm6125: SoundWire port counts and
+ TX port params as the hardware
+
+Both LPASS SoundWire masters logged "din/dout-ports mismatch with
+controller" on the first mic boots: SWRM_COMP_PARAMS reports 6 data-out
++ 1 data-in ports on the RX master and 1 + 6 on the TX master, while the
+DT (copied from sm8250) declared 5 + 0 and 0 + 5. Declare the real
+counts and give the extra ports placeholder parameters.
+
+The TX port parameters were sm8250's: sample interval 2 on ports 2/3
+and ports 3/5 on data lane 1. That matches downstream's "perf" table,
+which trinket's WCD937x never used (its tx_swr_ch_map has ch_rate 0,
+so swr-mstr-ctrl always picked tx_frame_params_superset: interval 4,
+offsets 1/2/1/0, all ports on lane 0). With lane 1 the second built-in
+mic (WCD ADC2, master port 3) can't arrive at all, and the wrong
+interval is a suspect for the main mic's very low level (-71.5 dBFS).
+
+With one data-out port, the TX master's DAI 0 becomes a playback DAI,
+so the WCD capture link moves to swr1 DAI 1 (port selection comes from
+the slave's port map, not the DAI).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    |  3 +-
+ arch/arm64/boot/dts/qcom/sm6125.dtsi          | 65 ++++++++++++-------
+ 2 files changed, 42 insertions(+), 26 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 04d9a20bb..6f3f0fcb6 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -258,8 +258,9 @@ platform {
+ 				sound-dai = <&q6routing>;
+ 			};
+ 
++			/* swr1 DAI 0 is the master's one data-out port; 1 is the first data-in */
+ 			codec {
+-				sound-dai = <&wcd9370 1>, <&swr1 0>, <&lpass_tx_macro 0>;
++				sound-dai = <&wcd9370 1>, <&swr1 1>, <&lpass_tx_macro 0>;
+ 			};
+ 		};
+ 
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 08d5ce8a0..0addecd75 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -2433,18 +2433,23 @@ swr0: soundwire@a450000 {
+ 			clock-names = "iface";
+ 			label = "RX";
+ 
+-			qcom,din-ports = <0>;
+-			qcom,dout-ports = <5>;
+-
+-			qcom,ports-sinterval-low =	/bits/ 8 <0x03 0x1f 0x1f 0x07 0x00>;
+-			qcom,ports-offset1 =		/bits/ 8 <0x00 0x00 0x0b 0x01 0x00>;
+-			qcom,ports-offset2 =		/bits/ 8 <0x00 0x00 0x0b 0x00 0x00>;
+-			qcom,ports-hstart =		/bits/ 8 <0xff 0x03 0xff 0xff 0xff>;
+-			qcom,ports-hstop =		/bits/ 8 <0xff 0x06 0xff 0xff 0xff>;
+-			qcom,ports-word-length =	/bits/ 8 <0x01 0x07 0x04 0xff 0xff>;
+-			qcom,ports-block-pack-mode =	/bits/ 8 <0xff 0x00 0x01 0xff 0xff>;
+-			qcom,ports-lane-control =	/bits/ 8 <0x01 0x00 0x00 0x00 0x00>;
+-			qcom,ports-block-group-count =	/bits/ 8 <0xff 0xff 0xff 0xff 0x00>;
++			/*
++			 * The controller reports 6 data-out + 1 data-in ports
++			 * (SWRM_COMP_PARAMS). Ports 1-5 (HPH, CLSH, COMP, LO,
++			 * DSD) as downstream's rx_frame_params; 6 and 7 unused.
++			 */
++			qcom,din-ports = <1>;
++			qcom,dout-ports = <6>;
++
++			qcom,ports-sinterval-low =	/bits/ 8 <0x03 0x1f 0x1f 0x07 0x00 0xff 0xff>;
++			qcom,ports-offset1 =		/bits/ 8 <0x00 0x00 0x0b 0x01 0x00 0xff 0xff>;
++			qcom,ports-offset2 =		/bits/ 8 <0x00 0x00 0x0b 0x00 0x00 0xff 0xff>;
++			qcom,ports-hstart =		/bits/ 8 <0xff 0x03 0xff 0xff 0xff 0xff 0xff>;
++			qcom,ports-hstop =		/bits/ 8 <0xff 0x06 0xff 0xff 0xff 0xff 0xff>;
++			qcom,ports-word-length =	/bits/ 8 <0x01 0x07 0x04 0xff 0xff 0xff 0xff>;
++			qcom,ports-block-pack-mode =	/bits/ 8 <0xff 0x00 0x01 0xff 0xff 0xff 0xff>;
++			qcom,ports-lane-control =	/bits/ 8 <0x01 0x00 0x00 0x00 0x00 0xff 0xff>;
++			qcom,ports-block-group-count =	/bits/ 8 <0xff 0xff 0xff 0xff 0x00 0xff 0xff>;
+ 
+ 			#sound-dai-cells = <1>;
+ 			#address-cells = <2>;
+@@ -2480,19 +2485,29 @@ swr1: soundwire@a470000 {
+ 			clock-names = "iface";
+ 			label = "TX";
+ 
+-			/* port 1 PCM_OUT1 (unused), 2 ADC1/2, 3 ADC3/4, 4-5 DMIC */
+-			qcom,din-ports = <5>;
+-			qcom,dout-ports = <0>;
+-
+-			qcom,ports-sinterval-low =	/bits/ 8 <0xff 0x01 0x01 0x03 0x03>;
+-			qcom,ports-offset1 =		/bits/ 8 <0xff 0x01 0x00 0x02 0x00>;
+-			qcom,ports-offset2 =		/bits/ 8 <0xff 0x00 0x00 0x00 0x00>;
+-			qcom,ports-block-pack-mode =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff>;
+-			qcom,ports-hstart =		/bits/ 8 <0xff 0xff 0xff 0xff 0xff>;
+-			qcom,ports-hstop =		/bits/ 8 <0xff 0xff 0xff 0xff 0xff>;
+-			qcom,ports-word-length =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff>;
+-			qcom,ports-block-group-count =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff>;
+-			qcom,ports-lane-control =	/bits/ 8 <0xff 0x00 0x01 0x00 0x01>;
++			/*
++			 * The controller reports 1 data-out + 6 data-in ports
++			 * (SWRM_COMP_PARAMS): port 1 PCM_OUT1 (master to WCD,
++			 * unused), 2 ADC1/2, 3 ADC3/4, 4-5 DMIC, 6-7 unused.
++			 * Ports 2-5 as downstream trinket's
++			 * tx_frame_params_superset (the non-"perf" table its
++			 * WCD937x always used): sample interval 4, all on data
++			 * lane 0. sm8250's values (interval 2, ports 3/5 on
++			 * lane 1) put the WCD's ADC2/3 port on a lane it
++			 * doesn't drive.
++			 */
++			qcom,din-ports = <6>;
++			qcom,dout-ports = <1>;
++
++			qcom,ports-sinterval-low =	/bits/ 8 <0xff 0x03 0x03 0x03 0x03 0xff 0xff>;
++			qcom,ports-offset1 =		/bits/ 8 <0xff 0x01 0x02 0x01 0x00 0xff 0xff>;
++			qcom,ports-offset2 =		/bits/ 8 <0xff 0x00 0x00 0x00 0x00 0xff 0xff>;
++			qcom,ports-block-pack-mode =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0xff 0xff>;
++			qcom,ports-hstart =		/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0xff 0xff>;
++			qcom,ports-hstop =		/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0xff 0xff>;
++			qcom,ports-word-length =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0xff 0xff>;
++			qcom,ports-block-group-count =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0xff 0xff>;
++			qcom,ports-lane-control =	/bits/ 8 <0xff 0x00 0x00 0x00 0x00 0xff 0xff>;
+ 
+ 			#sound-dai-cells = <1>;
+ 			#address-cells = <2>;
+-- 
+2.53.0
+

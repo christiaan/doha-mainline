@@ -1,0 +1,25 @@
+# doha-audio-init (#189): starts the ADSP and sets the sound card's mixer,
+# again whenever the card is registered anew.
+type doha_audio_init, domain;
+type doha_audio_init_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_audio_init)
+
+allow doha_audio_init vendor_toolbox_exec:file rx_file_perms;
+allow doha_audio_init vendor_tinymix_exec:file rx_file_perms;
+# stdio_to_kmsg
+allow doha_audio_init kmsg_debug_device:chr_file { w_file_perms getattr ioctl };
+
+# the scripts read every remoteproc's name, and change the ADSP only
+allow doha_audio_init sysfs_remoteproc:dir r_dir_perms;
+allow doha_audio_init sysfs_remoteproc:lnk_file r_file_perms;
+allow doha_audio_init sysfs_remoteproc:file r_file_perms;
+allow doha_audio_init sysfs_remoteproc_adsp:dir r_dir_perms;
+allow doha_audio_init sysfs_remoteproc_adsp:lnk_file r_file_perms;
+allow doha_audio_init sysfs_remoteproc_adsp:file rw_file_perms;
+
+# /proc/asound/<card id> -> cardN, and the card's control node
+allow doha_audio_init proc_asound:dir r_dir_perms;
+allow doha_audio_init audio_device:dir r_dir_perms;
+allow doha_audio_init audio_device:chr_file rw_file_perms;
+
+set_prop(doha_audio_init, vendor_doha_audio_prop)

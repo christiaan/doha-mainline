@@ -1,0 +1,241 @@
+From e2f7fd2ef52c4bb18a2a8ac56464a6b7cbd3125d Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 15 Dec 2026 10:25:21 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125: add CPU idle states and CPU/cluster
+ power domains
+
+Mainline sm6125 only ever entered WFI: the cpu nodes had no idle states
+and psci had no power domains, so an idle core kept its rail up. Downstream
+trinket-pm.dtsi has per-CPU power collapse and per-cluster GDHS and
+power-collapse levels; their latency/residency numbers equal the SM6115
+ones (same TZ lpm tables), so copy sm6115.dtsi's idle and domain-idle
+states and its cpu_pd0-7 / cluster_0_pd / cluster_1_pd PSCI domains.
+
+The cluster suspend params are NOT sm6115's (0x40000022/0x40000042 GDHS,
+0x41000044 PC): with those TZ refused nearly every cluster-state
+CPU_SUSPEND on doha. In this kernel the domain state replaces the CPU
+state (no OR), so the DT value is the whole power_state. Downstream
+trinket lpm-levels builds it as is_reset<<30 | affinity<<24 |
+cluster_mode<<4 | cpu_mode, with affinity 1 for every non-default cluster
+level and cpu PC mode 3: GDHS = 0x41000023, PC = 0x41000043, both
+clusters. Use exactly those. Verified on doha (#232): states entered.
+
+The system-level (XO shutdown / VDD-min) state is not modelled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 135 +++++++++++++++++++++++++++
+ 1 file changed, 135 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 37e8ba28b..af7b4a2c0 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -51,6 +51,8 @@ cpu0: cpu@0 {
+ 			reg = <0x0 0x0>;
+ 			clocks = <&cpufreq_hw 0>;
+ 			enable-method = "psci";
++			power-domains = <&cpu_pd0>;
++			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1024>;
+ 			next-level-cache = <&l2_0>;
+ 			qcom,freq-domain = <&cpufreq_hw 0>;
+@@ -68,6 +70,8 @@ cpu1: cpu@1 {
+ 			reg = <0x0 0x1>;
+ 			clocks = <&cpufreq_hw 0>;
+ 			enable-method = "psci";
++			power-domains = <&cpu_pd1>;
++			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1024>;
+ 			next-level-cache = <&l2_0>;
+ 			qcom,freq-domain = <&cpufreq_hw 0>;
+@@ -80,6 +84,8 @@ cpu2: cpu@2 {
+ 			reg = <0x0 0x2>;
+ 			clocks = <&cpufreq_hw 0>;
+ 			enable-method = "psci";
++			power-domains = <&cpu_pd2>;
++			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1024>;
+ 			next-level-cache = <&l2_0>;
+ 			qcom,freq-domain = <&cpufreq_hw 0>;
+@@ -92,6 +98,8 @@ cpu3: cpu@3 {
+ 			reg = <0x0 0x3>;
+ 			clocks = <&cpufreq_hw 0>;
+ 			enable-method = "psci";
++			power-domains = <&cpu_pd3>;
++			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1024>;
+ 			next-level-cache = <&l2_0>;
+ 			qcom,freq-domain = <&cpufreq_hw 0>;
+@@ -104,6 +112,8 @@ cpu4: cpu@100 {
+ 			reg = <0x0 0x100>;
+ 			clocks = <&cpufreq_hw 1>;
+ 			enable-method = "psci";
++			power-domains = <&cpu_pd4>;
++			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1638>;
+ 			next-level-cache = <&l2_1>;
+ 			qcom,freq-domain = <&cpufreq_hw 1>;
+@@ -121,6 +131,8 @@ cpu5: cpu@101 {
+ 			reg = <0x0 0x101>;
+ 			clocks = <&cpufreq_hw 1>;
+ 			enable-method = "psci";
++			power-domains = <&cpu_pd5>;
++			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1638>;
+ 			next-level-cache = <&l2_1>;
+ 			qcom,freq-domain = <&cpufreq_hw 1>;
+@@ -133,6 +145,8 @@ cpu6: cpu@102 {
+ 			reg = <0x0 0x102>;
+ 			clocks = <&cpufreq_hw 1>;
+ 			enable-method = "psci";
++			power-domains = <&cpu_pd6>;
++			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1638>;
+ 			next-level-cache = <&l2_1>;
+ 			qcom,freq-domain = <&cpufreq_hw 1>;
+@@ -145,6 +159,8 @@ cpu7: cpu@103 {
+ 			reg = <0x0 0x103>;
+ 			clocks = <&cpufreq_hw 1>;
+ 			enable-method = "psci";
++			power-domains = <&cpu_pd7>;
++			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1638>;
+ 			next-level-cache = <&l2_1>;
+ 			qcom,freq-domain = <&cpufreq_hw 1>;
+@@ -188,6 +204,67 @@ core3 {
+ 				};
+ 			};
+ 		};
++		idle-states {
++			entry-method = "psci";
++
++			little_cpu_sleep_0: cpu-sleep-0-0 {
++				compatible = "arm,idle-state";
++				idle-state-name = "silver-rail-power-collapse";
++				arm,psci-suspend-param = <0x40000003>;
++				entry-latency-us = <290>;
++				exit-latency-us = <376>;
++				min-residency-us = <1182>;
++				local-timer-stop;
++			};
++
++			big_cpu_sleep_0: cpu-sleep-1-0 {
++				compatible = "arm,idle-state";
++				idle-state-name = "gold-rail-power-collapse";
++				arm,psci-suspend-param = <0x40000003>;
++				entry-latency-us = <297>;
++				exit-latency-us = <324>;
++				min-residency-us = <1110>;
++				local-timer-stop;
++			};
++		};
++
++		domain-idle-states {
++			cluster_0_sleep_0: cluster-sleep-0-0 {
++				/* GDHS */
++				compatible = "domain-idle-state";
++				arm,psci-suspend-param = <0x41000023>;
++				entry-latency-us = <360>;
++				exit-latency-us = <421>;
++				min-residency-us = <782>;
++			};
++
++			cluster_0_sleep_1: cluster-sleep-0-1 {
++				/* Power Collapse */
++				compatible = "domain-idle-state";
++				arm,psci-suspend-param = <0x41000043>;
++				entry-latency-us = <800>;
++				exit-latency-us = <2118>;
++				min-residency-us = <7376>;
++			};
++
++			cluster_1_sleep_0: cluster-sleep-1-0 {
++				/* GDHS */
++				compatible = "domain-idle-state";
++				arm,psci-suspend-param = <0x41000023>;
++				entry-latency-us = <314>;
++				exit-latency-us = <345>;
++				min-residency-us = <660>;
++			};
++
++			cluster_1_sleep_1: cluster-sleep-1-1 {
++				/* Power Collapse */
++				compatible = "domain-idle-state";
++				arm,psci-suspend-param = <0x41000043>;
++				entry-latency-us = <640>;
++				exit-latency-us = <1654>;
++				min-residency-us = <8094>;
++			};
++		};
+ 	};
+ 
+ 	firmware {
+@@ -211,6 +288,64 @@ pmu {
+ 	psci {
+ 		compatible = "arm,psci-1.0";
+ 		method = "smc";
++
++		cpu_pd0: power-domain-cpu0 {
++			#power-domain-cells = <0>;
++			power-domains = <&cluster_0_pd>;
++			domain-idle-states = <&little_cpu_sleep_0>;
++		};
++
++		cpu_pd1: power-domain-cpu1 {
++			#power-domain-cells = <0>;
++			power-domains = <&cluster_0_pd>;
++			domain-idle-states = <&little_cpu_sleep_0>;
++		};
++
++		cpu_pd2: power-domain-cpu2 {
++			#power-domain-cells = <0>;
++			power-domains = <&cluster_0_pd>;
++			domain-idle-states = <&little_cpu_sleep_0>;
++		};
++
++		cpu_pd3: power-domain-cpu3 {
++			#power-domain-cells = <0>;
++			power-domains = <&cluster_0_pd>;
++			domain-idle-states = <&little_cpu_sleep_0>;
++		};
++
++		cpu_pd4: power-domain-cpu4 {
++			#power-domain-cells = <0>;
++			power-domains = <&cluster_1_pd>;
++			domain-idle-states = <&big_cpu_sleep_0>;
++		};
++
++		cpu_pd5: power-domain-cpu5 {
++			#power-domain-cells = <0>;
++			power-domains = <&cluster_1_pd>;
++			domain-idle-states = <&big_cpu_sleep_0>;
++		};
++
++		cpu_pd6: power-domain-cpu6 {
++			#power-domain-cells = <0>;
++			power-domains = <&cluster_1_pd>;
++			domain-idle-states = <&big_cpu_sleep_0>;
++		};
++
++		cpu_pd7: power-domain-cpu7 {
++			#power-domain-cells = <0>;
++			power-domains = <&cluster_1_pd>;
++			domain-idle-states = <&big_cpu_sleep_0>;
++		};
++
++		cluster_0_pd: power-domain-cpu-cluster0 {
++			#power-domain-cells = <0>;
++			domain-idle-states = <&cluster_0_sleep_0>, <&cluster_0_sleep_1>;
++		};
++
++		cluster_1_pd: power-domain-cpu-cluster1 {
++			#power-domain-cells = <0>;
++			domain-idle-states = <&cluster_1_sleep_0>, <&cluster_1_sleep_1>;
++		};
+ 	};
+ 
+ 	rpm: remoteproc {
+-- 
+2.53.0
+

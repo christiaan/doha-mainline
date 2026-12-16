@@ -1,0 +1,7 @@
+# An app's MediaCodec sends the codec its input buffers through a buffer
+# pool that the app owns, and the pool's message queues are memfds the app
+# made. The codec must map them, or every queued buffer fails (error 14).
+# The platform has the same rule for its software codecs (mediaswcodec.te);
+# system services get theirs from hal_client_domain(). Not for isolated
+# apps: their file descriptors are not for codecs (technical_debt.cil).
+allow mediacodec { appdomain -isolated_app }:memfd_file { getattr map read write };

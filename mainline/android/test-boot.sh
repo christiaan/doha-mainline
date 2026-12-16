@@ -499,11 +499,10 @@ do_audioinit() {
 
 # Restart the running mainline image, keeping /data (#252). `adb reboot`
 # lands on slot A (LineageOS), which hangs on the mainline /data. So: adb
-# `reboot bootloader`, `fastboot set_active b`, `fastboot reboot`. Slot B
-# sometimes doesn't boot after that (stays in fastboot for 60 s, seen
-# 2026-12-14; cause unexplained, maybe the bootloader's retry/unbootable
-# state for B: to investigate), so then fall back to a RAM boot of
-# <imagedir>/boot.img. Never erases userdata.
+# `reboot bootloader`, then a RAM boot of <imagedir>/boot.img, as `run` does.
+# Don't `set_active b`: boot_b holds an old LineageOS boot image that doesn't
+# fit mainline's system_b, so slot B always lands in fastboot, and with B
+# active the bring-up timer no longer reaches LineageOS. Never erases userdata.
 do_restart() {
 	local dir=$1
 	[ -f "$dir/boot.img" ] || die "no boot.img in $dir"
@@ -511,19 +510,8 @@ do_restart() {
 	adb -s $S reboot bootloader
 	timeout 90 bash -c "until fastboot devices | grep -q $S; do sleep 1; done" ||
 		die "no fastboot after reboot bootloader"
-	fastboot -s $S set_active b > /dev/null 2>&1 || die "set_active b failed"
-	fastboot -s $S reboot > /dev/null 2>&1
-	# A normal mainline boot takes 70-90 s to adb; only fall back when the
-	# phone is still sitting in fastboot (seen 2026-12-14), else keep waiting.
-	if ! wait_adb 120; then
-		if fastboot devices | grep -q $S; then
-			echo "slot B didn't boot in 120 s, falling back to fastboot boot"
-			fastboot -s $S boot "$dir/boot.img" > /dev/null 2>&1 || die "fastboot boot failed"
-			wait_adb 300 || die "mainline didn't come up after fastboot boot"
-		else
-			wait_adb 120 || die "phone is neither in adb nor in fastboot"
-		fi
-	fi
+	fastboot -s $S boot "$dir/boot.img" > /dev/null 2>&1 || die "fastboot boot failed"
+	wait_adb 300 || die "mainline didn't come up after fastboot boot"
 	is_mainline || die "adb is up but it isn't the mainline product"
 	echo "mainline restarted"
 }

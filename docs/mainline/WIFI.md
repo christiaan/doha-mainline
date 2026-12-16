@@ -252,10 +252,8 @@ Not done (owner checks and follow-ups):
 - Hotspot (hostapd is installed, AP mode untested), Wi-Fi Direct and
   Passpoint (features not declared), suspend with Wi-Fi on (the
   product still holds a wake lock), SELinux (permissive).
-- SELinux: the HAL now starts through a vendor shell script
-  (`doha-wifi-hal`), which needs its own labels and an exec rule into
-  `hal_wifi_default` once SELinux enforces (avc `execute_no_trans`
-  lines now, permissive).
+- SELinux: policy written in #231 (ANDROID-USERSPACE.md section 24), not
+  tested enforcing.
 
 Owner check (connect): on the phone, Settings > Network & internet >
 Internet, pick a network and type its password on the phone (never
@@ -291,10 +289,11 @@ fast pages load, not the network name.
   phone whose modem came up later than the framework's boot-time
   enable, Wi-Fi would fail until toggled. `rootdir/wifi/doha-wifi.rc`
   (`/vendor/etc/init/doha-wifi.rc`, parsed after the HAL's own rc in the
-  same directory) redefines `vendor.wifi_hal_legacy` with `override`
-  to run `doha-wifi-hal`, which waits up to 90 s for
-  `/sys/class/net/wlan0`, logs one line to the kernel log and `exec`s
-  the HAL. Meanwhile the framework waits for `IWifi`. Without
+  same directory) redefines `vendor.wifi_hal_legacy` with `override`,
+  `disabled`, and starts it when `doha-wifi-hal` is done: that waits up
+  to 90 s for `/sys/class/net/wlan0` and logs one line to the kernel log.
+  (Until #231 the script `exec`ed the HAL; the platform's SELinux rules
+  let only init start one.) Meanwhile the framework waits for `IWifi`. Without
   `wlan0` after 90 s (no modem) the HAL starts anyway.
 - **wpa_supplicant** and **hostapd** from `external/wpa_supplicant_8`
   (`/vendor/bin/hw`, started on demand through their AIDL `interface`
@@ -529,8 +528,8 @@ kernel patches 0075-0077 and the vendor helper `doha-adbwifi.sh` / `.rc`
 
 ### Enable
 
-As root: `setprop persist.doha.adbwifi 1` (kept across boots) and
-`adb tcpip 5555` (adbd must listen on 5555). `setprop persist.doha.adbwifi 0`
+As root: `setprop persist.vendor.doha.adbwifi 1` (kept across boots) and
+`adb tcpip 5555` (adbd must listen on 5555). `setprop persist.vendor.doha.adbwifi 0`
 disarms: init stops the helper and runs `doha-adbwifi.sh off`. The helper
 only runs when the property is 1. It runs in the permissive `su` domain,
 like `doha_timeout`, until it gets its own sepolicy.

@@ -43,4 +43,23 @@
          version > 202404, ours is 202604). -->
     <bool name="config_enableUdcSysfsUsbStateUpdate">true</bool>
 
+    <!-- Doze without a motion sensor (#256). DeviceIdleController only
+         schedules its idle alarms if a motion sensor is found (default
+         TYPE_SIGNIFICANT_MOTION, DeviceIdleController.getMotionSensor), and
+         the doha sensors HAL is not known to offer one; without it natural
+         Doze never starts (scheduleAlarmLocked returns early). With false,
+         mMotionSensor stays null and the INACTIVE state counts the device as
+         not moving at once (mNotMoving = true), so Doze follows screen off,
+         unplugged and the usual timers only. The cost: no motion-based exit
+         from Doze (screen on, charger and alarms still end it). Lineage's
+         common overlay sets config_enableAutoPowerModes=true already. -->
+    <bool name="config_autoPowerModeUseMotionSensor">false</bool>
+
+    <!-- Data-centric (2) instead of AOSP's voice-centric (1): there is no
+         IMS here, and a voice-centric phone without IMS voice may switch
+         LTE off, probably why the SIM lost LTE after 16 s (#222). The
+         radio service sets data-centric at attach, but the framework then
+         pushes this value, so both must agree. This does not turn on
+         mobile data. -->
+    <integer name="config_default_cellular_usage_setting">2</integer>
 </resources>

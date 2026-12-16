@@ -12,28 +12,50 @@ are replaced by `<test-unit>` (XT2019-1, Tianma FT8719 panel with FocalTech
 touch, FPC fingerprint) and `<himax-unit>` (Dongshan HX83112A panel with Himax
 touch).
 
-## Where things stand (2026-12-15)
+## Where things stand (2026-12-16)
 
-Reached, on the Tianma/FocalTech unit:
+This snapshot goes with our image p1219c. Reached, on the Tianma/FocalTech
+unit:
 
-- Kernel: mainline with 81 of our patches (`mainline/patches/`): SM6125
+- Kernel: mainline with 124 patches (`mainline/patches/`): SM6125
   interconnect, DSI panels, SPI touch (FocalTech and Himax), PMI632 charger,
-  remoteprocs (ADSP, CDSP, modem), Wi-Fi fixes, and more.
+  remoteprocs (ADSP, CDSP, modem), Wi-Fi fixes, CPU idle states, microphones,
+  call audio (the q6voice series by its upstream authors), and more.
 - Android boots to the home screen: SurfaceFlinger on drm_hwcomposer, Mesa
   freedreno on the Adreno 610, touch and keys, Bluetooth, Wi-Fi, the modem,
   speaker playback, USB adb/MTP, and the sensors over the ADSP (accelerometer,
   light, proximity, ...).
+- With a SIM: LTE registration, outgoing calls with sound on the loudspeaker,
+  incoming calls ring, sending an SMS (`MODEM.md`).
+
+In the tree, but not or only partly tested on the phone (the docs say which):
+the far side hearing you in a call, answering and rejecting calls, receiving
+SMS, mobile data (off by default), hotspot, hardware H.264 decode, the
+SELinux policy (the image still boots permissive), the hardware watchdog.
+
+**Know before you use it:**
+
+- **Emergency calls aren't implemented.** Never rely on this as a phone.
+- Test images have a debug hook: `setprop debug.doha.return 1` from any adb
+  shell **erases userdata** and reboots to the other slot.
+- Recordings can go silent when the second microphone (ADC2) is switched off
+  while the first one (ADC1) stays on. A fix exists but isn't in this
+  snapshot.
+- The hum measurements in `AUDIO.md` (runs 8-25) were made while the
+  microphones had no bias voltage; read the correction at the top of that
+  doc first.
 
 Open (rough order of the work):
 
-- Calls (voice audio on the ADSP, QMI Voice), SMS, mobile data
-- Microphones, earpiece, headset jack (WCD937x)
+- Earpiece and headset jack (WCD937x), VoLTE/IMS
 - Battery fuel gauge (PMI632 QG), thermal, suspend and battery drain
-- GNSS, NFC, haptics (AW8695), notification LED, camera flash
+- GNSS and haptics (open HALs are in the tree; the docs here record no
+  working result on the phone yet)
+- NFC, notification LED, camera flash
 - Fingerprint and hardware KeyMint (needs the TrustZone path)
-- Camera and video codecs (later)
+- Camera (later)
 - **HX83112A (Himax) panel and touch: written, but never tested on Android**,
-  because our only Himax phone is someone's daily phone
+  because our only Himax phone is a borrowed daily-use phone
 - SELinux enforcing, packaging/OTA
 
 Start with:
@@ -77,8 +99,7 @@ Useful without touching the phone:
 - read the patches in `mainline/patches/` against upstream Linux and point
   out bugs or upstream work we missed
 - the open items above: find existing upstream or postmarketOS work for
-  SM6125/SM6115 (voice on q6voice, PMI632 QG gauge, WCD937x on SM6125, AW8695
-  haptics, NQ-NCI NFC)
+  SM6125/SM6115 (PMI632 QG gauge, WCD937x headset jack, NQ-NCI NFC)
 
 ### 3. Test on the phone
 

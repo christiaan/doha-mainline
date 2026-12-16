@@ -199,6 +199,30 @@ Next: drop the DEBUG commit, put `d777862df` in the series, then the
 suspend drain measurement (USB unplugged) and rpm-stats (the qcom_stats
 debugfs files printed nothing in this run).
 
+**Product image p232a (2026-12-15, <test-unit>).** Product-1215 plus
+patch 0083 (idle states, CPU/cluster domains, downstream cluster params),
+image `~/doha/mainline/android/p232a-adbkey`, logs
+`~/doha/mainline/logs/p232a/` (first boot, pstore only) and
+`p232a-2/` (smoke). The first boot's USB failure (host port 1-2, error
+-71, also with LineageOS) was the host port, not 0083: on the new port
+(bus 1 port 3) the phone enumerated, adb was up 88 s after the boot
+command, and the host port log shows no -71 for the whole run. pstore of
+the first boot showed boot_completed at 117 s and the bring-up timer
+return at 1517 s.
+- Idle: all 8 CPUs enter their cpu-sleep state (state1), cluster0/1
+  genpds enter S0 (GDHS) and S1 (PC). After a 5 min screen-off (uptime
+  ~441 s, USB connected, adb still answering): cluster0 S0 14944 /
+  S1 13486 uses (S1 262.7 s), cluster1 S0 7726 / S1 5116 uses (S1
+  236.4 s); cpu state1 time 329-372 s per CPU; rejected 1-14 % of
+  entries (cpu0 5059 of 37113; mostly early wakes, as in i232c).
+- `svc usb setFunctions mtp` gave 18d1:4ee2 and back to adb 18d1:4ee7;
+  the sensor service has 7 h/w sensors, 7 running. Wifi not checked
+  (`cmd wifi status` printed nothing). No kernel WARNING or BUG in
+  dmesg. (dmesg had no psci/cpuidle lines at all; the idle mode is
+  shown by the genpd tree and the cpuidle states.)
+- Not done: suspend drain with USB unplugged, rpm-stats, other panel
+  variants. Return to LineageOS worked, data off, no SIM.
+
 ## Notes on the main gaps
 
 **Interconnect.** Nothing in mainline describes SM6125's bus topology;

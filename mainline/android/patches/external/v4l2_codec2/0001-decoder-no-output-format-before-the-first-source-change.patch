@@ -1,0 +1,257 @@
+v4l2_codec2: decode on drivers without an output format before the stream (#238)
+
+V4L2Decoder starts the CAPTURE queue before any input, with one small
+buffer that only serves to signal an early end of stream. Venus refuses
+VIDIOC_G_FMT on CAPTURE (EINVAL) until it has parsed the stream and sent
+the first SOURCE_CHANGE, which the stateful decoder API allows. So the
+decoder never started and no app could play H.264.
+
+If G_FMT gives EINVAL there, go on without the initial queue; the first
+resolution change sets the output queue up, as it already did. Without
+that queue three things need care:
+- A drain before the first resolution change has no buffer to end on. It
+  waits for the change; if none comes in 2 s it ends (input consumed, no
+  stream in it) or reports an error (the driver kept the input).
+- A flush drops requests that still wait, or the old drain would end the
+  stream after a seek.
+- Polling starts at the first input buffer. While neither queue holds a
+  buffer, poll() returns POLLERR at once and the poll thread would spin.
+
+Venus also resets the visible rectangle in S_FMT, so a 1280x720 stream
+would show its 16 padding lines (1280x736). Read it before S_FMT and keep
+it if the size didn't change.
+
+Drivers that answer G_FMT take none of these paths.
+
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index 52b63b1..bc7aa96 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <v4l2_codec2/v4l2/V4L2Decoder.h>
+ 
++#include <errno.h>
+ #include <stdint.h>
+ 
+ #include <algorithm>
+@@ -31,6 +32,10 @@ namespace {
+ // Extra buffers for transmitting in the whole video pipeline.
+ constexpr size_t kNumExtraOutputBuffers = 4;
+ 
++// How long a drain may wait for the first resolution change when there is no initial output queue
++// to signal its end on (see V4L2Decoder::mAwaitFirstDRC).
++constexpr int64_t kFirstDRCTimeoutMs = 2000;
++
+ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
+     C2ReadView view = input.map().get();
+     const uint8_t* pos = view.data();
+@@ -177,9 +182,8 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
+         return false;
+     }
+ 
+-    if (!mDevice->startPolling(mTaskRunner,
+-                               ::base::BindRepeating(&V4L2Decoder::serviceDeviceTask, mWeakThis),
+-                               ::base::BindRepeating(&V4L2Decoder::onError, mWeakThis))) {
++    // Without an initial output queue polling starts at the first input buffer, see startPolling().
++    if (!mAwaitFirstDRC && !startPolling()) {
+         ALOGE("Failed to start polling V4L2 device.");
+         return false;
+     }
+@@ -188,6 +192,15 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
+     return true;
+ }
+ 
++bool V4L2Decoder::startPolling() {
++    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++
++    mIsPolling = mDevice->startPolling(
++            mTaskRunner, ::base::BindRepeating(&V4L2Decoder::serviceDeviceTask, mWeakThis),
++            ::base::BindRepeating(&V4L2Decoder::onError, mWeakThis));
++    return mIsPolling;
++}
++
+ bool V4L2Decoder::setupInputFormat(const uint32_t inputPixelFormat, const size_t inputBufferSize) {
+     ALOGV("%s(inputPixelFormat=%u, inputBufferSize=%zu)", __func__, inputPixelFormat,
+           inputBufferSize);
+@@ -230,6 +243,19 @@ bool V4L2Decoder::setupInitialOutput() {
+         return false;
+     }
+ 
++    // The stateful decoder API lets a driver refuse the CAPTURE format until it has parsed the
++    // stream and sent the first SOURCE_CHANGE (Venus returns EINVAL). There can be no output queue
++    // before that; changeResolution() starts it.
++    struct v4l2_format format;
++    memset(&format, 0, sizeof(format));
++    format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++    if (mDevice->ioctl(VIDIOC_G_FMT, &format) != 0 && errno == EINVAL) {
++        ALOGI("No output format before the first resolution change, no initial output queue");
++        mNoInitialOutput = true;
++        mAwaitFirstDRC = true;
++        return true;
++    }
++
+     if (!startOutputQueue(1, V4L2_MEMORY_DMABUF)) {
+         ALOGE("Failed to start initialy output queue");
+         return false;
+@@ -307,6 +333,7 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
+     }
+ 
+     const ui::Size codedSize(format->fmt.pix_mp.width, format->fmt.pix_mp.height);
++    const Rect streamVisibleRect = mNoInitialOutput ? getVisibleRect(codedSize) : Rect();
+     if (!setupOutputFormat(codedSize, format->fmt.pix_mp.pixelformat)) {
+         return false;
+     }
+@@ -317,6 +344,12 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
+     }
+     mCodedSize.set(adjustedFormat->fmt.pix_mp.width, adjustedFormat->fmt.pix_mp.height);
+     mVisibleRect = getVisibleRect(mCodedSize);
++    // Setting the format may reset the visible rectangle to the whole buffer (Venus: 1280x736 for
++    // a 1280x720 stream). If the size didn't change, what the stream said before still holds.
++    if (mNoInitialOutput && mCodedSize == codedSize &&
++        mVisibleRect == Rect(mCodedSize.width, mCodedSize.height)) {
++        mVisibleRect = streamVisibleRect;
++    }
+ 
+     ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s", *numOutputBuffers,
+           toString(mCodedSize).c_str(), toString(mVisibleRect).c_str());
+@@ -387,6 +420,12 @@ void V4L2Decoder::drain(DecodeCB drainCb) {
+ 
+     case State::Decoding:
+         mDecodeRequests.push(DecodeRequest(nullptr, std::move(drainCb)));
++        if (mAwaitFirstDRC) {
++            mTaskRunner->PostDelayedTask(
++                    FROM_HERE,
++                    ::base::BindOnce(&V4L2Decoder::onFirstDRCTimeout, mWeakThis, ++mFirstDRCWaitId),
++                    ::base::TimeDelta::FromMilliseconds(kFirstDRCTimeoutMs));
++        }
+         pumpDecodeRequest();
+         return;
+ 
+@@ -399,6 +438,27 @@ void V4L2Decoder::drain(DecodeCB drainCb) {
+     }
+ }
+ 
++void V4L2Decoder::onFirstDRCTimeout(uint32_t waitId) {
++    ALOGV("%s()", __func__);
++    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++
++    // Too late: the resolution change came (pumpDecodeRequest() drains the normal way), or the
++    // drain was flushed.
++    if (!mAwaitFirstDRC || waitId != mFirstDRCWaitId || mState != State::Decoding) return;
++    if (mDecodeRequests.empty()) return;
++
++    if (mDecodeRequests.front().buffer != nullptr || mInputQueue->queuedBuffersCount() > 0) {
++        ALOGE("The driver holds input without reporting a resolution");
++        onError();
++        return;
++    }
++
++    ALOGW("Terminate drain, because the input has no stream the driver can decode");
++    auto request = std::move(mDecodeRequests.front());
++    mDecodeRequests.pop();
++    std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kOk);
++}
++
+ void V4L2Decoder::pumpDecodeRequest() {
+     ATRACE_CALL();
+     ALOGV("%s()", __func__);
+@@ -528,6 +588,12 @@ void V4L2Decoder::pumpDecodeRequest() {
+         }
+ 
+         mPendingDecodeCbs.insert(std::make_pair(bitstreamId, std::move(request.decodeCb)));
++
++        if (!mIsPolling && !startPolling()) {
++            ALOGE("Failed to start polling V4L2 device.");
++            onError();
++            return;
++        }
+     }
+ }
+ 
+@@ -553,10 +619,21 @@ void V4L2Decoder::flush() {
+     if (mDrainCb) {
+         std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kAborted);
+     }
++    // Drop requests that are still waiting too, above all a drain that waits for the first
++    // resolution change: it would end the stream that follows the flush.
++    if (mNoInitialOutput) {
++        mFirstDRCWaitId++;
++        while (!mDecodeRequests.empty()) {
++            auto request = std::move(mDecodeRequests.front());
++            mDecodeRequests.pop();
++            std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kAborted);
++        }
++    }
+ 
+     // Streamoff both V4L2 queues to drop input and output buffers.
+     const bool isOutputStreaming = mOutputQueue->isStreaming();
+     mDevice->stopPolling();
++    mIsPolling = false;
+     mOutputQueue->streamoff();
+ 
+     // Extract currently enqueued output picture buffers to be queued later first.
+@@ -589,9 +666,7 @@ void V4L2Decoder::flush() {
+         tryFetchVideoFrame();
+     }
+ 
+-    if (!mDevice->startPolling(mTaskRunner,
+-                               ::base::BindRepeating(&V4L2Decoder::serviceDeviceTask, mWeakThis),
+-                               ::base::BindRepeating(&V4L2Decoder::onError, mWeakThis))) {
++    if (!mAwaitFirstDRC && !startPolling()) {
+         ALOGE("Failed to start polling V4L2 device.");
+         onError();
+         return;
+@@ -748,6 +823,7 @@ bool V4L2Decoder::changeResolution() {
+         ALOGE("Failed to start output queue during DRC.");
+         return false;
+     }
++    mAwaitFirstDRC = false;
+ 
+     // If drain request is pending then it means that previous call to pumpDecodeRequest
+     // stalled the request, bacause there was no way of notifing the component that
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+index c825f74..99e3c58 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+@@ -73,10 +73,12 @@ private:
+     bool start(const VideoCodec& codec, const size_t inputBufferSize,
+                const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
+                ErrorCB errorCb, bool isSecure);
++    bool startPolling();
+     bool setupInputFormat(const uint32_t inputPixelFormat, const size_t inputBufferSize);
+ 
+     // Sets minimal resolution and allocates minimal amount of output buffers for
+-    // drain done signaling.
++    // drain done signaling. Sets |mNoInitialOutput| instead if the driver has no output format
++    // before the first resolution change.
+     bool setupInitialOutput();
+     // Find the first output format and sets output to its minimal resolution.
+     bool setupMinimalOutputFormat();
+@@ -84,6 +86,8 @@ private:
+     bool startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory);
+ 
+     void pumpDecodeRequest();
++    // Ends a drain that still waits for the first resolution change.
++    void onFirstDRCTimeout(uint32_t waitId);
+ 
+     void serviceDeviceTask(bool event);
+     bool dequeueResolutionChangeEvent();
+@@ -113,6 +117,17 @@ private:
+     // Contains the initial EOS buffer, until DRC event is dequeued.
+     sp<GraphicBuffer> mInitialEosBuffer;
+ 
++    // The driver gives no output format before the first resolution change, so there was no initial
++    // output queue and no |mInitialEosBuffer|.
++    bool mNoInitialOutput = false;
++    // As above, and that resolution change hasn't come yet: the output queue isn't set up. Polling
++    // for buffers then waits for the first input buffer, because poll() returns POLLERR at once
++    // while neither queue holds a buffer.
++    bool mAwaitFirstDRC = false;
++    bool mIsPolling = false;
++    // Identifies the latest drain that waits for the first resolution change.
++    uint32_t mFirstDRCWaitId = 0;
++
+     std::queue<DecodeRequest> mDecodeRequests;
+     std::map<int32_t, DecodeCB> mPendingDecodeCbs;
+     // Marks that we need to wait for DRC before drain can complete.

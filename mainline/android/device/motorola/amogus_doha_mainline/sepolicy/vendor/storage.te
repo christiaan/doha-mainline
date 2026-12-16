@@ -1,0 +1,7 @@
+# The eMMC's sysfs directory (sysfs_devices_block, genfs_contexts).
+# init lowers the discard limit before it mounts /data.
+allow init sysfs_devices_block:file rw_file_perms;
+# fsck.f2fs and make_f2fs ask whether the disk is zoned.
+r_dir_file({ e2fs fsck }, sysfs_devices_block)
+# The mount points of persist and fsg (mainline/android/modem, sensors)
+allow init mnt_vendor_file:dir mounton;

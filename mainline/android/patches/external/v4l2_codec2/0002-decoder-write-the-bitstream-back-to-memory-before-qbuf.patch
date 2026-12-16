@@ -1,0 +1,60 @@
+v4l2_codec2: write the bitstream back to memory before QBUF (#238)
+
+H.264 playback in apps was smeared: the decoder read stale parts of the
+bitstream. Codec2 input buffers come from the cached "system" dma-buf
+heap (C2DmaBufAllocator picks "system-uncached" only for buffers without
+CPU access), and neither frameworks/av nor this HAL calls
+DMA_BUF_IOCTL_SYNC. Venus is not cache coherent. videobuf2 cleans the
+caches when it maps a dma-buf, at the first QBUF, and keeps that mapping
+for later ones, so from the second use of a buffer on it was luck whether
+the new data had reached memory.
+
+Cleaning the cache for the device is the job of user space; videobuf2
+rejected doing it in the kernel (linux-media, June 2024).
+
+The ioctl works on the whole buffer (16 MiB, kInputBufferSizeFor1080p).
+
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index bc7aa96..bdc93c8 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -9,7 +9,10 @@
+ #include <v4l2_codec2/v4l2/V4L2Decoder.h>
+ 
+ #include <errno.h>
++#include <linux/dma-buf.h>
+ #include <stdint.h>
++#include <string.h>
++#include <sys/ioctl.h>
+ 
+ #include <algorithm>
+ #include <vector>
+@@ -36,6 +39,17 @@ constexpr size_t kNumExtraOutputBuffers = 4;
+ // to signal its end on (see V4L2Decoder::mAwaitFirstDRC).
+ constexpr int64_t kFirstDRCTimeoutMs = 2000;
+ 
++// Writes the bitstream that the CPU put into |fd| back to memory. The kernel does that itself only
++// when it maps the dma-buf (the first QBUF of a buffer); videobuf2 keeps the mapping when the same
++// dma-buf is queued again and leaves later CPU writes to DMA_BUF_IOCTL_SYNC. The client writes
++// through a mapping that stays open, so nobody has done it before we get here.
++bool flushInputForDevice(int fd) {
++    struct dma_buf_sync sync;
++    memset(&sync, 0, sizeof(sync));
++    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
++    return TEMP_FAILURE_RETRY(::ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) == 0;
++}
++
+ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
+     C2ReadView view = input.map().get();
+     const uint8_t* pos = view.data();
+@@ -581,6 +595,10 @@ void V4L2Decoder::pumpDecodeRequest() {
+         inputBuffer->setPlaneBytesUsed(0, request.buffer->offset + request.buffer->size);
+         std::vector<int> fds;
+         fds.push_back(std::move(request.buffer->dmabuf.handle()->data[0]));
++        // Secure buffers are never written by the CPU.
++        if (!mIsSecure && !flushInputForDevice(fds[0])) {
++            ALOGW("%s(): DMA_BUF_IOCTL_SYNC failed: %s", __func__, strerror(errno));
++        }
+         if (!std::move(*inputBuffer).queueDMABuf(fds)) {
+             ALOGE("%s(): Failed to QBUF to input queue, bitstreamId=%d", __func__, bitstreamId);
+             onError();

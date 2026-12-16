@@ -2,7 +2,7 @@
 # set the sound card's mixer for the example audio HAL (doha-audio-init.sh).
 # Not oneshot since #194: it stays running and sets the mixer again
 # whenever the card is registered anew (ADSP restart).
-# /vendor (ADSP firmware) and /system (tinymix) are mounted in the first
+# /vendor (ADSP firmware, tinymix) is mounted in the first
 # stage, so post-fs is early enough; the HAL starts later (class hal) and
 # only opens the PCM when the first stream starts.
 # stdio_to_kmsg: its few lines go to the kernel log.

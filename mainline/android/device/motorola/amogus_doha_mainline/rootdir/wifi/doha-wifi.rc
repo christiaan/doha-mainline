@@ -1,14 +1,27 @@
 # doha on a mainline kernel (doha_android#186). Installed as
 # /vendor/etc/init/doha-wifi.rc, which init parses after
 # android.hardware.wifi-service.rc (same directory, alphabetical), so
-# this definition replaces that one (`override`). The same service,
-# started through doha-wifi-hal, which waits for wlan0 first (see there).
-# stdio_to_kmsg: the wait's one line goes to the kernel log.
-service vendor.wifi_hal_legacy /vendor/bin/doha-wifi-hal
+# this definition replaces that one (`override`). The same service, but
+# started only after doha-wifi-hal, which waits for wlan0 (see there). No
+# `interface` line: with it servicemanager would have init start the HAL as
+# soon as the framework asks for IWifi, before wlan0 is there. Without it
+# the framework waits until the HAL registers.
+service vendor.wifi_hal_legacy /vendor/bin/hw/android.hardware.wifi-service
     override
-    interface aidl android.hardware.wifi.IWifi/default
     class hal
+    disabled
     capabilities NET_ADMIN NET_RAW SYS_MODULE
     user wifi
     group wifi gps
+
+# stdio_to_kmsg: its few lines go to the kernel log.
+service vendor.doha_wifi_prep /vendor/bin/doha-wifi-hal
+    class hal
+    oneshot
+    capabilities NET_ADMIN
+    user wifi
+    group wifi
     stdio_to_kmsg
+
+on property:init.svc.vendor.doha_wifi_prep=stopped
+    start vendor.wifi_hal_legacy

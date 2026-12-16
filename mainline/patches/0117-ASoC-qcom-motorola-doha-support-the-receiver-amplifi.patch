@@ -1,0 +1,257 @@
+From fc61c264e966c35793ce1bfa008d06d8fdda263d Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 13:26:13 +0000
+Subject: [PATCH] ASoC: qcom: motorola-doha: support the receiver amplifier
+
+The earpiece has its own CS35L41, on the same ASP2 link as the speaker's.
+The card only lists the speaker amplifier, so a call can only be heard
+from the bottom loudspeaker. Prepare the driver for a link with both:
+
+ - card pins "Earpiece" (off by default) and "Speaker" (on, as before)
+   with switches, so that user space can choose one. Without them both
+   amplifiers would play every stream;
+ - a limit on the receiver amplifier's gain, 6 dB below the vendor's
+   earpiece setting, and a start value another 27 dB lower. An earpiece
+   is held against an ear and the protection firmware isn't loaded, so
+   this shouldn't depend on user space;
+ - the receiver amplifier's voltage and current monitors off: by default
+   both amplifiers send theirs on the same slots of the shared data line.
+
+No change for a device tree that lists the speaker amplifier only, apart
+from the new "Speaker Switch".
+
+Not tested on hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/motorola-doha.c | 176 +++++++++++++++++++++++++++++++--
+ 1 file changed, 168 insertions(+), 8 deletions(-)
+
+diff --git a/sound/soc/qcom/motorola-doha.c b/sound/soc/qcom/motorola-doha.c
+index a7b8a6c3f..7ccf079d6 100644
+--- a/sound/soc/qcom/motorola-doha.c
++++ b/sound/soc/qcom/motorola-doha.c
+@@ -13,7 +13,10 @@
+  *    bit clock while ASP1 runs and SYSCLK runs at 98.304 MHz from it;
+  *  - ASP2 to the amplifiers is a codec-to-codec link, I2S, codec as
+  *    clock provider, 48 kHz 2 x 16 bit; the amplifiers' PLLs lock to the
+- *    1.536 MHz SCLK.
++ *    1.536 MHz SCLK;
++ *  - the receiver amplifier (earpiece) and the speaker amplifier share
++ *    that link, each on its own I2S slot; the pin switches "Earpiece"
++ *    and "Speaker" say which of them is powered.
+  *
+  * Values follow the downstream sm6150 machine driver (msm_tacna_init,
+  * msm_mclk_event, cirrus_amp_dai_init).
+@@ -31,6 +34,8 @@
+ #include <linux/mutex.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++#include <sound/control.h>
+ #include <sound/cs35l41.h>
+ #include <sound/cs48l32.h>
+ #include <sound/pcm.h>
+@@ -47,10 +52,25 @@
+ #define DOHA_FLL_RATE		49152000
+ #define DOHA_SYSCLK_RATE	(DOHA_FLL_RATE * 2)
+ 
++/*
++ * Gain of the receiver amplifier, as values of its CS35L41 controls. The
++ * earpiece is held against an ear and the amplifier runs without its
++ * protection firmware, so the controls can't go above the limits, whatever
++ * user space writes. The vendor's mixer path for the earpiece uses 4.5 dB
++ * analog and 0 dB digital gain; the limits stay 6 dB below that, and the
++ * card starts another 27 dB lower.
++ */
++#define DOHA_RCV_ANALOG_MAX	4	/* 4.5 dB; 1 dB steps from 0.5 dB */
++#define DOHA_RCV_ANALOG_INIT	1	/* 1.5 dB */
++#define DOHA_RCV_DIGITAL_MAX	769	/* -6 dB; 0.125 dB steps, 817 is 0 dB */
++#define DOHA_RCV_DIGITAL_INIT	577	/* -30 dB */
++
+ struct doha_snd_data {
+ 	struct mutex lock;	/* mi2s_users */
+ 	unsigned int mi2s_users;	/* running primary MI2S RX/TX links */
+ 	bool stream_prepared[AFE_PORT_MAX];	/* SoundWire back ends */
++	struct soc_mixer_control rcv_analog;	/* limited copies */
++	struct soc_mixer_control rcv_digital;
+ };
+ 
+ static const struct snd_soc_pcm_stream doha_amp_params = {
+@@ -233,13 +253,153 @@ static const struct snd_soc_ops doha_sdw_ops = {
+ 	.hw_free = doha_sdw_hw_free,
+ };
+ 
++/*
++ * Limit a volume control to @max and set it to @init. Not with
++ * snd_soc_limit_volume(): it stores the limit in the codec driver's
++ * control definition, which all CS35L41s of the system share, so it would
++ * limit the speaker amplifier too. It also refuses SX controls such as the
++ * digital volume. So give this card's control its own copy, @mc.
++ */
++static int doha_limit_volume(struct snd_soc_card *card, const char *name,
++			     struct soc_mixer_control *mc, int max, int init)
++{
++	struct snd_ctl_elem_value *uctl __free(kfree) = NULL;
++	struct snd_kcontrol *kctl;
++	int ret;
++
++	kctl = snd_soc_card_get_kcontrol(card, name);
++	if (!kctl) {
++		dev_err(card->dev, "No control '%s' to limit\n", name);
++		return -ENODEV;
++	}
++
++	uctl = kzalloc(sizeof(*uctl), GFP_KERNEL);
++	if (!uctl)
++		return -ENOMEM;
++
++	*mc = *(struct soc_mixer_control *)kctl->private_value;
++	mc->platform_max = max;
++	kctl->private_value = (unsigned long)mc;
++
++	uctl->value.integer.value[0] = init;
++	ret = kctl->put(kctl, uctl);
++	if (ret < 0) {
++		dev_err(card->dev, "Failed to set '%s': %d\n", name, ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++static const struct snd_soc_dapm_widget doha_speaker_widgets[] = {
++	SND_SOC_DAPM_SPK("Speaker", NULL),
++};
++
++static const struct snd_soc_dapm_route doha_speaker_routes[] = {
++	{ "Speaker", NULL, "SPK SPK" },
++};
++
++static const struct snd_kcontrol_new doha_speaker_controls[] = {
++	SOC_DAPM_PIN_SWITCH("Speaker"),
++};
++
++static const struct snd_soc_dapm_widget doha_earpiece_widgets[] = {
++	SND_SOC_DAPM_SPK("Earpiece", NULL),
++};
++
++static const struct snd_soc_dapm_route doha_earpiece_routes[] = {
++	{ "Earpiece", NULL, "RCV SPK" },
++};
++
++static const struct snd_kcontrol_new doha_earpiece_controls[] = {
++	SOC_DAPM_PIN_SWITCH("Earpiece"),
++	SOC_DAPM_PIN_SWITCH("RCV VSENSE"),
++	SOC_DAPM_PIN_SWITCH("RCV ISENSE"),
++};
++
++/* Speaker amplifier: the right slot, on unless user space says otherwise */
++static int doha_speaker_init(struct snd_soc_card *card,
++			     struct snd_soc_dai *amp_dai)
++{
++	static const unsigned int right_slot = 1;
++	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(card);
++	int ret;
++
++	ret = snd_soc_dai_set_channel_map(amp_dai, 0, NULL, 1, &right_slot);
++	if (ret)
++		return ret;
++
++	ret = snd_soc_dapm_new_controls(dapm, doha_speaker_widgets,
++					ARRAY_SIZE(doha_speaker_widgets));
++	if (ret)
++		return ret;
++
++	ret = snd_soc_dapm_add_routes(dapm, doha_speaker_routes,
++				      ARRAY_SIZE(doha_speaker_routes));
++	if (ret)
++		return ret;
++
++	return snd_soc_add_card_controls(card, doha_speaker_controls,
++					 ARRAY_SIZE(doha_speaker_controls));
++}
++
++/* Receiver amplifier: the left slot (its default), quiet and off */
++static int doha_earpiece_init(struct snd_soc_card *card)
++{
++	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(card);
++	struct doha_snd_data *data = snd_soc_card_get_drvdata(card);
++	int ret;
++
++	ret = doha_limit_volume(card, "RCV Analog PCM Volume",
++				&data->rcv_analog, DOHA_RCV_ANALOG_MAX,
++				DOHA_RCV_ANALOG_INIT);
++	if (ret)
++		return ret;
++
++	ret = doha_limit_volume(card, "RCV Digital PCM Volume",
++				&data->rcv_digital, DOHA_RCV_DIGITAL_MAX,
++				DOHA_RCV_DIGITAL_INIT);
++	if (ret)
++		return ret;
++
++	ret = snd_soc_dapm_new_controls(dapm, doha_earpiece_widgets,
++					ARRAY_SIZE(doha_earpiece_widgets));
++	if (ret)
++		return ret;
++
++	ret = snd_soc_dapm_add_routes(dapm, doha_earpiece_routes,
++				      ARRAY_SIZE(doha_earpiece_routes));
++	if (ret)
++		return ret;
++
++	ret = snd_soc_dapm_disable_pin(dapm, "Earpiece");
++	if (ret)
++		return ret;
++
++	/*
++	 * Both amplifiers send their voltage and current monitors on the
++	 * same two slots by default and share the data line to the codec.
++	 * Keep the receiver's off; before switching them on, set the
++	 * speaker's ASPTX sources to Zero.
++	 */
++	ret = snd_soc_dapm_disable_pin(dapm, "RCV VSENSE");
++	if (ret)
++		return ret;
++
++	ret = snd_soc_dapm_disable_pin(dapm, "RCV ISENSE");
++	if (ret)
++		return ret;
++
++	return snd_soc_add_card_controls(card, doha_earpiece_controls,
++					 ARRAY_SIZE(doha_earpiece_controls));
++}
++
+ /*
+  * CS48L32 ASP2 -> CS35L41. As on the stock firmware, the receiver amp
+  * plays the left slot and the speaker amp the right one.
+  */
+ static int doha_amp_init(struct snd_soc_pcm_runtime *rtd)
+ {
+-	static const unsigned int right_slot = 1;
+ 	struct snd_soc_dai *asp2 = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct snd_soc_dai *amp_dai;
+ 	const char *prefix;
+@@ -261,12 +421,12 @@ static int doha_amp_init(struct snd_soc_pcm_runtime *rtd)
+ 			return ret;
+ 
+ 		prefix = amp_dai->component->name_prefix;
+-		if (prefix && !strcmp(prefix, "SPK")) {
+-			ret = snd_soc_dai_set_channel_map(amp_dai, 0, NULL, 1,
+-							  &right_slot);
+-			if (ret)
+-				return ret;
+-		}
++		if (prefix && !strcmp(prefix, "SPK"))
++			ret = doha_speaker_init(rtd->card, amp_dai);
++		else if (prefix && !strcmp(prefix, "RCV"))
++			ret = doha_earpiece_init(rtd->card);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	return 0;
+-- 
+2.53.0
+

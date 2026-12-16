@@ -69,6 +69,7 @@ for f in \
 	vendor/bin/rmtfs \
 	vendor/bin/tqftpserv \
 	vendor/bin/qrtr-lookup \
+	vendor/bin/doha-partition-ro \
 	vendor/bin/doha-rmtfs-prep \
 	vendor/etc/init/doha-modem.rc \
 	vendor/firmware/qcom/sm6125/motorola/doha/modem.mdt \
@@ -98,10 +99,12 @@ for f in \
 	vendor/firmware/qcom/sm6125/motorola/doha/adsp.mdt \
 	vendor/firmware/qcom/sm6125/motorola/doha/adsp.b00 \
 	system/bin/tinymix \
+	vendor/bin/tinymix \
 	system/bin/tinyplay \
 	system/bin/tinycap \
 	system_ext/bin/doha_audiotest \
 	vendor/etc/fstab.doha \
+	system/bin/watchdogd \
 	vendor/bin/doha_timeout.sh \
 	vendor/bin/doha_return.sh \
 	vendor/bin/doha_rtc.sh \
@@ -160,6 +163,13 @@ grep -qa '<fqname>IBluetoothAudioProviderFactory/default</fqname>' "$product/ven
 # Codec2 on AIDL, or only the in-process AAC decoder is listed (#203)
 grep -qx 'media.c2.hal.selection=aidl' "$product/vendor/build.prop" ||
 	{ echo "vendor/build.prop lacks media.c2.hal.selection=aidl"; missing=1; }
+# ... and an input surface without the OMX HAL, or screenrecord crashes (#238)
+grep -qx 'debug.stagefright.c2inputsurface=-1' "$product/vendor/build.prop" ||
+	{ echo "vendor/build.prop lacks debug.stagefright.c2inputsurface=-1"; missing=1; }
+# Venus gives no output format before the first source change; without the
+# patch c2.v4l2.avc.decoder never starts and no H.264 plays (#238).
+grep -rqa 'no initial output queue' "$product"/vendor/lib64/libv4l2_codec2*.so "$product"/vendor/bin/hw/android.hardware.media.c2-service-v4l2 2>/dev/null ||
+	{ echo "the V4L2 Codec2 HAL lacks patches/external/v4l2_codec2"; missing=1; }
 grep -qx 'ro.hardware.audio.tinyalsa.period_size=960' "$product/vendor/build.prop" ||
 	{ echo "vendor/build.prop lacks ro.hardware.audio.tinyalsa.period_size"; missing=1; }
 # libalsautils ships inside the HAL's vendor APEX, whose payload image is
@@ -167,6 +177,15 @@ grep -qx 'ro.hardware.audio.tinyalsa.period_size=960' "$product/vendor/build.pro
 # (the intermediates would keep a patched build from an earlier run).
 grep -qaP 'tinyalsa\.period_size\x00' "$product/vendor/apex/com.android.hardware.audio.apex" 2>/dev/null ||
 	{ echo "the audio HAL APEX's libalsautils lacks patches/system/media"; missing=1; }
+# Call audio (#268): without the patch the HAL ignores calls.
+grep -qa 'doha-call-audio' "$product/vendor/apex/com.android.hardware.audio.apex" 2>/dev/null ||
+	{ echo "the audio HAL APEX lacks the call audio of patches/hardware/interfaces"; missing=1; }
+# Earpiece (#224): without the patch the policy's earpiece does nothing.
+grep -qa 'Earpiece Switch' "$product/vendor/apex/com.android.hardware.audio.apex" 2>/dev/null ||
+	{ echo "the audio HAL APEX lacks the earpiece of patches/hardware/interfaces"; missing=1; }
+# ... and calls stay on the speaker unless a property enables it (0004).
+grep -qa 'earpiece requested but not enabled' "$product/vendor/apex/com.android.hardware.audio.apex" 2>/dev/null ||
+	{ echo "the audio HAL APEX lacks the earpiece gate of patches/hardware/interfaces"; missing=1; }
 # doha-audio-init sets and verifies the speaker gain cap before the
 # route (#194); an older copy turned the route on first.
 grep -q 'gain cap set and verified' "$product/vendor/bin/doha-audio-init" 2>/dev/null ||

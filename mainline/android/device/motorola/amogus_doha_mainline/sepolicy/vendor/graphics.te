@@ -1,0 +1,24 @@
+# minigbm (gralloc), Mesa (EGL, Vulkan) and drm_hwcomposer. The device nodes
+# and libraries are labelled in file_contexts; AOSP's rules do the rest.
+
+# The allocator allocates on the GPU's render node.
+gpu_sphal_use(hal_graphics_allocator_default)
+get_prop(hal_graphics_allocator_default, vendor_graphics_prop)
+
+# Every process that draws or maps buffers loads minigbm or Mesa. Not the
+# isolated compute apps: sepolicy_tests fails the build if those get more
+# than the platform's list.
+get_prop({ hal_graphics_allocator_client -isolated_compute_app }, vendor_graphics_prop)
+
+# libdrm stats every node in /dev/dri to find the one it was given; opening
+# the card nodes stays the composer's.
+allow { hal_graphics_allocator_client -isolated_compute_app } graphics_device:chr_file getattr;
+
+# drm_hwcomposer: imports buffers with minigbm's mapper, hears about
+# hotplug, sets the backlight.
+hal_client_domain(hal_graphics_composer_default, hal_graphics_allocator)
+allow hal_graphics_composer_default gpu_device:dir r_dir_perms;
+allow hal_graphics_composer_default self:netlink_kobject_uevent_socket { create bind read };
+allow hal_graphics_composer_default sysfs_backlight:dir r_dir_perms;
+allow hal_graphics_composer_default sysfs_backlight:lnk_file r_file_perms;
+allow hal_graphics_composer_default sysfs_backlight:file rw_file_perms;

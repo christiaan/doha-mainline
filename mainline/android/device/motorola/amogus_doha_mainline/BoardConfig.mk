@@ -144,14 +144,34 @@ WPA_SUPPLICANT_VERSION := VER_0_8_X
 # ISupplicant/default and every `cmd wifi` call is refused (run
 # m7c-186a-run1). The 4.14 product sets it in device/motorola/common.
 WIFI_HIDL_UNIFIED_SUPPLICANT_SERVICE_RC_ENTRY := true
+# Hotspot (#255): (1 STA + 1 AP) or (1 STA + 1 P2P) at once, the format of
+# AOSP's WIFI_HIDL_FEATURE_DUAL_INTERFACE default
+# (hardware/interfaces/wifi/aidl/default/wifi_feature_flags.cpp:84-89,
+# device/google_car/tangorpro_car/BoardConfig.mk:25). Without it AOSP's
+# default has AP only in a separate mode, so a hotspot switches Wi-Fi off.
+# ath10k offers STA+AP on one channel (4 vdevs); doha-wifi-hal.sh makes the
+# AP's netdev since goldfish's legacy HAL cannot.
+WIFI_HAL_INTERFACE_COMBINATIONS := {{{STA}, 1}, {{AP}, 1}}, {{{STA}, 1}, {{P2P}, 1}}
 
 # VINTF
 DEVICE_MANIFEST_FILE := $(DEVICE_PATH)/manifest.xml
 
-# SELinux: empty vendor policy for M0, only the platform policy and the
-# generic system/sepolicy/vendor domains. Filled in from M1 on.
+# SELinux (#231): our services, devices and labels on top of the platform
+# policy and the generic system/sepolicy/vendor domains. Still permissive by
+# BOARD_KERNEL_CMDLINE above until the policy has run enforcing.
 BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/vendor
+SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/system_ext/private
+
+# KeyMint needs a date here, or it drops the OS version and patch level too
+# (#230). Only a label: the modem and TrustZone firmware is Motorola's, from
+# 2021. The boot level is ro.vendor.boot_security_patch in device.mk.
+VENDOR_SECURITY_PATCH = $(PLATFORM_SECURITY_PATCH)
 
 # HWUI on GLES (Mesa freedreno, M5 #180): ro.hwui.use_vulkan=false. A610
 # is a6xx gen1 with an old Vulkan level; turnip is only there for apps.
 TARGET_USES_VULKAN := false
+
+# The IPA and Venus firmware headers (*.mdt, device.mk) are ELF files, and
+# their built-in drivers need them in the ramdisk's /lib/firmware. The build
+# takes any ELF file under <partition>/lib for a library and stops.
+BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true

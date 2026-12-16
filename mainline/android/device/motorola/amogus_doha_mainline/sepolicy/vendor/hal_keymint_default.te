@@ -1,0 +1,3 @@
+# The software KeyMint puts the serial number in its device ID attestation,
+# as on Cuttlefish. Denied, it would take "ro.serialno unavailable" for one.
+get_prop(hal_keymint_default, serialno_prop)

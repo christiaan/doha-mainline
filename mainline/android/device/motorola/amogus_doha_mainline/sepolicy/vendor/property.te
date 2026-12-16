@@ -2,3 +2,22 @@
 # init.doha.rc copies it to sys.usb.config. sys.usb.config is
 # usb_control_prop, which a vendor HAL may not set.
 vendor_internal_prop(vendor_usb_config_prop)
+
+# ro.vendor.boot_security_patch (#230): read by the KeyMint HAL
+vendor_internal_prop(vendor_boot_security_patch_level_prop)
+set_prop(vendor_init, vendor_boot_security_patch_level_prop)
+get_prop(hal_keymint_default, vendor_boot_security_patch_level_prop)
+
+# State that our boot scripts report; each has one writer.
+vendor_internal_prop(vendor_doha_audio_prop)
+vendor_internal_prop(vendor_doha_modem_prop)
+vendor_internal_prop(vendor_doha_ro_prop)
+vendor_internal_prop(vendor_doha_sensors_prop)
+
+# vendor.wlan.{driver,firmware}.version, set by the Wi-Fi HAL.
+vendor_internal_prop(vendor_wlan_version_prop)
+
+# Options of minigbm and Mesa, read in every process that draws. minigbm
+# needs vendor.minigbm.debug=nocompression: without it buffers get a
+# layout the display may not show. Restricted: the system may read it.
+vendor_restricted_prop(vendor_graphics_prop)

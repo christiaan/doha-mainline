@@ -11,7 +11,7 @@
  #define TQFTPSERV_RW_DIR	"/var/lib/tqftpserv"
  #else
  #define FIRMWARE_BASE	"/vendor/firmware/"
-+/* doha: the phone's fsg partition, mounted read-only by doha-rmtfs-prep */
++/* doha: the phone's fsg partition, mounted read-only by doha-modem.rc */
 +#define FSG_BASE	"/mnt/vendor/fsg/"
  #define TQFTPSERV_RW_DIR	"/data/vendor/tmp/tqftpserv"
  #endif

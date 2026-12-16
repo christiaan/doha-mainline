@@ -1,0 +1,2 @@
+# Unblocks hci0 before it binds the HCI user channel (#182).
+allow hal_bluetooth_default rfkill_device:chr_file rw_file_perms;

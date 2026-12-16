@@ -7,6 +7,18 @@ paths are relative to `~/android/doha-kernel` (branch `lts`, 4.14); mainline
 paths are relative to `~/android/doha-mainline-kernel` (7.4-rc5 snapshot,
 read only). Claims I could not verify are marked "guess".
 
+> **Correction, 2026-12-16 (#268, #224): the microphones had no bias
+> voltage on mainline until kernel patch 0122.** The codec makes the
+> microphone supply with a charge pump that needs a 32 kHz clock on its
+> MCLK1 input. Our device tree gave it no such clock, so every mainline
+> recording before image p1217c came from an unpowered input. Statements
+> below that say the codec has no MCLK, or that retail boards have none,
+> were wrong, and conclusions about microphone level, gain, noise and the
+> 60 Hz hum drawn from those recordings are **to be measured again**. The
+> old numbers stay in this file as they were measured, labelled "no
+> bias". Details, the before and after table and what is still unknown:
+> section 11.
+
 ## 0. Status (#155)
 
 Ticket #155 (2026-12-05), tested with `fastboot boot` on `<test-unit>`
@@ -46,7 +58,9 @@ the amps are `0-0040`/`0-0041`; spi8 is `spi1`.)
   driver sets no voltage and S6's default is 936 mV.
 - The mainline cs48l32 driver always selects MCLK1 as the 32 kHz clock
   source (`cs48l32_configure_clk32k`); downstream used SYSCLK
-  (`cirrus,clk32k-src = <3>`). Not needed to probe; see phase 2.
+  (`cirrus,clk32k-src = <3>`). Not needed to probe; see phase 2. (Later
+  found: the microphone bias needs this clock, so MCLK1 must be fed. Patch
+  0122 does it from PM6125 GPIO5; section 11.)
 - Kernel config (`config-doha.fragment`): `SOUND`, `SND`, `SND_SOC`,
   `SND_SOC_CS35L41_I2C`, `SND_SOC_CS48L32` and `I2C_QCOM_GENI` built in
   (the test initramfs has no modules).
@@ -74,7 +88,9 @@ patch was needed.
 
 How the machine driver clocks it (values from the downstream
 `sm6150.c`): the AFE port is the MI2S clock provider, 48 kHz 2 x 16 bit
-(1.536 MHz BCLK). The codec has no MCLK, so a supply widget on `ASP1
+(1.536 MHz BCLK). The codec gets no MCLK for its main clock (the 32 kHz
+clock on MCLK1 is a separate input, missing until patch 0122, section 11),
+so a supply widget on `ASP1
 Playback`/`ASP1 Capture` (`FLL1 from ASP1`, subsequence -1, i.e. before
 SYSCLK) starts FLL1 from ASP1 BCLK at 49.152 MHz once the AFE port runs
 (`.prepare` comes before the DAPM stream event) and stops it after;
@@ -150,9 +166,10 @@ Not done yet (ticket steps 2b and 3):
   `cirrus/cs35l41-dsp1-spk-prot-doha-{spk,rcv}.bin` (section 2.1 names,
   `wm_adsp` naming in the research notes) and selected with `SPK PCM
   Source` = DSP. Untried; until it runs, keep volumes low.
-- 32 kHz clock: the mainline cs48l32 driver selects MCLK1 (absent here)
-  as the 32k source; downstream used SYSCLK. Playback doesn't need it;
-  jack detect and DSP timers might.
+- 32 kHz clock: the mainline cs48l32 driver selects MCLK1 as the 32k
+  source; downstream used SYSCLK. **Corrected 2026-12-16:** MCLK1 was not
+  fed on our DT, and the microphone supply needs it (patch 0122, section
+  11). Playback doesn't need it; jack detect and DSP timers might.
 - Microphones: their signal goes to the WCD937x, not to the CS48L31
   (section 2.2, corrected in #189), so they need the WCD937x on
   SoundWire and the LPASS macros, like the headset; call audio
@@ -200,8 +217,13 @@ units use these DVT2 values: the stock `dtbo.img` has three entries (0 = DVT2,
 1 = EVT1, 2 = EVT2) and every boot log of both our units has
 `androidboot.dtbo_idx=0` (`androidboot.hwrev=0xC000`). So tlmm 123 is the
 codec IRQ on retail phones, not an old-board value (the first version of
-this table had it backwards). The PM6125 clock divider (MCLK) is disabled in
-entry 0; only EVT1 uses it.
+this table had it backwards). ~~The PM6125 clock divider (MCLK) is disabled in
+entry 0; only EVT1 uses it.~~ **Wrong, corrected 2026-12-16:** retail
+boards do have a 32 kHz clock: stock switches PM6125 GPIO5 to it, and with
+that pin set up on mainline (patch 0122, same pin settings as stock) the
+microphones get their bias. Why the old note said "disabled" is not
+known (assumption: it was read from the dtbo entry's divider node, not from
+the pin). Section 11.
 
 Firmware names the DT asks for (all exist in a build, `vendor/firmware/`,
 sizes in bytes): `cs35l41-dsp1-prot.wmfw` (32876), `cs35l41-dsp1-diag.wmfw`
@@ -229,7 +251,8 @@ Primary MI2S carries one RX data line and two TX lines (`dai_mi2s0`,
   A second layout, `msm_2prince_be_dai_links` (`:8416-8450`), wires the two
   amps straight to the MI2S port: used by boards without a CS48L32.
 - Clocking: the CS48L32 FLL is fed from ASP1 BCLK while playing
-  (`msm_mclk_event`, `:4015-4050`), otherwise from MCLK1. The BCLK is
+  (`msm_mclk_event`, `:4015-4050`), otherwise from MCLK1 (the 32 kHz
+  clock on PM6125 GPIO5, section 11). The BCLK is
   1.536 MHz (`Q6AFE_LPASS_IBIT_CLK_1_P536_MHZ`, `:6139-6192`), i.e. 48 kHz,
   2 slots x 16 bit.
 - Mixer paths (`etc/audio/sku_doha/mixer_paths.xml` in the vendor image):
@@ -314,7 +337,9 @@ Risk: how likely it is to stall.
    RX line 0, TX lines 0 and 1 = `<0 1>`) (S, low).
 3. **Pin config**: the four MI2S pins (gpio113-116) as `pri_mi2s`
    functions in `sm6125.dtsi` or the doha DTS. Also tlmm 125 (CS48L32 1.2 V
-   enable), pm6125 gpio5 (MCLK, `func1`) and gpio6 (BOB enable), reset and
+   enable), pm6125 gpio5 (MCLK, `func1`; **left out of the first DT and
+   added only in patch 0122, which is why the microphones were dead**, section
+   11) and gpio6 (BOB enable), reset and
    irq gpios (S, low). The mainline CS48L32 driver takes `reset-gpios` and
    one regulator per supply; model the 1.2 V enable and BOB enable as
    `regulator-fixed` nodes feeding `vdd-d`/`vdd-cp` (guess).
@@ -442,6 +467,137 @@ Mainline status:
   not appear on any AP-visible port; the PCM stays inside the ADSP/MPSS).
   Data and VoLTE would still need the same voice path for IMS audio (IMS
   media runs through the same ADSP voice services on Qualcomm; guess).
+
+### Call audio on Android (#268)
+
+**Status (2026-12-16): the loudspeaker side works on p1216d; the far side
+did not hear us, and the likely reason is the missing microphone bias,
+fixed in p1217c (patch 0122, section 11). No call has been made since.**
+See "SIM session" below for what was tested. Before the bias was found,
+p1217a carried two untested fixes: patch 0119 asks for no TX
+processing (0x10F70, downstream's choice without calibration data)
+instead of 0x10F71, and 0120 sends the real port format (it said 0 Hz,
+also for the downlink, so recheck that). The topology is the likeliest
+cause but not a proven one; reasoning and fallback tests:
+`~/doha/mainline/m5-orchestration/research/callmic-268.md`. The kernel side
+is in since #266 (patches 0094-0112): the ADSP voice session runs while both
+directions of PCM `VoiceMMode1` (card 0 device 3) are open.
+
+**SIM session 2026-12-16 (p1216d; `MODEM.md` has the whole
+table).**
+
+- *Seen:* the far side's voice was heard on this phone's loudspeaker, in
+  an outgoing call. Both voice PCMs were open during the call and closed
+  after. No ADSP or codec errors in the kernel log, apart from one `SWR
+  read enable valid mismatch` around the call.
+- *Seen:* this phone's microphone was not heard on the other side, in two
+  calls (the second with the other phone at the ear). The mixer dump right
+  after the call still had the microphone path set up (ADC1 on, gain 8,
+  decimator 0 from the SoundWire mic).
+- *Seen without a call, same image, empty room:* the path was powered up to
+  the voice front end, the port delivered samples, and they got about 20 dB
+  louder with 20 dB more gain; the ADSP accepted TX topologies 0x10F70,
+  0x10F71 and 0x10F89. Speech was not tested, and those samples came from an
+  unbiased microphone (section 11), so they say the path is live, not that
+  it carried sound.
+- *Assumed at the time, now probably wrong:* that the loss was in the voice
+  processing (topology 0x10F71 without calibration data; channel map filled
+  through the wrong union member, patches 0119 and 0120). The missing bias
+  explains it without them. Whether 0119 and 0120 matter is not known.
+- *Untested:* a call with bias, 0119 and 0120 together (next step: one
+  short call by the owner, hearing the other side first, since 0120 also
+  changes the downlink); echo; the order in which session and ports start;
+  answering and rejecting calls.
+- Calls stay on the loudspeaker (HAL patch 0004) unless
+  `vendor.doha.callaudio.earpiece` is true, so the speakerphone button
+  does nothing yet.
+- `callmic.sh` used to restore topology 0x10F71 at the end of a run (the
+  old default), undoing fix 0119 for later calls. It now restores the value
+  it found.
+
+- **Open is not enough.** Opening starts the voice session (MVM, CVP),
+  but the ports behind it (`PRI_MI2S_RX`, `TX_CODEC_DMA_TX_3`), the codec
+  and the amplifier only start in `.prepare`. So both PCMs need
+  `hw_params` (8 kHz mono S16, the only format) and `prepare`. No
+  samples are read or written. #266's test only held open file
+  descriptors, so it did not test the ports.
+- **In the audio HAL** (`patches/hardware/interfaces/0002-...`,
+  `primary/DohaCallAudio.cpp`): `ITelephony.switchAudioMode(IN_CALL)`
+  starts it and any other mode ends it, on a worker thread. Telecom sets
+  the mode from dialing on (so ringback is heard) and for an answered
+  call. `IModule.setMicMute()` sets `TX_DEC0 Volume` to 0. If the HAL
+  dies the kernel closes the PCMs, and the next HAL process resets the
+  routes. If the radio service dies, telephony drops its calls and the
+  mode goes back.
+- **Audio policy.** Without telephony devices the policy manager uses its
+  legacy routing for calls, which only needs an output and an input on
+  the primary module. Output: earpiece or loudspeaker, next section.
+- **Volume: fixed** at `SPK Digital PCM Volume` 673 (-18 dB), 12 dB below
+  `doha-audio-init`'s cap, set and read back before the route goes on.
+  The volume keys do nothing in a call yet. Test level:
+  `setprop vendor.doha.callaudio.spk_volume N` before the call, at most 769.
+- **By hand:** `mainline/android/callaudio/call-audio.sh start|stop` does
+  the same from the adb root shell, with the static helper `voice-hold`
+  (`callaudio/build.sh`). Usage is in the script.
+
+### Earpiece (#224)
+
+**Off by default since p1217a:** HAL patch 0004 keeps calls on the
+loudspeaker until a listening test is agreed. `setprop
+vendor.doha.callaudio.earpiece true` before the call enables what follows.
+
+**Status: written, compile-checked and tested against mocks only. Never
+built into an image, and the earpiece has never made a sound on
+mainline.** Research: `~/doha/mainline/m5-orchestration/research/earpiece-224.md`.
+
+The earpiece has its own CS35L41 (`RCV`, 0x40) on the speaker amp's link:
+it plays the left slot, the speaker amp (`SPK`) the right one.
+
+- **Kernel.** Patch 0117 (machine driver) adds `Earpiece Switch` (default
+  off) and `Speaker Switch` (default on), and limits the earpiece's gain:
+  `RCV Analog PCM Volume` at most 4, `RCV Digital PCM Volume` at most 769,
+  together 6 dB below stock's setting. Patch 0118 (DT) puts the amp in
+  the card. **Never 0118 without 0117**: both amps would play everything,
+  the earpiece without a limit. With 0118 the card needs both amps: if
+  `RCV` doesn't probe there is no sound at all.
+- **Policy.** Device port `Earpiece` with the speaker's address
+  (`CARD_0_DEV_1`): the same PCM. That it exists makes Telecom offer
+  earpiece and speakerphone. The policy engine prefers it for calls only;
+  media, ringtones and alarms go to `Speaker`, also the default.
+- **HAL** (`patches/hardware/interfaces/0003-...`, on top of 0002).
+  `StreamPrimary::setConnectedDevices()` tells `DohaCallAudio` the device,
+  `switchAudioMode()` the mode. Its worker selects the amp:
+  - the earpiece only in `IN_CALL` or `IN_COMMUNICATION` (VoIP), whatever
+    the policy says. So a voice message that an app plays "at the ear"
+    without setting a mode comes from the loudspeaker, as before;
+  - the old switch off and read back first, then the new amp's gain, then
+    its switch: never both on. If the earpiece's switch is stuck on, the
+    speaker stays off, the earpiece's gain goes down, and it tries again
+    (3 times, then at every next request);
+  - the voice PCMs stay open during a switch;
+  - speaker again at the end of a call, at HAL start, when the earpiece
+    fails (the call goes on, on the speaker) and when call audio fails;
+  - no `Earpiece Switch` or `Speaker Switch` in the card: neither the
+    switches nor the `RCV` gains are written, all sound on the speaker.
+    Telecom then still shows an earpiece that has no effect.
+- **Earpiece gain: fixed** at analog 1 (1.5 dB) and digital 625 (-24 dB),
+  21 dB below the limit. By the 1 V at 0 dB estimate a full-scale signal
+  is about 0.08 V peak. **The level at the ear is unknown.** Other level:
+  `setprop vendor.doha.callaudio.earpiece_volume N` (at most 769), used at
+  the next switch to the earpiece.
+- **By hand:** `call-audio.sh earpiece [N]` and `call-audio.sh speaker`
+  during a session of the script, same rules.
+- **Not covered:** volume keys in a call, the proximity sensor (#225), so
+  the cheek can press the speakerphone button.
+
+Check on the phone, silent tests first and not at an ear (plan: section 5
+of the research doc): the kernel refuses `RCV` analog 5 and digital 770;
+media and ringtone only from the bottom speaker; a call starts on the
+earpiece (the mode arrives before the device, so its first moment may
+come from the speaker); the speakerphone
+button switches both ways without a loud click and without the call
+audio stopping (with both switches off for a moment DAPM may restart the
+amp link, untested); after hanging up `Earpiece Switch` is off.
 
 ## 6. What can be tested without risk
 
@@ -601,7 +757,7 @@ same on all of them as far as the stock DT shows (section 2).
 The amp's monitor values are raw counts, not calibrated. Nobody listened
 during these runs.
 
-### Capture dropouts (left for M8b)
+### Capture dropouts (found in M8a; cause and fix in "App recording" below)
 
 The framework recording of the loopback has gaps of about 85 ms every
 ~0.6 s: rms per 100 ms `... 259 100 259 ...`, `... 249 123 ...`,
@@ -686,10 +842,8 @@ amp in the codec-to-codec link), headset and jack detect (WCD937x), the
 amp protection firmware, a forked HAL with mixer paths per device and the
 capture fix above, SELinux for the audio services, call audio (M11).
 
-Left from #189's review: done in #194 (below), except SELinux:
-`doha-audio-init` (a `/vendor` script running `/system/bin/tinymix`,
-no domain) only works while SELinux is permissive; use the vendor
-tinymix and give it a domain in the SELinux milestone.
+Left from #189's review: done in #194 (below); `doha-audio-init` runs the
+vendor tinymix in its own SELinux domain since #231.
 
 ### #194: gain cap before the route, ADSP restart, card by name
 
@@ -817,6 +971,361 @@ and 6 play nothing):
    (above).
 6. `mainline/android/test-boot.sh back`, then CLAUDE.md's mobile-data
    steps.
+
+
+### App recording: wrong port and buffer overrun (#224, 2026-12-16, p1218a)
+
+Apps recorded zeros. Two causes, the first hiding the second:
+
+1. **Wrong port.** `doha-audio-init.sh` connected MultiMedia1 to
+   `PRI_MI2S_TX`, the speaker amplifier's monitor input (IMON/VMON, which
+   is what the M8a tests above recorded). No microphone is on it. The
+   mics are on `TX_CODEC_DMA_TX_3` (WCD9370 ADC1, SoundWire, TX macro
+   decimator 0), which was a known gap since M8a. Now the script routes
+   ADC1, its mixer, `TX DEC0 MUX`/`TX SMIC MUX0` and
+   `TX_CODEC_DMA_TX_3` to MultiMedia1 (the old port off first, q6routing
+   keeps one port per front end), with the values a call sets (ADC1
+   volume 8, stock's). `call-audio.sh stop` used to turn ADC1 and DEC0
+   off, which would have silenced a recording until reboot; it no longer
+   does. The call's mute owns `TX_DEC0 Volume`; muting a call therefore
+   also silences a concurrent recording (wanted).
+2. **Buffer overrun.** `StreamAlsaMonoPipe::inputIoThread` wrote each
+   buffer into a MonoPipe with blocking writes; MonoPipe sleeps 1.15 x
+   the data's duration when the pipe holds more than 1.25 x its set
+   point. The reader fell behind the card (backlog 9152-10112 frames in a
+   3840-frame buffer, tinyalsa's stop threshold is off), and `transfer()`
+   found the pipe empty and padded silence: 19-20 % zero frames, 11 gaps.
+   HAL patch `0005` reads from the card directly in `transfer()`, as
+   `StreamAlsa` does for USB; the card paces it. Backlog is at most 960
+   frames and there were no gaps (longest zero run 7 frames). The clock
+   emulation in `StreamPrimary` is now for outputs only. Patch 0005 also
+   applies AudioManager's microphone mute to recordings.
+
+Measured with the framework (`doha_audiotest`, AAudio) and the tone of
+`micbias.sh`: 1 kHz at -52 dBFS during the tone, about -114 before it.
+ADC1 volume 8 is a guess at a good level: no speech was recorded; a
+quiet room reads -85 to -88 dBFS in the speech band, and the first
+0.3-0.8 s after a pause can swing (bias settling).
+
+Not tested: a real app with its own permission; enforcing with the new
+script (same tool and device node as before, so the policy should allow
+it); an ADSP restart; the second microphone (stock uses it for video);
+whether the far end hears us while an app records (a real call; only
+voice PCMs held, no gaps); the mic-mute change of patch 0005 (compiled
+only); other hardware variants. Evidence: `m5-orchestration/research/
+apprecord-224/`.
+
+## 10. Built-in mics on mainline: second mic and hum (#224, m224-run8)
+
+> **Everything in this section, and in the runs below it, was measured with
+> no bias on the microphones (before patch 0122, section 11).** The "second
+> mic gives no signal" finding of run8 is superseded: with bias it hears the
+> test tone (-42.5 dBFS). The hum numbers are from an unpowered input and
+> may not carry over; the run25 split of the hum is not yet repeated with
+> bias. Old numbers are kept as measured. Do not use them as a baseline
+> for microphone level, gain or noise.
+
+Notes for the M8b mic bring-up (kernel branches are local; full write-up and
+tables in `~/doha/mainline/m5-orchestration/research/mic-224.md` sections 9-12).
+
+- Stock records the second mic only on WCD ADC2 INP3 (AMIC3) with Cirrus
+  MICBIAS1B: `amic3`, `speaker-mic`, `voice-dmic-ef` and the camcorder and
+  endfire paths (`sku_doha/mixer_paths.xml:949-957, 1171-1252`). INP2 is the
+  headset mic with the WCD's MIC BIAS2 (`:940-947`, overlay `:624-625`). The
+  mainline routing (SWR_MIC2, ADC2 INP3, BIAS1B) matches.
+- m224-run8 (2026-12-15): with MICBIAS1B on, the second mic gives no signal
+  on the WCD's AMIC3 or on the Cirrus IN1R, which is the other end of the same
+  net: no vibration and no 60 Hz. The main mic shows both on both converters.
+  So the second mic delivers no signal on this unit under mainline. Next
+  check: record it on LineageOS (stock kernel), to tell a unit fault from an
+  enable that stock sets outside the audio paths.
+- The 60 Hz + harmonics on the main mic come from the display panel. With the
+  panel off (`input keyevent 223`), the 60 Hz bin drops by ~40 dB and ADC1 at
+  Volume 20 goes from about -50 to -58.6 dBFS. Backlight 0 with the panel on
+  only takes off ~3 dB.
+- Don't power up the Cirrus IN1L/IN1R PGAs while the WCD records. Enabling
+  IN1L removes the main mic's signal from the WCD capture, and the Cirrus
+  doesn't see it either. No stock path does that.
+- The PRI_MI2S capture (device 0) only takes mono, and TX_CODEC_DMA_TX_3 is
+  still one channel: a two-DEC capture returns DEC0 in both channels.
+
+### Follow-up: same captures on stock LineageOS 24.0 (#224, section 13 of mic-224.md)
+
+- Stock with the `amic3` path (tinymix + tinycap, audioserver stopped) does
+  not hear the vibration on mic 2 either, but stock's vibration is weak (main
+  mic only 2.4x at 205 Hz), so it does not separate a dead mic from a deaf one.
+  Stock mic 2 has a higher noise floor (-73 dBFS settled) than mainline's
+  (-80..-84), so ADC2 INP3 sees more on stock with identical controls.
+- The 60 Hz hum is a mainline issue: stock main mic has 80x less 60 Hz (bin
+  0.1-0.3 vs 20), screen on or off. Look at mainline's bias/ADC/SoundWire
+  coupling rather than the panel alone.
+- Stock regulators during capture: Cirrus `VOUT_MIC` on at 3.0 V; no GPIO or
+  load switch for mic 2 in the pinmux. Never `cat /sys/kernel/debug/gpio` on
+  the stock kernel: it panics with an SError.
+
+> **Read runs 9-15 with run16 in mind.** In every one of them, "idle" meant the setup wizard on screen, which redraws at about 62 fps (about 70 GPU jobs/s). So the CPU-idle and WFI conclusions of runs 11-13, run13's "something busy loops change besides core idle", and run15's idle 6.6 / busy 0.15 are superseded by runs 16-17: the hum follows GPU jobs, and an idle launcher with no frames is at stock level. Busy big cores probably lowered it by changing the rail load the GPU pulses ride on. The measured numbers themselves still stand.
+
+### #224 run9: L9A system load (section 15 of mic-224.md)
+
+- Hypothesis: L9A (shared panel/WCD/Cirrus 1.8 V rail) gets no load vote on
+  mainline and sits in low-power mode. Kernel branch `mic-224-l9a` (patch
+  `docs/mainline/224-l9a-system-load.patch`, not in the product set) gives it
+  `regulator-allow-set-load` and `regulator-system-load = <100000>`.
+- Result: the 60 Hz bin on the main mic drops only about 2.6x (m1-ctl 19.75 to
+  7.5, h1 147 to 56; stock 0.1-0.3), panel off still removes it. Not the main
+  cause. PMIC regmap reads (0x4808 `87`, 0x4845 `07`) are the same on L9 and
+  L14 and can't be read as a mode. Next: L14A/S6A, panel drive, grounding.
+
+### #224 run10: L14A + S6A system loads on top of L9A (section 16 of mic-224.md)
+
+- Kernel branch `mic-224-l14` (patch `docs/mainline/224-l14-s6a-system-load.patch`, not
+  in the product set): L14A 650 mA (stock WCD buck vote), S6A 150 mA (no stock value
+  found), on top of the L9A load. Image `m224i-adbkey`.
+- Result: no change. 60 Hz bin m1-ctl 6.1 / 9.5 (two captures), h1 72.9 / 57.4, panel
+  off 0.24; run9 7.5 / 55.6, stock 0.1-0.3. Run-to-run spread is about 1.5x. Hypothesis 2
+  is ruled out; next: panel drive, grounding.
+
+### #224 run11: touch unbind (section 18 of mic-224.md)
+
+- Unbinding the FT8719 touch driver with the panel on does not change the hum: it is 0.2
+  (stock level) for the first ~2 minutes after boot, touch bound or unbound, then steps to 6-10
+  and stays, whatever the touch state. Touch scan is not the source.
+- The hum vanishes (0.07) while all 8 CPUs run busy loops and returns when they idle: the source
+  is the SoC idle/wake pattern at the frame rate, not the panel. cpu0 has no cpuidle states in
+  mainline. Next: per-cluster loops, performance governor, idle states in DT.
+
+### #224 run12: which CPU idle state (section 19 of mic-224.md)
+
+- Image `m224i-adbkey` has no cpuidle driver (`current_driver` none, no `cpu*/cpuidle`): kernel
+  patch 0083 is not in it, so the cluster/core idle-state toggle could not be run. Idle is plain WFI.
+- Nothing switches on at ~130 s: the hum appears at uptime 142-153 s, when boot work ends and the
+  CPUs go idle. Busy loops on all 4 CPUs of one cluster remove it (big 0.09, little 1.3, three
+  little CPUs 3.2); one or two busy CPUs, or the performance governor, do not (7-9). Only cpu0 and
+  cpu4 online: 1.0. So the hum follows CPUs sitting in WFI at the frame rate. Next: cpuidle
+  states (0083 / PSCI domains) or `idle=poll`.
+
+### #224 run13: deep idle on (section 20 of mic-224.md)
+
+- Image `m224j-adbkey` = m224i plus kernel patch 0083 (branch `mic-224-idle`): `psci_idle`, CPU power
+  collapse and both cluster domains entered. Hum with deep idle on: m1-ctl 4-8, h1 35; with the CPU
+  states disabled 9 and 75. Not the fix (1.5-2x at most, near the spread); stock is 0.1-0.3. Busy
+  cores still remove it (run12), so the cause is something busy loops change besides core idle.
+
+### #224 run14: the idle wake storm is the NFC IRQ, not the hum (section 22 of mic-224.md)
+
+- Mainline idle had ~95k interrupts/s: irq 159 `nxp-nci_i2c` (PN553, level GPIO, chip never brought up) 45-50k/s plus the
+  matching IPIs; LineageOS ~3.5k/s. Unbinding the NFC driver removes it (cores sleep like on LineageOS) but the hum is
+  unchanged (60 Hz bin 5.7-6.8 vs 4.9). Wake rate is not the cause. Fix the NFC node separately (disable in DT).
+
+### #224 run15: DDR/bus votes do not follow the hum (section 23 of mic-224.md)
+
+- Only the GPU has a devfreq node; the CPU bwmon has no knob. Interconnect votes are identical idle vs 4 busy big cores (bwmon
+  stays at its lowest OPP), and the idle GPU already holds ebi peak 5.4 GB/s. Raising it to 14 GB/s via the GPU's `min_freq`
+  leaves the hum at 8-11 (idle 6.6, busy 0.15). `0x2008` flickers 0x97/0x9f at random: not a vote. DDR/MX vote hypothesis dead.
+
+### #224 run16: the hum exists only while an app redraws at 60 fps (section 24 of mic-224.md)
+
+- The setup wizard (idle in all earlier runs, incl. the stock reference) redraws every frame: 62 fps composed on mainline
+  (gpu-irq 70/s), 61 fps on LineageOS (kgsl 90/s). With the wizard disabled and an idle launcher (0 frames) the mainline hum is
+  gone (60 Hz bin 0.1-0.3 vs 5-6, five transitions each way). GPU max_freq = 320 MHz changes nothing (idle GPU already there).
+  Redraw is necessary, not sufficient (stock draws the same and is clean): next, split GPU render vs DPU commit/scanout.
+
+### #224 run17: the hum follows GPU jobs per second, not commits, area or CPU work (section 25 of mic-224.md)
+
+- Hum per GPU interrupt/s is constant (0.08-0.11 in 60 Hz bin): SurfaceFlinger GPU composition (overlays off) doubles gpu-irq
+  70 -> 126/s at the same 62 fps and doubles the hum (5.8 -> 11.7); a 120x120 view hums as much as full-screen; CPU-drawn full-screen
+  buffers (few GPU jobs) hum little; a powered but idle GPU hums not (0.8). Verdict: GPU job execution, not DPU commit or CPU.
+
+### #224 run18: no per-job power transitions on mainline; no runtime knob removes the hum (section 26 of mic-224.md)
+
+- ftrace at 71 GPU jobs/s: no clk, regulator, genpd-level or GPU interconnect change per job, GPU stays runtime-active, devfreq
+  re-targets the same OPP (no-op; `idle_clamp` is off). Pinning 320/950 MHz, `userspace` governor, runtime-PM `control=on` and a
+  CPU latency QoS left the hum at 6-11 (950 MHz and QoS 0 louder). The cause is the GPU's own load per job on its rail; next: skip the
+  GMU_AO CGC writes for A610 (stock skips them), compare per-job GPU time with kgsl, GPU PLL MX vote.
+
+### #224 run19: skipping the GMU_AO CGC writes on A610 does not change the hum (section 27 of mic-224.md)
+
+- Kernel branch `mic-224-cgc` (local) skips the three GMU_AO CGC writes in `a6xx_set_hwcg()` for gmu-wrapper GPUs, as kgsl does
+  (`adreno_a6xx.c:646`). Hum unchanged: wizard 6.2-6.7, overlays off 12.0, idle launcher 0.5-0.7. Next: GPU PLL MX vote, CX rail mode.
+
+### #224 run20: stock LineageOS has no hum at the same GPU job rates (section 28 of mic-224.md)
+
+- kgsl trace on stock 24.0 (root, `doha.anim`), 60 Hz bin:
+
+| load | GPU jobs/s | per-job GPU time | stock | mainline (run17) |
+|---|---|---|---|---|
+| idle launcher | 0 | - | 0.13-0.16 | 0.2-0.5 |
+| HwSmall | 70 | ~30 us | 0.13-0.18 | 5.2-5.6 |
+| HwFull | 89 | 0.94 ms mean | 0.10 | 5.4-5.5 |
+| HwFull, overlays off | 150 | 1.15 ms mean | 0.14-0.16 | ~12 |
+
+- Stock runs 820 MHz and does one clock on/off (ACTIVE<->NAP) per job, 136-273/s, no SLUMBER, no per-job rail events. So stock does more
+  per-job clock gating than mainline and has no hum: per-job power transitions are not the cause. Mainline's wizard jobs take
+  2.76 ms at 320 MHz, about 100x stock's ~30 us for a small job. Next: measure mainline per-job GPU time per activity (HwSmall vs
+  HwFull, `msm_gpu_submit_retired`).
+
+### #224 run21: the hum barely follows GPU job length (mic-224.md sections 28-29)
+
+- Mainline at 320 MHz, one app pid (`doha.anim`), no SurfaceFlinger GPU jobs, 60 Hz bin:
+
+| load | GPU jobs/s | per-job GPU time | 60 Hz bin |
+|---|---|---|---|
+| idle | 0 | - | 0.36, 0.49 |
+| HwSmall | 61 | 95 / 124 us | 4.57, 3.84 |
+| HwFull | 61-62 | 5.49 / 5.63 ms | 5.69, 7.03 |
+
+- 50x longer jobs give about 1.5x the hum (2 windows per state), so most of the hum does not follow GPU execution time.
+  It is fixed per job or per frame: at one job per frame this run can't tell which (see run23). Mainline's small jobs are
+  short (0.1 ms), so run20's "100x longer jobs" idea is refuted. Desk follow-up with ranked probes (CPU wake chain per job,
+  per-frame GPU-SMMU unmap, clocked idle vs stock's NAP): mic-224.md section 29.
+
+### #224 run22b: per-frame SMMU unmap seen (not the cause, see run24); CPU and autosuspend probes inconclusive (mic-224.md sections 29, 31)
+
+- HwSmall at ~61 jobs/s, 60 Hz bin: baseline 4.16, 4.16, 4.86; busy loop on cpu4 6.91; the same loop with the GPU IRQ, `gpu-worker`
+  and unbound workqueues moved to cpu4 4.90, 4.89; GPU `autosuspend_delay_ms=0` 9.98, 8.02.
+- One or two windows per state with about +/-1 noise, and the autosuspend run sat at 950 MHz instead of 320, so these only exclude
+  large effects. The busy loop alone did raise the hum by about 2.5 (one window); why is not known.
+- Each app frame closes an imported buffer: `msm_gem_close` -> `put_iova_spaces` -> page-table unmap and TLB flush, with 7
+  `rpm_usage` and 1 `rpm_resume` on the GPU SMMU (59a0000). kgsl keeps its mappings.
+
+### #224 run23: void for the SMMU question; frames without GPU jobs still hum (mic-224.md section 31)
+
+- Test kernel 44ab0f3a6 (local) skips that unmap with `msm.keep_iova_on_close=1`. In that state the trace had 121-126
+  `msm_gpu_submit` per 2 s but **no flush and no retired events**: the app's jobs failed, so the lower hum (2.5-4.5, mean 3.1, n=5,
+  against a mean of 5.1 with the param off, n=3) says nothing about the unmap. `msm_gpu_submit` fires before the ioctl can
+  fail: count `msm_gpu_submit_retired` instead.
+- The kept mappings also leak the buffers until reboot (GEM Active 309 MB to 1.08 GB), because the vm_bo holds a reference on the
+  object. Don't use that kernel with the param on.
+- 60 frames/s without app GPU jobs still hums at about 3, against 0.2-0.5 idle (run24 confirms it, at about 4). So part of the hum follows the frame, and run17's
+  "follows jobs, not display commits" is weaker than written.
+- Next, run24: 12 interleaved windows per state, comparing upstream, importing our own buffers without the foreign dma-buf path
+  (missing in `msm_gpu_driver` with `separate_gpu_kms=1`), and that plus a bounded version of the kept mapping.
+
+### #224 run24: the hum follows the frames, not the GPU jobs, the buffer import or the SMMU unmap (mic-224.md sections 31-33)
+
+- Kernel mic-224-run24 (2e51a9835, local): `msm.gpu_self_import` (no foreign dma-buf import of our own buffers) and a bounded
+  `msm.keep_iova_on_close`. Interleaved 10 s windows in one boot, HwSmall at 60 frames/s, GPU at 320 MHz, quiet room. Traces
+  before (and for S2 also after) the main block confirmed each state: attach per job 0.87 / 0 / 0, SMMU `rpm_usage` per job 6 / 6 / 0.
+
+| state | windows | 60 Hz hum, mean (SD) |
+|---|---|---|
+| S0 upstream | 12 | 4.02 (0.38) |
+| S1 self-import | 12 | 4.03 (0.51) |
+| S2 self-import + kept mapping | 12 | 4.13 (0.34) |
+| C, control: frames whose app GPU jobs all fail | 6 | 3.97 (0.10) |
+| S0 next to C | 6 | 3.98 (0.77) |
+| idle launcher | 4 | 0.52 (0.02) |
+
+- S0-S2 = -0.12 (95 % CI -0.46 to +0.23), S0-S1 = -0.01 (-0.41 to +0.39). The import and the unmap have no detectable effect on
+  the hum: at most about 10 % of it.
+- Without any completed app GPU job the hum is the same (the app still makes 60 failing submit calls per second): S0-C = +0.01 (-0.80 to +0.82, and that interval is optimistic: 2 app launches per
+  state). So runs 17 and 21 blamed the GPU job for what follows the frame.
+- **Deviation from the plan:** the rule set beforehand rejects windows with more than 3 SurfaceFlinger GPU jobs/s, and by it all 48
+  app windows are invalid. SurfaceFlinger made 9.6-10.0 jobs/s (0.07 ms each) in every one of them, also in C; runs 18 and 22b had
+  the same. The rule was meant for GPU composition (about 50/s). The table uses a limit of 15/s, chosen after seeing the data;
+  no other rule was changed. These ~10 jobs/s are not excluded as a cause here (run25 below: refuted as sole cause).
+- Next: split the frame itself: display commits, SurfaceFlinger and app CPU wakeups, and SurfaceFlinger's ~10 small GPU jobs/s.
+
+### #224 run25: page flips are about a third of the hum, CPU wakeups a fifth; parked (mic-224.md sections 34-35)
+
+- Run25 split the frame in states with the Android framework stopped (interleaved 10 s windows, two S blocks of 5 reps, between three blocks of idle and the HwSmall reference at 60 frames/s). 65 of 65 windows valid. Idle 0.58, reference 3.86 (D - I = 3.29); the stopped framework alone is as quiet as idle (A0 - I = -0.25).
+
+| part (paired against the stopped framework, A0) | hum added | share of reference hum (95 % CI) | verdict |
+|---|---|---|---|
+| page flips 60/s, no Android UI or GPU | +1.03 | 31 % (28-35) | a part |
+| CPU wakeups 60/s | +0.58 | 18 % (9-26) | a part |
+| small GPU jobs 10/s | +0.07 | 2 % (-1 to 6) | refuted as sole cause |
+| failing submits 60/s | +0.20 | 6 % (3-9) | refuted as sole cause |
+
+- No single tested part gives most of the hum. If the parts simply add (not tested), about 40 % is not accounted for.
+- Limit: the CPU wakeup state is one thread; total CPU use was 39 % of a core (23 % with nothing running) against 92 % for the reference, so total CPU load is not matched. Its share is also the least certain one (SD 0.38; the two blocks gave 1.03 and 0.78). No mechanism is claimed; a supply or ground coupling from load modulated at 60 Hz is only a hypothesis.
+- **Parked** (owner, 2026-12-16): one fix attempt was allowed only if run25 named a cause, and it named none. The rest of #224 (mic 2 speech and tap test, earpiece, headset jack) stays open.
+- If picked up again: match total CPU load in a state; combine flips and wakeups; the number of planes (A uses one, the composer possibly several); a stock comparison.
+
+## 11. Microphone bias: the missing 32 kHz clock (#268, #224, patch 0122)
+
+**Result (2026-12-16):** the microphones had no supply voltage on mainline.
+The codec makes it with a charge pump that needs a 32 kHz clock, which the
+mainline driver takes from MCLK1. Our device tree did not provide that
+clock. Kernel patch 0122 (branch `combo-1217`, commit 7bf82fd, image
+p1217c) switches PM6125 GPIO5 to the clock, with stock's pin settings, and
+describes it as the codec's `mclk1`. Stock also switches GPIO5, which is
+what pointed to it.
+
+**Measured** (same test on both images: a very quiet 1 kHz tone from the
+phone's own speaker, recording on the microphones; reports
+`~/doha/mainline/logs/p1217c/micbias/{before,after}.txt`; dBFS):
+
+| | before (p1217b, no clock) | after (p1217c, clock) | stock kernel |
+|---|---|---|---|
+| main mic, 1 kHz during the tone | -94.5 | **-34.3** | |
+| second mic, 1 kHz during the tone | -98.6 | **-42.5** | not measured |
+| main mic, 1 kHz before the tone | -98.3 | -94.3 | |
+| main mic, quietest second | -98.3 | -85.3 | -87 to -88 |
+| main mic, 60 Hz | -110.2 | -97.4 | -100 to -104 |
+| second mic, quietest second | -93.3 | -83.7 | |
+| second mic, 1 kHz before the tone | -106.5 | -103.9 | |
+
+Both microphones pass the test only after the change (second mic: FAIL
+before, PASS after). Old "no bias" numbers from earlier runs, for
+comparison: main mic quietest second -84 to -100, 60 Hz -76 to -102,
+1 kHz during a tone that was 24 dB louder -91. The script's one-line
+verdict before: "the main microphone does not hear the speaker".
+
+Codec registers read from the chip while recording, the same in both runs:
+32 kHz clock register 0x1400 = 0x40, charge pump on and not bypassed,
+VOUT_MIC 3.0 V, MICBIAS1 on at 2.8 V, outputs 1A and 1B on. So the
+registers say "on" in the run with no clock too: they show what was
+selected, not that a clock was running. What changed was the pin: PM6125
+GPIO5 registers C440-C446 `00 00 00 00 00 01 80` before, `01 00 05 00 02
+02 80` after, and `clk_summary` lists `clock-codec-mclk1` at 32768 Hz after
+(the before run lists none). The pin's input level read high 40 of 40
+times before and low 40 of 40 after; the script itself says this "says
+nothing" (input buffer off, as on stock). One kernel line, `wcd9370-codec ... Parity error detected`, appears
+in both runs.
+
+**Proven:** the levels above, the missing clock in the old device tree, the
+difference to stock, and that patch 0122 makes the clock exist. **Assumed:**
+that the cause is the bias voltage itself (the capsule being unpowered) and
+that GPIO5 carries the 32 kHz clock; the tone coming back 60 dB louder
+fits, but the bias voltage was not measured with a meter or scope.
+
+**What this invalidates** (all drawn from an unpowered input, to be
+measured again with bias):
+
+- "No mainline recording shows sound from the air", and the earlier tone
+  test: a 1 kHz tone at -6 dBFS from the speaker came back at -89 dBFS.
+- Microphone level, gain settings and gain-versus-level numbers
+  (including the ADC1 volume 20 values in section 10).
+- The noise floors and the second microphone's "no signal" (run8): with
+  bias the second mic hears the tone.
+- The 60 Hz hum and everything built on it: the comparison with stock
+  ("80x less 60 Hz"), the panel-off test, runs 9 to 25 (GPU jobs, page
+  flips, CPU wakeups). An unpowered input picks up far more electrical
+  noise than a biased one. After bias the main mic's 60 Hz reads -97.4
+  dBFS, close to stock's -100 to -104, so the hum may be mostly gone.
+  Next step: one recording in a quiet room, screen on and off, on p1217c.
+  The page-flip and CPU-wakeup shares of run25 may no longer apply. #224
+  stays parked until that recording.
+
+**Not tested:** a real call with bias; speech through the microphones;
+the headset microphone and the jack; other hardware variants (the DT is only tried on the test unit).
+
+### Lessons
+
+- **A test tool must be proven against a known-good signal before its
+  result counts.** The earlier microphone "proof" (vibration and 60 Hz seen
+  on the main mic) was electrical pickup on an unpowered input, not sound.
+  The check that found the fault played a tone from the phone's speaker
+  and compared before and after the fix; a tool that cannot fail on a bad
+  setup proves nothing. Have the tool report FAIL on a case known to be
+  bad (here: the run without the clock) before trusting a PASS.
+- **Scripts must restore the value they found, not a fixed one.**
+  `callmic.sh` put the TX topology back to 0x10F71, silently undoing a fix
+  for the next call. The same goes for mixer controls, properties and
+  brightness: read the value first, write it back after.
+- A check that reads back what was set (registers saying "clock on") says
+  nothing about the signal; measure the output that matters.
 
 ## Sources
 

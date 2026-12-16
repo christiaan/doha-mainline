@@ -9,7 +9,6 @@ cc_binary {
     vendor: true,
     srcs: ["doha_btaddr.c"],
     shared_libs: [
-        "libcutils",
         "liblog",
     ],
     cflags: [

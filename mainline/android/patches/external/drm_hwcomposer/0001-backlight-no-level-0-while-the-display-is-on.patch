@@ -1,0 +1,93 @@
+drm_hwcomposer: never write backlight level 0 while the display is on (#285)
+
+Brightness 0 is the framework's dimmest setting, not "off" (that is a
+negative value, which switches bl_power). It became level 0, and doha's
+panel is black there. Map 0..1 to 1%..100% of max_brightness instead: an
+offset, not a clamp, because a slider spends much of its travel on the
+lowest percent.
+
+With kernel patch 0121 the panel reports a linear scale, so the composer
+also no longer bends the value: 0.5 gives level 2068 and 0.1 gives 450 of
+4095, where they were 3569 and 2228.
+
+diff --git a/utils/SysfsBacklightController.cpp b/utils/SysfsBacklightController.cpp
+index 4135785..7c33fc3 100644
+--- a/utils/SysfsBacklightController.cpp
++++ b/utils/SysfsBacklightController.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include "SysfsBacklightController.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <limits>
+ #include <linux/fb.h>
+ #include <set>
+@@ -29,6 +31,9 @@
+ // NOLINTNEXTLINE(cert-err58-cpp,warnings-as-errors)
+ static const std::string kBasePath = "/sys/class/backlight";
+ 
++// Lowest level for a display that is on, as a fraction of max_brightness.
++static constexpr float kMinLevelFraction = 0.01F;
++
+ namespace android::drm_hwcomposer {
+ 
+ namespace {
+@@ -179,7 +184,11 @@ auto SysfsBacklightController::SetBrightness(std::optional<float> brightness)
+ 
+   float val = hw_handles_encoding_ ? *brightness : HlgOetf(*brightness);
+ 
+-  int normalized = static_cast<int>(max_ * val);
++  // Level 0 turns many panels black, while a brightness of 0 means the dimmest
++  // setting with the display on (off is std::nullopt). Start the range at 1% of
++  // the maximum instead of clamping, so the low end has no dead zone.
++  float min = std::min(std::max(max_ * kMinLevelFraction, 1.0F), max_);
++  int normalized = static_cast<int>(std::lround(min + (max_ - min) * val));
+   ALOGV("Set brightness to %f (signal=%f/value=%d)", *brightness, val,
+         normalized);
+   std::string brightness_path(sysfs_path_);
+diff --git a/utils/SysfsBacklightControllerTest.cpp b/utils/SysfsBacklightControllerTest.cpp
+index 661d057..26ebd0a 100644
+--- a/utils/SysfsBacklightControllerTest.cpp
++++ b/utils/SysfsBacklightControllerTest.cpp
+@@ -213,10 +213,10 @@ TEST_F(SysfsBacklightControllerTest, TurnOnBacklightWithMinBrightness) {
+ 
+   EXPECT_TRUE(bl.bl_->SetBrightness(0.0F));
+   EXPECT_EQ(bl.fake_->power_val(), std::to_string(FB_BLANK_UNBLANK));
+-  EXPECT_EQ(bl.fake_->brightness_val(), "0");
++  EXPECT_EQ(bl.fake_->brightness_val(), "41");
+ }
+ 
+-// Reduce the brightness to zero, but remain powered.
++// Reduce the brightness to zero: the lowest level above 0, still powered.
+ TEST_F(SysfsBacklightControllerTest, UpdateToZeroBrightness) {
+   TestSysfsBacklightController bl = TestSysfsBacklightController("bl-0", true,
+                                                                  4096, 100,
+@@ -226,7 +226,7 @@ TEST_F(SysfsBacklightControllerTest, UpdateToZeroBrightness) {
+ 
+   EXPECT_TRUE(bl.bl_->SetBrightness(0.0F));
+   EXPECT_EQ(bl.fake_->power_val(), std::to_string(FB_BLANK_UNBLANK));
+-  EXPECT_EQ(bl.fake_->brightness_val(), "0");
++  EXPECT_EQ(bl.fake_->brightness_val(), "41");
+ }
+ 
+ // If the hardware handles encoding (scale: linear), the Linear brightness
+@@ -245,7 +245,8 @@ TEST_F(SysfsBacklightControllerTest, SmartHardware) {
+   int step_size = max / step_num;
+   for (int i = 0; i <= max; i += step_size) {
+     EXPECT_TRUE(bl.bl_->SetBrightness(static_cast<float>(i) / max));
+-    EXPECT_NEAR(std::stoi(bl.fake_->brightness_val()), i, 1);
++    // 1% to 100% of max
++    EXPECT_NEAR(std::stoi(bl.fake_->brightness_val()), 100 + i * 0.99, 1);
+   }
+ }
+ 
+@@ -266,7 +267,7 @@ TEST_F(SysfsBacklightControllerTest, PassthroughHardware) {
+   for (int i = 0; i <= max; i += step_size) {
+     float brightness = static_cast<float>(i) / max;
+     EXPECT_TRUE(bl.bl_->SetBrightness(brightness));
+-    float expected = BacklightController::HlgOetf(brightness) * max;
++    float expected = 100 + BacklightController::HlgOetf(brightness) * 9900;
+     EXPECT_NEAR(std::stoi(bl.fake_->brightness_val()),
+                 static_cast<int>(expected), 1);
+   }

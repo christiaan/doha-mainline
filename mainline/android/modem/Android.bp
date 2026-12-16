@@ -74,7 +74,7 @@ cc_binary {
         "rmtfs/util.c",
     ],
     init_rc: ["doha-modem.rc"],
-    required: ["doha-rmtfs-prep", "doha-modem-rfs"],
+    required: ["doha-partition-ro", "doha-rmtfs-prep", "doha-modem-rfs"],
 }
 
 cc_binary {
@@ -95,8 +95,15 @@ cc_binary {
     srcs: ["qrtr/src/lookup.c"],
 }
 
-// Sets the kernel's read-only flag on the EFS partitions and passes the
-// boot slot to rmtfs; doha-modem.rc starts rmtfs only after it succeeded.
+// Sets the kernel's read-only flag on persist and the EFS partitions.
+sh_binary {
+    name: "doha-partition-ro",
+    vendor: true,
+    src: "doha-partition-ro.sh",
+}
+
+// Checks that flag and lays out the EFS for rmtfs; doha-modem.rc starts
+// rmtfs only after it succeeded.
 sh_binary {
     name: "doha-rmtfs-prep",
     vendor: true,

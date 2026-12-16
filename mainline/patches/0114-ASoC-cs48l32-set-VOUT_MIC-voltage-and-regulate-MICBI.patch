@@ -1,0 +1,112 @@
+From d8ec5ffa89648264ce814b4389b9f01e2eb3c34d Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 22:04:19 +0000
+Subject: [PATCH 114/115] ASoC: cs48l32: set VOUT_MIC voltage and regulate
+ MICBIAS1 from DT
+
+Mainline cs48l32 never writes LDO2_VSEL or MICB1_LVL/BYPASS/EXT_CAP, so
+MICBIAS1 always passes the 2.5 V VOUT_MIC through in bypass
+(MICBIAS_CTRL1 0x2410 = 0xe7 when on). The vendor tacna driver sets
+these from its micvdd/MICBIAS1 regulator nodes at probe. Write them at
+component probe from the new binding properties, through the regmap
+cache so runtime resume restores them. Without the properties nothing
+changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/sound/cs48l32_registers.h |  2 ++
+ sound/soc/codecs/cs48l32.c        | 56 +++++++++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+)
+
+diff --git a/include/sound/cs48l32_registers.h b/include/sound/cs48l32_registers.h
+index f29410fdf..f21f83643 100644
+--- a/include/sound/cs48l32_registers.h
++++ b/include/sound/cs48l32_registers.h
+@@ -358,8 +358,10 @@
+ #define CS48L32_LDO2_VSEL_SHIFT				 5
+ 
+ /* (0x2410) MICBIAS_CTRL1 */
++#define CS48L32_MICB1_EXT_CAP_MASK		0x00008000
+ #define CS48L32_MICB1_LVL_MASK			0x000001e0
+ #define CS48L32_MICB1_LVL_SHIFT				 5
++#define CS48L32_MICB1_BYPASS_MASK		0x00000002
+ #define CS48L32_MICB1_EN_SHIFT				 0
+ 
+ /* (0x2418) MICBIAS_CTRL5 */
+diff --git a/sound/soc/codecs/cs48l32.c b/sound/soc/codecs/cs48l32.c
+index cb094e64e..ce7c592e3 100644
+--- a/sound/soc/codecs/cs48l32.c
++++ b/sound/soc/codecs/cs48l32.c
+@@ -3517,6 +3517,58 @@ static int cs48l32_init_eq(struct cs48l32_codec *cs48l32_codec)
+ 	return ret;
+ }
+ 
++/*
++ * Optional VOUT_MIC (LDO2) voltage and MICBIAS1 regulation from the device
++ * tree. Without them the chip keeps its reset state: LDO2 at 2.5 V and
++ * MICBIAS1 in bypass, so the mics get the unfiltered VOUT_MIC. Boards whose
++ * mics want a regulated bias (as the vendor kernel's micvdd/MICBIAS1
++ * regulator nodes set up) give the voltages here.
++ */
++static int cs48l32_init_micbias(struct cs48l32_codec *cs48l32_codec)
++{
++	struct device *dev = cs48l32_codec->core.dev;
++	struct regmap *regmap = cs48l32_codec->core.regmap;
++	unsigned int val, mask;
++	u32 uv;
++	int ret;
++
++	if (!device_property_read_u32(dev, "cirrus,micvdd-microvolt", &uv)) {
++		/* LDO2_VSEL: 0x00-0x14 0.9-1.4 V in 25 mV, 0x15-0x27 1.5-3.3 V in 100 mV */
++		if (uv >= 900000 && uv <= 1400000 && !((uv - 900000) % 25000))
++			val = (uv - 900000) / 25000;
++		else if (uv >= 1500000 && uv <= 3300000 && !((uv - 1500000) % 100000))
++			val = 0x15 + (uv - 1500000) / 100000;
++		else
++			return dev_err_probe(dev, -EINVAL,
++					     "cirrus,micvdd-microvolt %u invalid\n", uv);
++
++		ret = regmap_update_bits(regmap, CS48L32_LDO2_CTRL1,
++					 CS48L32_LDO2_VSEL_MASK,
++					 val << CS48L32_LDO2_VSEL_SHIFT);
++		if (ret)
++			return ret;
++	}
++
++	if (!device_property_read_u32(dev, "cirrus,micbias1-microvolt", &uv)) {
++		if (uv < 1500000 || uv > 3000000 || (uv - 1500000) % 100000)
++			return dev_err_probe(dev, -EINVAL,
++					     "cirrus,micbias1-microvolt %u invalid\n", uv);
++
++		/* Regulated output: level set, bypass off */
++		mask = CS48L32_MICB1_LVL_MASK | CS48L32_MICB1_BYPASS_MASK |
++		       CS48L32_MICB1_EXT_CAP_MASK;
++		val = ((uv - 1500000) / 100000) << CS48L32_MICB1_LVL_SHIFT;
++		if (device_property_read_bool(dev, "cirrus,micbias1-ext-cap"))
++			val |= CS48L32_MICB1_EXT_CAP_MASK;
++
++		ret = regmap_update_bits(regmap, CS48L32_MICBIAS_CTRL1, mask, val);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ static int cs48l32_component_probe(struct snd_soc_component *component)
+ {
+ 	struct cs48l32_codec *cs48l32_codec = snd_soc_component_get_drvdata(component);
+@@ -3528,6 +3580,10 @@ static int cs48l32_component_probe(struct snd_soc_component *component)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = cs48l32_init_micbias(cs48l32_codec);
++	if (ret)
++		return ret;
++
+ 	for (i = 0; i < ARRAY_SIZE(cs48l32_dai); i++)
+ 		cs48l32_init_dai(cs48l32_codec, i);
+ 
+-- 
+2.53.0
+

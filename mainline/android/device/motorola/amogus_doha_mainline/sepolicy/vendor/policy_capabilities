@@ -1,0 +1,6 @@
+# Our kernel is newer than 6.18 and knows the memfd_file class, but uses it
+# only when the policy asks for it (as Cuttlefish's does). Without this a
+# memfd gets the label `tmpfs`, which AOSP's rules no longer cover: they
+# name the creator's memfd_file. The audio, codec and power HALs' fast
+# message queues and the sensors framework's were denied that way.
+policycap memfd_class;

@@ -229,8 +229,8 @@ unattended (`test-boot.sh bt`, logs
   firmware) when the HAL binds, and off when it closes. No Qualcomm HAL
   or vendor library.
 - **BD address: `doha_btaddr`** (product `btaddr/`, a small C
-  oneshot at `early-boot`, user `bluetooth` with `CAP_NET_ADMIN`): reads
-  `ro.boot.btmacaddr` and sends `MGMT_OP_SET_PUBLIC_ADDRESS` to the
+  oneshot at `early-boot`, user `bluetooth` with `CAP_NET_ADMIN`): gets
+  `ro.boot.btmacaddr` as its argument (#231) and sends `MGMT_OP_SET_PUBLIC_ADDRESS` to the
   unconfigured controller, the same step as the test init's `bt_up()`.
   It is needed because mgmt's `READ_INDEX_LIST` and `INDEX_ADDED` leave
   out unconfigured controllers (`net/bluetooth/mgmt.c`), and that is all
@@ -244,8 +244,7 @@ unattended (`test-boot.sh bt`, logs
     the kernel series stays upstreamable and needs no rebuild; Android's
     init has already parsed the bootloader's `androidboot.btmacaddr`; and
     the address is each phone's own, never hard-coded. Cost: one more
-    vendor daemon, which needs an SELinux domain before enforcing (init
-    logs "no domain transition" for it while permissive).
+    vendor daemon with its own SELinux domain (#231).
 - **Firmware:** `qca/cmbtfw10-12.tlv` and `qca/cmnv10-12.bin` (all
   WCN3950 files of the partition) in the **ramdisk** `/lib/firmware/qca/`,
   because `hci_qca` registers `hci0` and downloads them at 1.1 s, before
@@ -399,9 +398,6 @@ Owner checks afterwards (need the owner, the first makes sound):
   HCI needs SCO managed by audio and `BT SCO` devices in the audio
   policy; the modem's voice path is M11). The profiles of #199 still need the
   hardware run and the owner's checks above.
-- SELinux domain for `doha_btaddr` (and labels for the HAL's rfkill
-  and Bluetooth sockets: `hal_bluetooth_default` exists in the platform
-  policy).
 - The firmware comes from the test unit's partition backup. The files
   are the same as in the stock `BTFM.bin`, so every doha should accept
   them; mounting each phone's own `bluetooth` partition would remove

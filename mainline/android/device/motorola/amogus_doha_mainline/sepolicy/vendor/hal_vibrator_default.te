@@ -1,0 +1,10 @@
+# Clean-room vibrator HAL (#234), in AOSP's domain for a vibrator HAL.
+# It plays effects on the AW8695's force-feedback input node and looks for
+# it among /dev/input/event* by name. There is no separate label for that
+# node (its number differs per boot), so the ioctls are limited to what
+# that needs: not EVIOCGRAB and the like, which would take the touch
+# screen or keys away from Android.
+allow hal_vibrator_default input_device:dir r_dir_perms;
+allow hal_vibrator_default input_device:chr_file rw_file_perms;
+# EVIOCGNAME, EVIOCGBIT(EV_FF), EVIOCSFF
+allowxperm hal_vibrator_default input_device:chr_file ioctl { 0x4506 0x4535 0x4580 };

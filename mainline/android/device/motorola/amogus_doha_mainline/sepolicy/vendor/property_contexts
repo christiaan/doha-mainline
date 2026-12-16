@@ -2,3 +2,15 @@
 # that name in a BOARD_VENDOR_SEPOLICY_DIRS dir (as in device/motorola/amogus_doha). p1215a
 # had vendor_property_contexts, so the label was dropped: vendor_default_prop denial.
 vendor.usb.config    u:object_r:vendor_usb_config_prop:s0 exact string
+ro.vendor.boot_security_patch    u:object_r:vendor_boot_security_patch_level_prop:s0 exact string
+
+vendor.doha.audio.    u:object_r:vendor_doha_audio_prop:s0
+vendor.doha.efs_ro    u:object_r:vendor_doha_modem_prop:s0 exact string
+vendor.doha.ro.    u:object_r:vendor_doha_ro_prop:s0
+vendor.doha.sensors.registry    u:object_r:vendor_doha_sensors_prop:s0 exact string
+vendor.wlan.    u:object_r:vendor_wlan_version_prop:s0
+vendor.minigbm.    u:object_r:vendor_graphics_prop:s0
+vendor.mesa.    u:object_r:vendor_graphics_prop:s0
+# Read by SurfaceFlinger itself at start (SurfaceFlinger.cpp). We never set
+# it: with a label the read is allowed and the default (false) holds.
+vendor.display.vds_allow_hwc    u:object_r:vendor_graphics_prop:s0 exact bool

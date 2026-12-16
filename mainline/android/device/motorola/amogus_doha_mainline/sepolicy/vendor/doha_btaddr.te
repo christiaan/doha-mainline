@@ -1,0 +1,9 @@
+# doha_btaddr (#182): gives the unconfigured hci0 its address over the
+# Bluetooth management socket. init reads ro.boot.btmacaddr and passes it.
+type doha_btaddr, domain;
+type doha_btaddr_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_btaddr)
+
+allow doha_btaddr self:bluetooth_socket { create bind read write getattr setopt };
+# MGMT_OP_SET_PUBLIC_ADDRESS is for CAP_NET_ADMIN only
+allow doha_btaddr self:capability net_admin;

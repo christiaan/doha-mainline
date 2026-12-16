@@ -1,0 +1,77 @@
+From 238f73256128297d463374ef31ffe4dad37217bd Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 17:22:46 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125: add the RPM master stats
+
+Nothing shows which processor keeps the SoC out of its low-power states
+(doha #232): the RPM counts each master's sleeps and XO shutdowns in its
+message RAM, but sm6125.dtsi doesn't describe that area. Add the five
+slices and the debugfs driver's node.
+
+Addresses and order are those of the 4.14 tree (trinket-pm.dtsi,
+qcom,rpm-master-stats@45f0150: 4096 bytes apart, APSS, MPSS, ADSP, CDSP,
+TZ). The driver only reads them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 37 ++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 900b7fb9c..2d8d53c59 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -349,6 +349,20 @@ cluster_1_pd: power-domain-cpu-cluster1 {
+ 		};
+ 	};
+ 
++	rpm-master-stats {
++		compatible = "qcom,rpm-master-stats";
++		qcom,rpm-msg-ram = <&apss_master_stats>,
++				   <&mpss_master_stats>,
++				   <&adsp_master_stats>,
++				   <&cdsp_master_stats>,
++				   <&tz_master_stats>;
++		qcom,master-names = "APSS",
++				    "MPSS",
++				    "ADSP",
++				    "CDSP",
++				    "TZ";
++	};
++
+ 	rpm: remoteproc {
+ 		compatible = "qcom,sm6125-rpm-proc", "qcom,rpm-proc";
+ 
+@@ -1133,6 +1147,29 @@ bimc: interconnect@4480000 {
+ 		rpm_msg_ram: sram@45f0000 {
+ 			compatible = "qcom,rpm-msg-ram";
+ 			reg = <0x0 0x045f0000 0x0 0x7000>;
++			#address-cells = <1>;
++			#size-cells = <1>;
++			ranges = <0x0 0x0 0x045f0000 0x7000>;
++
++			apss_master_stats: sram@150 {
++				reg = <0x150 0x50>;
++			};
++
++			mpss_master_stats: sram@1150 {
++				reg = <0x1150 0x50>;
++			};
++
++			adsp_master_stats: sram@2150 {
++				reg = <0x2150 0x50>;
++			};
++
++			cdsp_master_stats: sram@3150 {
++				reg = <0x3150 0x50>;
++			};
++
++			tz_master_stats: sram@4150 {
++				reg = <0x4150 0x50>;
++			};
+ 		};
+ 
+ 		sdhc_1: mmc@4744000 {
+-- 
+2.53.0
+

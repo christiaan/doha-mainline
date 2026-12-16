@@ -202,6 +202,23 @@ DOHA_BT_FW_FILES := $(notdir $(wildcard $(DOHA_BT_FW)/cm*))
 PRODUCT_COPY_FILES += \
     $(foreach f,$(DOHA_BT_FW_FILES),$(DOHA_BT_FW)/$(f):$(TARGET_COPY_OUT_RAMDISK)/lib/firmware/qca/$(f)) \
     $(foreach f,$(DOHA_BT_FW_FILES),$(DOHA_BT_FW)/$(f):$(TARGET_COPY_OUT_VENDOR)/firmware/qca/$(f))
+# IPA and Venus firmware (ipa_fws.mdt/.bNN, venus.mdt/.bNN; from the
+# modem image, staged by build.sh sync with FW_MODEM=1; paths from the
+# DT's firmware-name of the ipa and venus nodes). Kernel combo-1216 has
+# both drivers built in, and they call request_firmware() at probe, long
+# before /vendor is mounted: IPA once (ipa_firmware_load; no deferral on
+# a missing file, the probe fails), Venus at probe and again at each
+# later core power-up. Hence both copies, as for Bluetooth: the ramdisk
+# /lib/firmware for the probe, /vendor/firmware (firmware_class.path) for
+# the reloads after the ramdisk is gone. ~0.9 MB (venus.b02 is 853 KiB);
+# no ramdisk copy is needed for the modem, ADSP or zap shader, which
+# are loaded by user space or after /vendor is up.
+DOHA_EARLY_FW_FILES := $(notdir $(wildcard \
+    $(addprefix $(DOHA_GPU_FW)/$(DOHA_GPU_ZAP_DST)/, \
+        ipa_fws.mdt ipa_fws.b[0-9][0-9] venus.mdt venus.b[0-9][0-9])))
+PRODUCT_COPY_FILES += \
+    $(foreach f,$(DOHA_EARLY_FW_FILES),$(DOHA_GPU_FW)/$(DOHA_GPU_ZAP_DST)/$(f):$(TARGET_COPY_OUT_RAMDISK)/lib/firmware/$(DOHA_GPU_ZAP_DST)/$(f)) \
+    $(foreach f,$(DOHA_EARLY_FW_FILES),$(DOHA_GPU_FW)/$(DOHA_GPU_ZAP_DST)/$(f):$(TARGET_COPY_OUT_VENDOR)/firmware/$(DOHA_GPU_ZAP_DST)/$(f))
 # Bluetooth profiles (#199). The stack (com.android.btservices) starts a
 # profile service only when its bluetooth.profile.*.enabled property is
 # true (btservice/Config.java); until #199 only GATT and ASHA (hearing
@@ -249,7 +266,7 @@ PRODUCT_VENDOR_PROPERTIES += \
 # registers wlan0 once its QMI service (WLFW) appears. build.sh sync puts
 # modem/Android.bp and the pinned sources into $(LOCAL_PATH)-modem.
 # - rmtfs (doha-modem.rc): read-only (-r) on each phone's own EFS
-#   partitions, after doha-rmtfs-prep has made them read-only in the
+#   partitions, after doha-partition-ro has made them read-only in the
 #   kernel; starts and stops the modem (-s).
 # - tqftpserv: the modem's files from /vendor/firmware, scratch files in
 #   /data/vendor/tmp/tqftpserv.
@@ -260,6 +277,7 @@ PRODUCT_PACKAGES += \
     rmtfs \
     tqftpserv \
     qrtr-lookup \
+    doha-partition-ro \
     doha-rmtfs-prep \
     doha-modem-rfs
 # Modem firmware, from the modem partition (staged by build.sh sync, like
@@ -315,7 +333,10 @@ PRODUCT_PACKAGES += \
     android.hardware.wifi-service \
     wpa_supplicant \
     hostapd \
+    iw_vendor \
     doha-wifi-hal
+# iw_vendor installs /vendor/bin/iw (external/iw/Android.bp, stem iw) for
+# doha-wifi-hal's wlan1 (#255); a vendor service shouldn't exec /system/bin/iw.
 # The HAL is started through doha-wifi-hal, which waits for wlan0 first
 # (goldfish's legacy HAL only sees the interfaces present when Wi-Fi
 # starts, and wlan0 comes with the modem). doha-wifi.rc overrides the
@@ -372,6 +393,11 @@ PRODUCT_PACKAGES += \
     android.hardware.security.keymint-service.nonsecure \
     android.hardware.usb-service.example \
     android.hardware.usb.gadget-service.example
+
+# KeyMint's boot patch level (#230), as Cuttlefish sets it: kernel and
+# ramdisk are built with the platform, so they share its level.
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.vendor.boot_security_patch=$(PLATFORM_SECURITY_PATCH)
 
 # USB accessory feature (#254): SystemServer starts UsbService (the
 # "usb" service MtpServer/UsbDeviceManager need for the MTP/PTP modes)
@@ -430,12 +456,48 @@ PRODUCT_VENDOR_PROPERTIES += \
 # goldfish set the same.
 PRODUCT_VENDOR_PROPERTIES += \
     media.c2.hal.selection=aidl
+# An encoder's input surface (screenrecord, screen casting, camera video)
+# comes from the OMX HAL by default, which doesn't exist here: CCodec then
+# uses a null surface and the app crashes. -1 selects CCodec's own one
+# (#238); Cuttlefish and goldfish set the same.
+PRODUCT_VENDOR_PROPERTIES += \
+    debug.stagefright.c2inputsurface=-1
+# Hardware video decode (#238): AOSP's external/v4l2_codec2 (Codec2 on
+# V4L2 stateful devices) on top of the mainline Venus driver (#223,
+# /dev/video1 = decoder), with patches/external/v4l2_codec2 for Venus.
+# DOHA_HW_VIDEO_DECODE := false leaves c2.v4l2.avc.decoder out, and apps
+# then use the software decoder: a broken hardware decoder takes all H.264
+# playback down, apps don't fall back by themselves. The module has its own
+# Soong namespace. First step: H.264 decode only; add the other
+# ro.vendor.v4l2_codec2.*.supported.* properties (hevc, vp8, vp9,
+# encoder.h264) and their XML entries one at a time after each passes.
+# The software c2.android.* codecs stay registered as the fallback (#203).
+# Components are only offered if the XML lists them AND the property is
+# true (V4L2ComponentStore.cpp:51). libv4l2_codec2_vendor_allocator is
+# optional (dlopen in VendorAllocatorLoader.cpp:17, only logs if absent)
+# and not in the tree, so it isn't added (the README still names it).
+DOHA_HW_VIDEO_DECODE := true
+PRODUCT_SOONG_NAMESPACES += external/v4l2_codec2
+PRODUCT_PACKAGES += \
+    android.hardware.media.c2-service-v4l2 \
+    libc2plugin_store
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/rootdir/media/media_codecs_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_c2.xml \
+    $(LOCAL_PATH)/rootdir/media/android.hardware.media.c2-extended-seccomp_policy:$(TARGET_COPY_OUT_VENDOR)/etc/seccomp_policy/android.hardware.media.c2-extended-seccomp_policy
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.vendor.v4l2_codec2.decoder.supported.h264=$(DOHA_HW_VIDEO_DECODE) \
+    ro.vendor.v4l2_codec2.decode_concurrent_instances=2
 # The HAL does no routing: doha-audio-init (rootdir/audio) starts the
 # ADSP and sets the speaker and capture mixer once at boot, with tinymix
 # and a capped speaker gain (the amp's protection firmware is untried).
-# tinyplay and tinycap are for tests on the raw card.
+# Only call audio is routed by the HAL itself, while the audio mode is
+# IN_CALL (#268, patches/hardware/interfaces/0002), and it selects the
+# earpiece or the speaker in a call (#224, 0003).
+# tinymix.vendor is the script's: SELinux allows no /system tools there
+# (#231). tinymix, tinyplay and tinycap are for tests on the raw card.
 PRODUCT_PACKAGES += \
     doha-audio-init \
+    tinymix.vendor \
     tinymix \
     tinyplay \
     tinycap

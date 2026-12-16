@@ -1,0 +1,52 @@
+From 3edff13bf10540aa47c84b96be1d1e8c64aed045 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 15:29:07 +0000
+Subject: [PATCH 119/121] ASoC: qdsp6: q6voice: no TX processing by default
+
+In a call the other side hears nothing, although the microphone path is
+powered and the ADSP refuses no command (doha_android#268). The driver
+asks for TX topology 0x10F71 (single mic echo cancelling and noise
+suppression), a module that needs calibration data we don't send, and may
+output silence without it.
+
+Ask for 0x10F70 (none), which the downstream 4.14 driver also uses when it
+has no calibration data (voice_get_topology()). The "TX Topology" controls
+can still select another one.
+
+That the topology causes the silence is not proven. Not tested on
+hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/qdsp6/q6voice.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
+index 164ab6854..7de7f7b3d 100644
+--- a/sound/soc/qcom/qdsp6/q6voice.c
++++ b/sound/soc/qcom/qdsp6/q6voice.c
+@@ -13,7 +13,7 @@
+ #include "q6mvm.h"
+ #include "q6voice-common.h"
+ 
+-#define VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS		0x00010F71
++#define VSS_IVOCPROC_TOPOLOGY_ID_NONE			0x00010F70
+ #define VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT		0x00010F77
+ 
+ struct q6voice_path_runtime {
+@@ -267,7 +267,11 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
+ 
+ 		p->v = v;
+ 		p->type = path;
+-		p->tx_topo = VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS;
++		/*
++		 * Without calibration data the downstream driver asks for no
++		 * TX processing.
++		 */
++		p->tx_topo = VSS_IVOCPROC_TOPOLOGY_ID_NONE;
+ 		p->rx_topo = VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT;
+ 		mutex_init(&p->lock);
+ 	}
+-- 
+2.53.0
+

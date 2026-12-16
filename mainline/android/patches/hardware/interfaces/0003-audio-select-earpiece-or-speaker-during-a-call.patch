@@ -1,0 +1,304 @@
+audio: select the earpiece or the speaker during a call (doha_android#224)
+
+With kernel patches 0117 and 0118 the sound card has the earpiece's
+amplifier, on the same PCM and I2S link as the speaker's, and a switch
+for each. The example HAL doesn't touch the mixer, so the device that the
+policy connects to the output stream had no effect.
+
+DohaCallAudio already sets the mixer for a call, on its own thread. Let
+it also select the amplifier: the old one off and verified before the new
+one goes on, so never both, and without reopening the voice PCMs. The
+earpiece only plays in the modes IN_CALL and IN_COMMUNICATION: media must
+never end up at an ear, or be inaudible, because of a routing mistake.
+The end of a call, a new HAL process and any failure go back to the
+speaker. Each pass reads the switches back while on the earpiece: a sound
+card that came back after an ADSP restart has the speaker on, so the
+output is applied again (the restart itself wakes nothing, the next event
+of a call does).
+
+The earpiece starts 21 dB below the kernel's limit; how loud that is at
+the ear is unknown. Without the switches (an older kernel) nothing
+changes: the speaker plays, and no new control is written.
+
+diff --git a/audio/aidl/default/Telephony.cpp b/audio/aidl/default/Telephony.cpp
+index fa34def..d15fead 100644
+--- a/audio/aidl/default/Telephony.cpp
++++ b/audio/aidl/default/Telephony.cpp
+@@ -52,7 +52,8 @@ ndk::ScopedAStatus Telephony::switchAudioMode(AudioMode in_mode) {
+     if (std::find(mSupportedAudioModes.begin(), mSupportedAudioModes.end(), in_mode) !=
+         mSupportedAudioModes.end()) {
+         LOG(DEBUG) << __func__ << ": " << toString(in_mode);
+-        primary::DohaCallAudio::getInstance().setInCall(in_mode == AudioMode::IN_CALL);
++        primary::DohaCallAudio::getInstance().setMode(in_mode == AudioMode::IN_CALL,
++                                                      in_mode == AudioMode::IN_COMMUNICATION);
+         return ndk::ScopedAStatus::ok();
+     }
+     LOG(ERROR) << __func__ << ": unsupported mode " << toString(in_mode);
+diff --git a/audio/aidl/default/primary/DohaCallAudio.cpp b/audio/aidl/default/primary/DohaCallAudio.cpp
+index 9ce09aa..0109807 100644
+--- a/audio/aidl/default/primary/DohaCallAudio.cpp
++++ b/audio/aidl/default/primary/DohaCallAudio.cpp
+@@ -57,6 +57,23 @@ constexpr int kDigitalCap = 769;
+ constexpr int kDigitalCall = 673;
+ constexpr char kDigitalCallProperty[] = "vendor.doha.callaudio.spk_volume";
+ 
++// The two amplifiers. Only there if the kernel has the earpiece in its card.
++constexpr char kSpeakerSwitch[] = "Speaker Switch";
++constexpr char kEarpieceSwitch[] = "Earpiece Switch";
++
++// Earpiece gain, for a speaker that is held against an ear: analog 1.5 dB and
++// digital -24 dB, 21 dB below the limit that the kernel puts on these controls
++// (analog 4, digital 769). Its level at the ear has not been measured. The
++// property sets another digital gain, read at each switch to the earpiece.
++// Idle is the kernel's start value.
++constexpr char kEarpieceAnalogGain[] = "RCV Analog PCM Volume";
++constexpr char kEarpieceDigitalGain[] = "RCV Digital PCM Volume";
++constexpr int kEarpieceAnalog = 1;
++constexpr int kEarpieceDigitalCap = 769;
++constexpr int kEarpieceDigitalCall = 625;
++constexpr int kEarpieceDigitalIdle = 577;
++constexpr char kEarpieceProperty[] = "vendor.doha.callaudio.earpiece_volume";
++
+ // Digital gain of the microphone's decimator: 84 is 0 dB, 0 is -84 dB.
+ constexpr char kMicGain[] = "TX_DEC0 Volume";
+ constexpr int kMicGainOn = 84;
+@@ -97,6 +114,38 @@ bool setMicGain(struct mixer* mixer, bool mute) {
+     return set(mixer, kMicGain, mute ? kMicGainMuted : kMicGainOn);
+ }
+ 
++bool hasEarpiece(struct mixer* mixer) {
++    return mixer_get_ctl_by_name(mixer, kEarpieceSwitch) != nullptr &&
++           mixer_get_ctl_by_name(mixer, kSpeakerSwitch) != nullptr;
++}
++
++// Always switches the one off, and checks that, before the other goes on.
++bool selectSpeaker(struct mixer* mixer) {
++    const bool off = set(mixer, kEarpieceSwitch, 0);
++    // Also if it is stuck on: then at least quiet.
++    set(mixer, kEarpieceAnalogGain, kEarpieceAnalog);
++    set(mixer, kEarpieceDigitalGain, kEarpieceDigitalIdle);
++    return off && set(mixer, kSpeakerSwitch, 1);
++}
++
++bool selectEarpiece(struct mixer* mixer) {
++    const int volume = ::android::base::GetIntProperty(kEarpieceProperty, kEarpieceDigitalCall, 0,
++                                                       kEarpieceDigitalCap);
++    return set(mixer, kSpeakerSwitch, 0) && set(mixer, kEarpieceAnalogGain, kEarpieceAnalog) &&
++           set(mixer, kEarpieceDigitalGain, volume) && set(mixer, kEarpieceSwitch, 1);
++}
++
++// Reads the switches back: after an ADSP restart the card is new and starts with
++// the speaker on, whatever was applied before.
++bool outputIs(struct mixer* mixer, bool earpiece) {
++    if (!hasEarpiece(mixer)) return true;
++    const auto on = [mixer](const char* name) {
++        struct mixer_ctl* ctl = mixer_get_ctl_by_name(mixer, name);
++        return ctl != nullptr && mixer_ctl_get_value(ctl, 0) == 1;
++    };
++    return on(kEarpieceSwitch) == earpiece && on(kSpeakerSwitch) == !earpiece;
++}
++
+ struct pcm* openVoicePcm(unsigned int direction) {
+     // The only format the front end takes; no data is ever transferred.
+     struct pcm_config config = {};
+@@ -128,10 +177,19 @@ DohaCallAudio::DohaCallAudio() {
+     std::thread([this] { run(); }).detach();
+ }
+ 
+-void DohaCallAudio::setInCall(bool inCall) {
++void DohaCallAudio::setMode(bool inCall, bool inCommunication) {
+     std::lock_guard l(mLock);
+-    if (mInCall == inCall) return;
++    if (mInCall == inCall && mInCommunication == inCommunication) return;
+     mInCall = inCall;
++    mInCommunication = inCommunication;
++    mGeneration++;
++    mCond.notify_one();
++}
++
++void DohaCallAudio::setEarpiece(bool earpiece) {
++    std::lock_guard l(mLock);
++    if (mEarpiece == earpiece) return;
++    mEarpiece = earpiece;
+     mGeneration++;
+     mCond.notify_one();
+ }
+@@ -156,6 +214,8 @@ void DohaCallAudio::run() {
+         const uint32_t generation = mGeneration;
+         const bool inCall = mInCall;
+         const bool micMute = mMicMute;
++        // Outside a call everything plays on the speaker, whatever the policy says.
++        bool earpiece = mEarpiece && (mInCall || mInCommunication);
+         l.unlock();
+ 
+         bool retry = false;
+@@ -164,7 +224,7 @@ void DohaCallAudio::run() {
+             active = false;
+             attempts = 0;
+         } else if (!active && attempts < kMaxAttempts) {
+-            active = start(micMute);
++            active = start(micMute, earpiece);
+             appliedMute = micMute;
+             if (!active) {
+                 stop();
+@@ -185,6 +245,23 @@ void DohaCallAudio::run() {
+             }
+         }
+ 
++        // Without call audio a call leaves the output on the speaker.
++        if (inCall && !active) earpiece = false;
++        if (earpiece != mOnEarpiece) mOutputFailures = 0;
++        // The earpiece is only trusted if the card says so: a card that came back
++        // after an ADSP restart has the speaker on. (The speaker needs no check:
++        // it is what a new card starts with.)
++        bool reapply = earpiece != mOnEarpiece || mOutputFailures > 0;
++        if (!reapply && earpiece) {
++            const auto mixer = openMixer();
++            reapply = mixer == nullptr || !outputIs(mixer.get(), earpiece);
++            if (reapply) LOG(WARNING) << "the card is not on the earpiece, applying it again";
++        }
++        if (reapply) {
++            applyOutput(openMixer().get(), earpiece);
++            if (mOutputFailures > 0 && mOutputFailures < kMaxAttempts) retry = true;
++        }
++
+         l.lock();
+         const auto changed = [&] { return mGeneration != generation; };
+         if (retry) {
+@@ -195,7 +272,33 @@ void DohaCallAudio::run() {
+     }
+ }
+ 
+-bool DohaCallAudio::start(bool micMute) {
++// Selects the amplifier; the PCMs of a call or a stream stay open. If the
++// earpiece fails, the output goes back to the speaker. Returns false if it
++// isn't known to be in either state: then at most one of the two is on, or the
++// earpiece's switch is stuck and the speaker stays off.
++bool DohaCallAudio::applyOutput(struct mixer* mixer, bool earpiece) {
++    bool ok;
++    if (mixer == nullptr) {
++        // No card (ADSP restart). The next one starts on the speaker.
++        ok = !earpiece;
++    } else if (!hasEarpiece(mixer)) {
++        // A kernel without the earpiece: the speaker is all there is.
++        if (earpiece) LOG(WARNING) << "no earpiece in the sound card, using the speaker";
++        ok = true;
++    } else if (earpiece && selectEarpiece(mixer)) {
++        LOG(INFO) << "output: earpiece";
++        ok = true;
++    } else {
++        if (earpiece) LOG(ERROR) << "earpiece failed, using the speaker";
++        ok = selectSpeaker(mixer);
++        if (ok && (mOnEarpiece || earpiece)) LOG(INFO) << "output: speaker";
++    }
++    mOnEarpiece = earpiece;
++    mOutputFailures = ok ? 0 : mOutputFailures + 1;
++    return ok;
++}
++
++bool DohaCallAudio::start(bool micMute, bool earpiece) {
+     const auto mixer = openMixer();
+     if (mixer == nullptr) {
+         LOG(ERROR) << "no sound card";
+@@ -209,6 +312,9 @@ bool DohaCallAudio::start(bool micMute) {
+                                                        kDigitalCap);
+     if (!set(m, kAnalogGain, kAnalogCap) || !set(m, kDigitalGain, volume)) return false;
+ 
++    // After the speaker's gain, so that a switch to it during the call is safe.
++    if (!applyOutput(m, earpiece)) return false;
++
+     // Main microphone: WCD9370 ADC1 over SoundWire to the TX macro's
+     // decimator 0, as in mic-test.sh (#224). Powered only while a capture
+     // runs, so stop() leaves it set.
+@@ -250,6 +356,8 @@ void DohaCallAudio::stop() {
+         set(mixer.get(), kDownlinkRoute, 0);
+         set(mixer.get(), kUplinkRoute, 0);
+         setMicGain(mixer.get(), false);
++        // Off the earpiece before the speaker's gain goes up.
++        applyOutput(mixer.get(), false);
+         set(mixer.get(), kDigitalGain, kDigitalCap);
+     }
+     release_wake_lock(kWakeLock);
+diff --git a/audio/aidl/default/primary/DohaCallAudio.h b/audio/aidl/default/primary/DohaCallAudio.h
+index 91c84c4..b6ab1ac 100644
+--- a/audio/aidl/default/primary/DohaCallAudio.h
++++ b/audio/aidl/default/primary/DohaCallAudio.h
+@@ -20,6 +20,7 @@
+ #include <cstdint>
+ #include <mutex>
+ 
++struct mixer;
+ struct pcm;
+ 
+ namespace aidl::android::hardware::audio::core::primary {
+@@ -37,12 +38,19 @@ namespace aidl::android::hardware::audio::core::primary {
+  * seconds to time out and audioserver aborts on slow HAL calls. The PCMs
+  * belong to this process, so the kernel ends the session if it dies; the next
+  * HAL process then puts the mixer back.
++ *
++ * It also selects the earpiece or the speaker amplifier (doha_android#224):
++ * both hang on the same link, and a mixer switch each says which one plays.
++ * Never both, and the earpiece only in a call (cellular or VoIP).
+  */
+ class DohaCallAudio {
+   public:
+     static DohaCallAudio& getInstance();
+ 
+-    void setInCall(bool inCall);
++    // Audio mode: a cellular call (IN_CALL), a VoIP call (IN_COMMUNICATION) or neither.
++    void setMode(bool inCall, bool inCommunication);
++    // The device that the framework connected to the output stream.
++    void setEarpiece(bool earpiece);
+     void setMicMute(bool mute);
+ 
+   private:
+@@ -50,19 +58,24 @@ class DohaCallAudio {
+     [[noreturn]] void run();
+ 
+     // Worker thread only.
+-    bool start(bool micMute);
++    bool start(bool micMute, bool earpiece);
+     void stop();
++    bool applyOutput(struct mixer* mixer, bool earpiece);
+ 
+     std::mutex mLock;
+     std::condition_variable mCond;
+     // Guarded by mLock. mGeneration counts the requests.
+     bool mInCall = false;
++    bool mInCommunication = false;
++    bool mEarpiece = false;
+     bool mMicMute = false;
+     uint32_t mGeneration = 0;
+ 
+     // Worker thread only.
+     struct pcm* mPlayback = nullptr;
+     struct pcm* mCapture = nullptr;
++    bool mOnEarpiece = false;  // what was last asked of applyOutput()
++    int mOutputFailures = 0;   // since it last worked
+ };
+ 
+ }  // namespace aidl::android::hardware::audio::core::primary
+diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
+index ac0d302..af06ada 100644
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -26,6 +26,7 @@
+ #include <error/expected_utils.h>
+ 
+ #include "core-impl/StreamPrimary.h"
++#include "primary/DohaCallAudio.h"
+ 
+ using aidl::android::hardware::audio::common::SinkMetadata;
+ using aidl::android::hardware::audio::common::SourceMetadata;
+@@ -158,6 +159,11 @@ ndk::ScopedAStatus StreamPrimary::setConnectedDevices(const ConnectedDevices& de
+         if (streamDataProcessor != nullptr) {
+             streamDataProcessor->setAudioDevice(devices[0]);
+         }
++        // Earpiece and speaker are one PCM, the mixer selects the amplifier.
++        if (!mIsInput) {
++            primary::DohaCallAudio::getInstance().setEarpiece(
++                    devices[0].type.type == AudioDeviceType::OUT_SPEAKER_EARPIECE);
++        }
+     }
+     return StreamAlsaMonoPipe::setConnectedDevices(devices);
+ }

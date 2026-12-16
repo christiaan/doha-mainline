@@ -1,0 +1,2 @@
+# keystore2 gets the software gatekeeper's shared secret, so it is a client.
+hal_client_domain(keystore, hal_gatekeeper)

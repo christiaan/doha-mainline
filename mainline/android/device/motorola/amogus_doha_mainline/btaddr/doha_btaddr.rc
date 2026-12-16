@@ -4,7 +4,7 @@
 # 500 ms, so the order doesn't matter beyond that. user bluetooth with
 # NET_ADMIN: the mgmt socket only accepts SET_PUBLIC_ADDRESS from a
 # process with that capability.
-service doha_btaddr /vendor/bin/doha_btaddr
+service doha_btaddr /vendor/bin/doha_btaddr ${ro.boot.btmacaddr:-none}
     user bluetooth
     group bluetooth
     capabilities NET_ADMIN

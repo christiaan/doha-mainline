@@ -12,51 +12,36 @@
 # tqftpserv-populate-readwrite.
 #
 # persist holds per-device calibration and IDs and must never be
-# written: the kernel read-only flag is set first, then it is mounted
-# ro,noload (plain ro can still replay the ext4 journal, which writes)
-# at a private 0700 mountpoint, nothing is logged but counts, and the
-# block device stays read-only afterwards.
+# written: doha-modem.rc sets the kernel read-only flag first
+# (doha-partition-ro), then init mounts it ro,noload (plain ro can still
+# replay the ext4 journal, which writes) on /mnt/vendor/persist-ro for the
+# time this runs. SELinux lets only init mount, and no vendor service
+# ignore file modes, so this runs as the files' owner (uid 2903, the modem
+# on stock). Nothing is logged but counts.
 #
 # Only when the destination has no .complete marker (first boot after a
 # wipe): later boots keep the files the modem changed in /data.
-dev=/dev/block/by-name/persist
 mnt=/mnt/vendor/persist-ro
 dst=/data/vendor/tmp/tqftpserv
 tag=doha-modem-rfs
 
 umask 077
-mkdir -p "$dst" && chmod 0700 "$dst" || exit 1
-# On every boot, before any early exit: the flag is gone after a reboot.
-if ! blockdev --setro "$dev" || [ "$(blockdev --getro "$dev")" != 1 ]; then
-	log -p e -t $tag "$dev: could not make it read-only, not copying"
-	exit 1
-fi
-# A copy that crashed halfway must not count as done: the files are
-# copied into a sibling temp dir and renamed into place, so $dst either
-# is complete or doesn't exist (a stale temp dir from a crash is wiped).
 tmp=$dst.new
 if [ -f "$dst/.complete" ]; then
 	log -p i -t $tag "$dst complete, keeping the modem's files"
 	exit 0
 fi
 rm -rf "$tmp"
-mkdir -p "$mnt" && chmod 0700 "$mnt" || exit 1
-if ! mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$dev" "$mnt"; then
-	log -p e -t $tag "$dev: read-only mount failed, /readwrite stays empty"
-	exit 1
-fi
 mkdir -p "$tmp" && chmod 0700 "$tmp"
 if [ -d "$mnt/rfs/msm/mpss" ] && cp -a "$mnt/rfs/msm/mpss/." "$tmp/"; then
 	n=$(ls -A "$tmp" | wc -l)
 	touch "$tmp/.complete"
-	# $dst exists (empty or partial, made above): replace it atomically-ish
+	# $dst exists (empty or partial, made by init): replace it atomically-ish
 	rm -rf "$dst" && mv "$tmp" "$dst" &&
 		log -p i -t $tag "copied $n entries from persist rfs/msm/mpss"
 else
-	log -p e -t $tag "copy from persist rfs/msm/mpss failed"
+	log -p e -t $tag "copy from persist rfs/msm/mpss failed, /readwrite stays empty"
 	rm -rf "$tmp"
 fi
-umount "$mnt"
-rmdir "$mnt"
 mkdir -p "$dst" && chmod 0700 "$dst"
 exit 0

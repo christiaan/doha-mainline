@@ -1,0 +1,93 @@
+From 666d4ef8a4af23effc622b2adbe7661db33a24b0 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 20:56:28 +0000
+Subject: [PATCH 088/115] arm64: dts: qcom: sm6125-motorola-doha: link the
+ built-in microphones
+
+Add the capture link for the WCD9370 (TX_CODEC_DMA_TX_3 with the
+WCD's TX DAI, the TX SoundWire master and the TX macro, as on
+qcm6490-idp) and a MultiMedia3 front end for it. MultiMedia1 already
+carries the primary MI2S capture route (amp IMON/VMON, used by the
+userspace audio set-up), and one front end routed to two back ends
+does not work with q6routing, so the mics get their own PCM device
+(2); MultiMedia1 and 2 keep their numbers.
+
+The mics are biased by the CS48L31, not the WCD: the stock path turns
+on "Tacana BIAS1A Enable Switch" for the main mic. Mainline cs48l32
+has the MICBIAS1A/1B supply widgets instead, so route AMIC1 (main,
+handset-mic) to MICBIAS1A and AMIC3 (second, speaker-mic) to MICBIAS1B
+at card level; DAPM then powers the bias only while a mic is recorded.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 33 +++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 10d842dc9..04d9a20bb 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -175,6 +175,12 @@ wcd9370: audio-codec {
+ 	 * clocks). Capture comes back the same way: the amplifier's
+ 	 * current and voltage monitors (IMON/VMON) can be routed to
+ 	 * MultiMedia capture. The earpiece amplifier is not linked yet.
++	 *
++	 * The built-in mics: WCD9370 -> SoundWire -> TX macro ->
++	 * TX_CODEC_DMA_TX_3, captured through MultiMedia3 (PCM device 2) so
++	 * the MI2S capture route on MultiMedia1 can stay. Their bias is the
++	 * CS48L31's MICBIAS1A (main mic, AMIC1) and MICBIAS1B (second mic,
++	 * AMIC3), as the stock path's "Tacana BIAS1A Enable Switch".
+ 	 */
+ 	sound {
+ 		compatible = "motorola,doha-sndcard";
+@@ -182,6 +188,9 @@ sound {
+ 		pinctrl-0 = <&pri_mi2s_active>;
+ 		pinctrl-names = "default";
+ 
++		audio-routing = "AMIC1", "MICBIAS1A",
++				"AMIC3", "MICBIAS1B";
++
+ 		mm1-dai-link {
+ 			link-name = "MultiMedia1";
+ 
+@@ -198,6 +207,14 @@ cpu {
+ 			};
+ 		};
+ 
++		mm3-dai-link {
++			link-name = "MultiMedia3";
++
++			cpu {
++				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
++			};
++		};
++
+ 		pri-mi2s-dai-link {
+ 			link-name = "Primary MI2S Playback";
+ 
+@@ -230,6 +247,22 @@ codec {
+ 			};
+ 		};
+ 
++		wcd-capture-dai-link {
++			link-name = "WCD Capture";
++
++			cpu {
++				sound-dai = <&q6afedai TX_CODEC_DMA_TX_3>;
++			};
++
++			platform {
++				sound-dai = <&q6routing>;
++			};
++
++			codec {
++				sound-dai = <&wcd9370 1>, <&swr1 0>, <&lpass_tx_macro 0>;
++			};
++		};
++
+ 		speaker-dai-link {
+ 			link-name = "Speaker Amp";
+ 
+-- 
+2.53.0
+

@@ -240,21 +240,22 @@ staged the ADSP firmware with `FW_SENSORS=0`). What S3 adds, all under
   (it logs every file the DSP opens); add the cflag to debug.
   `device.mk` installs `hexagonrpcd`, `ssc-list`, `ssc-stream` (in
   `/vendor/bin`, for `adb shell`) and the two scripts.
-- **Tree:** `doha-sensors-prep` (init `exec` at `post-fs-data`, as root)
+- **Tree:** `doha-sensors-prep` (init `exec` at `post-fs-data`, as
+  `system`)
   builds `/data/vendor/sensors/tree` afresh every boot: `sns_reg.conf`
   (Motorola's `sns_reg_config`, copied into the image as
   `/vendor/etc/hexagonrpcd/sensors/sns_reg.conf` from the vendor tree,
   as the touch firmware is), empty `sensors/config`, the six `socinfo/`
   values written by the script, and **the registry copied from the
-  phone's own persist**: `blockdev --setro`, `mount -t ext4
-  ro,noload,nosuid,nodev,noexec` at a private 0700 mountpoint, copy of
-  `sensors/registry/registry/`, unmount. persist is never written and no
+  phone's own persist**: `doha-sensors.rc` sets the read-only flag
+  (`doha-partition-ro`, MODEM.md) and mounts it `ext4
+  ro,noload,nosuid,nodev,noexec` at a private 0700 mountpoint, the
+  script copies `sensors/registry/registry/`, init unmounts. persist is never written and no
   registry is in any image, so every unit serves its own calibration
   (this also settles "Variant safety" above for the Android image).
   If the copy fails the tree is built with an empty registry and the
   service still starts; property `vendor.doha.sensors.registry` is
-  `persist` or `none`. The registry in the tree is writable by nobody
-  but root and is served read only, so calibration the DSP writes is
+  `persist` or `none`. The registry in the tree is served read only, so calibration the DSP writes is
   dropped, as in the initramfs.
 - **Service:** `doha-sensors.rc`, `vendor.hexagonrpcd`, user and group
   `system` (it needs only the fastrpc node, now `0660 system system`
@@ -275,12 +276,9 @@ staged the ADSP firmware with `FW_SENSORS=0`). What S3 adds, all under
 - **SELinux:** `sepolicy/vendor/doha_sensors.te` and `file_contexts`:
   domains `doha_hexagonrpcd` and `doha_sensors_prep`, label
   `fastrpc_device` for the nodes, `doha_sensors_data_file` for
-  `/data/vendor/sensors`. Both domains are `permissive`, like the rest
-  of the product; the rules are written from what the programs do, not
-  from denials. Needed before enforcing: property contexts for
-  `vendor.doha.sensors.*`, the persist block device label for prep, the
-  QRTR sockets (`qipcrtr_socket`) for whatever runs ssc-list/ssc-stream
-  or the S4 HAL.
+  `/data/vendor/sensors`. No longer `permissive` domains since #231
+  (ANDROID-USERSPACE.md section 24). `ssc-list` and `ssc-stream` have no
+  domain; they run from a root shell (`su`).
 
 Needs the phone (not done): a build (`build.sh sync` then the image
 build) and a boot of it; then `adb shell ssc-list` should show the 57
@@ -411,7 +409,7 @@ hard-coded, names and vendor come from the attributes):
 (accelerometer, gyroscope, compass, light, proximity). No other
 sensors HAL is in the product (the 4.14 build's multihal is not).
 SELinux: `sepolicy/vendor/hal_sensors_doha.te` (`hal_server_domain(..,
-hal_sensors)`, permissive, `qipcrtr_socket`, `wakelock_use`,
+hal_sensors)`, `qipcrtr_socket`, `wakelock_use`,
 `block_suspend`; reading `vendor_default_prop` for the `vendor.doha.sensors.*`
 properties is a guess) and the binary's label in `file_contexts`.
 

@@ -1,0 +1,34 @@
+From 0df28b524d4eb0b40a149a9821bdd20299ae5dcc Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 13:10:15 +0000
+Subject: [PATCH] ASoC: qdsp6: q6voice: check the v3 CVP session for an error
+ pointer
+
+q6cvp_session_create_v3() returns an ERR_PTR on failure, never NULL, so
+the NULL check let a refused session through and the next call
+dereferenced the error pointer. Return it to the caller, which already
+checks IS_ERR().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/qdsp6/q6voice.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
+index 461a5eceb..164ab6854 100644
+--- a/sound/soc/qcom/qdsp6/q6voice.c
++++ b/sound/soc/qcom/qdsp6/q6voice.c
+@@ -52,8 +52,8 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
+ 	struct q6voice_session *cvp;
+ 
+ 	cvp = q6cvp_session_create_v3(type, tx_port, rx_port, tx_topo, rx_topo);
+-	if (cvp == NULL)
+-		return NULL;
++	if (IS_ERR(cvp))
++		return cvp;
+ 
+ 	q6cvp_send_channel_info(cvp, false);
+ 	q6cvp_send_channel_info(cvp, true);
+-- 
+2.53.0
+

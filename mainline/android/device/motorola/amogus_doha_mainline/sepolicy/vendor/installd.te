@@ -1,0 +1,4 @@
+# installd asks every mounted block device whether it has quotas
+# (QuotaUtils.cpp) and skips those that say no. fsg is read-only and has
+# none, so a refusal is the same answer: silence it, don't allow it.
+dontaudit installd doha_fsg_file:filesystem quotaget;

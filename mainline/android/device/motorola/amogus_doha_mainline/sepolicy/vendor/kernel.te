@@ -1,0 +1,10 @@
+# Firmware for the GPU, Bluetooth, Wi-Fi, the remote processors, the video
+# decoder and the vibrator.
+allow kernel vendor_firmware_file:dir search;
+allow kernel vendor_firmware_file:file r_file_perms;
+allow kernel vendor_firmware_file:system firmware_load;
+
+# kdevtmpfs fills its own private devtmpfs. Android doesn't mount it: the
+# nodes in /dev are ueventd's.
+dontaudit kernel device:dir { add_name create remove_name rmdir write };
+dontaudit kernel device:{ blk_file chr_file } { create setattr unlink };

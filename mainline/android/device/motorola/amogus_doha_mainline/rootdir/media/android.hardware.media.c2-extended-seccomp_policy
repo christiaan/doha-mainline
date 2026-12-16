@@ -1,0 +1,16 @@
+# Extra syscalls for android.hardware.media.c2-service-v4l2 (#238), on top
+# of the arm64 default policy (frameworks/av/media/codec2/hal/services/
+# seccomp_policy). external/v4l2_codec2/README.md lists the same set for
+# 32-bit ARM; these are the arm64 names. Not built or tested: the first
+# run will show more (logcat "SECCOMP" / dmesg "audit: type=1326"), add
+# them here one by one.
+epoll_create1: 1
+epoll_ctl: 1
+epoll_pwait: 1
+eventfd2: 1
+pselect6: 1
+getcwd: 1
+statfs: 1
+sysinfo: 1
+fcntl: 1
+dup3: 1

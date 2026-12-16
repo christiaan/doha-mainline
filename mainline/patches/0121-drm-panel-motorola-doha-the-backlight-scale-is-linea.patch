@@ -1,0 +1,49 @@
+From 0e3a3878136661591cfbaafc3c1efe94a2225f23 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 15:29:08 +0000
+Subject: [PATCH 121/121] drm/panel: motorola-doha: the backlight scale is
+ linear
+
+User space can't tell how the light follows the level while "scale" reads
+"unknown". Android's composer then assumes a panel that expects a
+perceptual signal and bends the value: 0.1 gave level 2228 of 4095, almost
+half of the full light (doha_android#285).
+
+Measured on the FT8719 with the light sensor: 46 lux at 4095, 20 at 2000,
+7.6 at 1000, 2.2 at 400. That is much closer to linear than to a
+perceptual curve. The HX83112A has the same level range in the stock
+firmware, which treats both panels alike; its light was not measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c   | 1 +
+ drivers/gpu/drm/panel/panel-motorola-doha-hx83112a.c | 1 +
+ 2 files changed, 2 insertions(+)
+
+diff --git a/drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c b/drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c
+index e2ef9a611..235c67a15 100644
+--- a/drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c
++++ b/drivers/gpu/drm/panel/panel-motorola-doha-ft8719.c
+@@ -299,6 +299,7 @@ doha_ft8719_create_backlight(struct mipi_dsi_device *dsi)
+ 		.type = BACKLIGHT_RAW,
+ 		.brightness = 4095,
+ 		.max_brightness = 4095,
++		.scale = BACKLIGHT_SCALE_LINEAR,
+ 	};
+ 
+ 	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
+diff --git a/drivers/gpu/drm/panel/panel-motorola-doha-hx83112a.c b/drivers/gpu/drm/panel/panel-motorola-doha-hx83112a.c
+index 5443e8356..cc9659393 100644
+--- a/drivers/gpu/drm/panel/panel-motorola-doha-hx83112a.c
++++ b/drivers/gpu/drm/panel/panel-motorola-doha-hx83112a.c
+@@ -266,6 +266,7 @@ doha_hx83112a_create_backlight(struct mipi_dsi_device *dsi)
+ 		.type = BACKLIGHT_RAW,
+ 		.brightness = 4095,
+ 		.max_brightness = 4095,
++		.scale = BACKLIGHT_SCALE_LINEAR,
+ 	};
+ 
+ 	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
+-- 
+2.53.0
+

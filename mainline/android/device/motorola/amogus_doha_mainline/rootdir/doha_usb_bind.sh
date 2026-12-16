@@ -20,43 +20,80 @@ G=/config/usb_gadget/g1
 C=$G/configs/b.1
 
 # "verify" mode (init.doha.rc's ncm actions, which write the UDC from init
-# itself): only read the UDC back and log if the bind did not take.
+# itself): read the UDC back; sys.usb.state is set only if the bind took,
+# so the HAL's wait times out (an error to the framework) when it did not.
 if [ "$1" = verify ]; then
-    if [ "$(cat $G/UDC 2>/dev/null)" != "$(getprop sys.usb.controller)" ]; then
+    if [ "$(cat $G/UDC 2>/dev/null)" = "$(getprop sys.usb.controller)" ]; then
+        setprop sys.usb.state "$(getprop sys.usb.config)"
+    else
         msg="UDC bind FAILED for $(getprop sys.usb.config): $G/UDC reads '$(cat $G/UDC 2>/dev/null)', want '$(getprop sys.usb.controller)'"
         log -p e -t doha_usb_bind "$msg"
         echo "doha_usb_bind: $msg" > /dev/kmsg 2>/dev/null
     fi
     exit 0
 fi
-case "$(getprop sys.usb.config)" in
-ffsptp*) dir=ptp ;;
-*) dir=mtp ;;
-esac
-cfg=$(getprop sys.usb.config)
-ep=/dev/usb-ffs/$dir/ep3
-i=0
-while [ ! -e "$ep" ] && [ $i -lt 50 ]; do
-    sleep 0.1
-    i=$((i + 1))
-done
-if [ -e "$ep" ]; then
-    # the config may have changed while waiting: don't bind a stale one
-    if [ "$(getprop sys.usb.config)" = "$cfg" ]; then
-        echo "$(getprop sys.usb.controller)" > $G/UDC
-        # a failed write (busy, no such UDC) is not an error to sh: read
-        # the UDC name back and say so, and only then claim the state
-        if [ "$(cat $G/UDC 2>/dev/null)" = "$(getprop sys.usb.controller)" ]; then
-            setprop sys.usb.state "$cfg"
-            log -t doha_usb_bind "bound $cfg after $i x 100 ms"
-        else
-            msg="UDC bind FAILED for $cfg: $G/UDC reads '$(cat $G/UDC 2>/dev/null)', want '$(getprop sys.usb.controller)'"
-            log -p e -t doha_usb_bind "$msg"
-            echo "doha_usb_bind: $msg" > /dev/kmsg 2>/dev/null
-        fi
+# One instance only: init ignores "start" of a running oneshot service, so
+# a mode switch while this script still polls (ffsmtp -> ffsptp within 5 s)
+# would otherwise leave the new mode unbound. The loop re-reads the config
+# after every wait and follows it; it leaves only when the config is not an
+# ffs one any more (the new mode has its own binder) or the bind is done
+# and the config did not change under it (#254, review of #272).
+tries=0
+while :; do
+    cfg=$(getprop sys.usb.config)
+    case "$cfg" in
+    ffsptp*) dir=ptp ;;
+    ffsmtp*) dir=mtp ;;
+    *) exit 0 ;;
+    esac
+    ep=/dev/usb-ffs/$dir/ep3
+    i=0
+    while [ ! -e "$ep" ] && [ $i -lt 50 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    # the config may have changed while waiting: don't bind a stale one,
+    # go round again for the new one (start was a no-op while we ran)
+    if [ "$(getprop sys.usb.config)" != "$cfg" ]; then
+        log -t doha_usb_bind "config changed from $cfg to $(getprop sys.usb.config) while waiting"
+        tries=$((tries + 1))
+        [ $tries -lt 10 ] || { log -p e -t doha_usb_bind "gave up after 10 config changes, last $(getprop sys.usb.config)"; exit 0; }
+        continue
     fi
-    exit 0
-fi
+    [ -e "$ep" ] || break
+    # when the loop followed a switch by itself, init may not have made the
+    # new config's links yet (for ",adb" it does that on sys.usb.ffs.ready):
+    # don't bind a half-linked gadget, wait up to 2 s for f1 -> ffs.$dir
+    # (and f2 for ",adb") (review of #287)
+    j=0
+    while [ $j -lt 20 ]; do
+        case "$(readlink $C/f1 2>/dev/null)" in
+        */ffs.$dir) case "$cfg" in *,adb) [ -e $C/f2 ] && break ;; *) break ;; esac ;;
+        esac
+        sleep 0.1
+        j=$((j + 1))
+    done
+    if [ "$(getprop sys.usb.config)" != "$cfg" ]; then
+        tries=$((tries + 1))
+        [ $tries -lt 10 ] || { log -p e -t doha_usb_bind "gave up after 10 config changes, last $(getprop sys.usb.config)"; exit 0; }
+        continue
+    fi
+    echo "$(getprop sys.usb.controller)" > $G/UDC
+    # a failed write (busy, no such UDC) is not an error to sh: read
+    # the UDC name back and say so, and only then claim the state
+    if [ "$(cat $G/UDC 2>/dev/null)" = "$(getprop sys.usb.controller)" ]; then
+        setprop sys.usb.state "$cfg"
+        log -t doha_usb_bind "bound $cfg after $i x 100 ms"
+    else
+        msg="UDC bind FAILED for $cfg: $G/UDC reads '$(cat $G/UDC 2>/dev/null)', want '$(getprop sys.usb.controller)'"
+        log -p e -t doha_usb_bind "$msg"
+        echo "doha_usb_bind: $msg" > /dev/kmsg 2>/dev/null
+    fi
+    # a switch that arrived after the check above was ignored by init
+    [ "$(getprop sys.usb.config)" = "$cfg" ] && exit 0
+    tries=$((tries + 1))
+    [ $tries -lt 10 ] || { log -p e -t doha_usb_bind "gave up after 10 config changes, last $(getprop sys.usb.config)"; exit 0; }
+done
 log -t doha_usb_bind "no $ep after 5 s (MtpServer not running?) for $cfg"
 # Fall back to adb alone, whichever mode was asked for, so the phone stays
 # reachable (p1215a: without UsbService this left adb off for ~25 min).

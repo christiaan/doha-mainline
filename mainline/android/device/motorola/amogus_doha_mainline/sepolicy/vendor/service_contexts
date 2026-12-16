@@ -1,0 +1,5 @@
+# minigbm's mapper, a library that every gralloc client loads
+# (external/minigbm/cros_gralloc/sepolicy has the same line).
+mapper/minigbm    u:object_r:hal_graphics_mapper_service:s0
+# The software gatekeeper shares its secret with keystore (as on Cuttlefish).
+android.hardware.security.sharedsecret.ISharedSecret/gatekeeper    u:object_r:hal_gatekeeper_service:s0

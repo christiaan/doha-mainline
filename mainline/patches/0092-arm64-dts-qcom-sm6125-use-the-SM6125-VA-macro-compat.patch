@@ -1,0 +1,31 @@
+From 3206f98ff94e127bb3427413895d7ce2e0de38ce Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 21:27:41 +0000
+Subject: [PATCH 092/115] arm64: dts: qcom: sm6125: use the SM6125 VA macro
+ compatible
+
+The sm6115 data reads the codec version from registers that read 0 on
+trinket ("VA Macro v0.0.0 is not supported", m224-run4); the sm6125
+entry fixes the version at 1.2 like downstream bolero.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index d13e3a968..08d5ce8a0 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -2502,7 +2502,7 @@ swr1: soundwire@a470000 {
+ 		};
+ 
+ 		lpass_va_macro: codec@a4a0000 {
+-			compatible = "qcom,sm6115-lpass-va-macro";
++			compatible = "qcom,sm6125-lpass-va-macro", "qcom,sm6115-lpass-va-macro";
+ 			reg = <0x0 0x0a4a0000 0x0 0x1000>;
+ 
+ 			/*
+-- 
+2.53.0
+

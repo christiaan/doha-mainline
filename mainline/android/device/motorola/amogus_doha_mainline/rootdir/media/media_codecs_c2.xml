@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- Codec2 V4L2 components (#238). H.264 decoder only for the first test;
+     HEVC, VP8, VP9 decode and H.264 encode follow after each one passes.
+     Software codecs (c2.android.*, from the swcodec APEX) are listed by
+     the APEX XML and stay as the fallback.
+     Limits: Venus on SM6125 (firmware VIDEO.VE.5.4) is a 1080p30 part.
+     blocks-per-second 244800 = 8160 16x16 blocks x 30 fps (1920x1088).
+     concurrent-instances must match
+     ro.vendor.v4l2_codec2.decode_concurrent_instances. -->
+<MediaCodecs>
+    <Decoders>
+        <MediaCodec name="c2.v4l2.avc.decoder" type="video/avc" >
+            <Limit name="size" min="16x16" max="1920x1088" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" min="1" max="244800" />
+            <Limit name="bitrate" range="1-40000000" />
+            <Limit name="concurrent-instances" max="2" />
+            <Limit name="performance-point-1920x1080" range="30-30" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+    </Decoders>
+</MediaCodecs>

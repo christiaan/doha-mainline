@@ -1,0 +1,148 @@
+From 7d5a9b7b04538dc74517fbabb85473f70d8a6a8d Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 20:55:54 +0000
+Subject: [PATCH 087/115] ASoC: qcom: motorola-doha: add the WCD9370 capture
+ back end
+
+The built-in microphones of the Moto G8 Plus are recorded by a WCD9370
+on SoundWire, whose samples reach the ADSP through the TX macro and the
+TX_CODEC_DMA_TX_3 AFE port (the stock card's TX_CDC_DMA_TX_3). That
+back end has no MI2S clocks or CS48L31 FLL to set up; instead the
+SoundWire stream has to be allocated, prepared and freed with the AFE
+port, which the shared qcom sdw helpers do for the sm8250 card. Give
+the TX_CODEC_DMA_TX_3 link those ops and keep the MI2S ops for the
+other back ends.
+
+The back end runs mono (one decimator, the main mic), as the stock
+mixer path does with TX_CDC_DMA_TX_3 Channels = One.
+
+The driver now depends on SOUNDWIRE, so a built-in card needs
+SOUNDWIRE=y.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/Kconfig         |  6 +++--
+ sound/soc/qcom/motorola-doha.c | 48 ++++++++++++++++++++++++++++++++--
+ 2 files changed, 50 insertions(+), 4 deletions(-)
+
+diff --git a/sound/soc/qcom/Kconfig b/sound/soc/qcom/Kconfig
+index c38317036..831d06d27 100644
+--- a/sound/soc/qcom/Kconfig
++++ b/sound/soc/qcom/Kconfig
+@@ -208,15 +208,17 @@ config SND_SOC_SM8250
+ 
+ config SND_SOC_MOTOROLA_DOHA
+ 	tristate "SoC Machine driver for the Motorola Moto G8 Plus (doha)"
+-	depends on QCOM_APR
++	depends on QCOM_APR && SOUNDWIRE
+ 	depends on COMMON_CLK
+ 	depends on SND_SOC_CS48L32 && SND_SOC_CS35L41
+ 	select SND_SOC_QDSP6
+ 	select SND_SOC_QCOM_COMMON
++	select SND_SOC_QCOM_SDW
+ 	help
+ 	  To add support for audio on the Motorola Moto G8 Plus (SM6125):
+ 	  the ADSP's primary MI2S port to a Cirrus CS48L31/CS48L32 codec
+-	  and its CS35L41 amplifiers.
++	  and its CS35L41 amplifiers, and the codec DMA port to the WCD9370
++	  that records the built-in microphones.
+ 
+ config SND_SOC_SC8280XP
+ 	tristate "SoC Machine driver for SC8280XP boards"
+diff --git a/sound/soc/qcom/motorola-doha.c b/sound/soc/qcom/motorola-doha.c
+index 8a0496bd8..a7b8a6c3f 100644
+--- a/sound/soc/qcom/motorola-doha.c
++++ b/sound/soc/qcom/motorola-doha.c
+@@ -17,6 +17,12 @@
+  *
+  * Values follow the downstream sm6150 machine driver (msm_tacna_init,
+  * msm_mclk_event, cirrus_amp_dai_init).
++ *
++ * The built-in microphones are recorded by a WCD9370 on SoundWire behind
++ * the LPASS TX macro (ADSP port TX_CODEC_DMA_TX_3); that back end gets
++ * the SoundWire stream handling of the sm8250 card. Their bias comes
++ * from the CS48L31 (MICBIAS1A/1B), linked in the device tree's
++ * audio-routing.
+  */
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+@@ -34,6 +40,7 @@
+ 
+ #include "common.h"
+ #include "qdsp6/q6afe.h"
++#include "sdw.h"
+ 
+ #define DOHA_RATE		48000
+ #define DOHA_BCLK_RATE		(DOHA_RATE * 2 * 16)	/* 1.536 MHz */
+@@ -43,6 +50,7 @@
+ struct doha_snd_data {
+ 	struct mutex lock;	/* mi2s_users */
+ 	unsigned int mi2s_users;	/* running primary MI2S RX/TX links */
++	bool stream_prepared[AFE_PORT_MAX];	/* SoundWire back ends */
+ };
+ 
+ static const struct snd_soc_pcm_stream doha_amp_params = {
+@@ -129,7 +137,11 @@ static int doha_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+ 
+ 	rate->min = rate->max = DOHA_RATE;
+-	channels->min = channels->max = 2;
++	/* the main mic alone, as the stock TX_CDC_DMA_TX_3 Channels = One */
++	if (snd_soc_rtd_to_cpu(rtd, 0)->id == TX_CODEC_DMA_TX_3)
++		channels->min = channels->max = 1;
++	else
++		channels->min = channels->max = 2;
+ 	snd_mask_none(fmt);
+ 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+ 
+@@ -193,6 +205,34 @@ static const struct snd_soc_ops doha_mi2s_ops = {
+ 	.shutdown = doha_mi2s_shutdown,
+ };
+ 
++/* WCD9370 capture: the SoundWire stream runs with the AFE port */
++static int doha_sdw_prepare(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct doha_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++
++	return qcom_snd_sdw_prepare(substream,
++				    &data->stream_prepared[cpu_dai->id]);
++}
++
++static int doha_sdw_hw_free(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct doha_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++
++	return qcom_snd_sdw_hw_free(substream,
++				    &data->stream_prepared[cpu_dai->id]);
++}
++
++static const struct snd_soc_ops doha_sdw_ops = {
++	.startup = qcom_snd_sdw_startup,
++	.shutdown = qcom_snd_sdw_shutdown,
++	.prepare = doha_sdw_prepare,
++	.hw_free = doha_sdw_hw_free,
++};
++
+ /*
+  * CS48L32 ASP2 -> CS35L41. As on the stock firmware, the receiver amp
+  * plays the left slot and the speaker amp the right one.
+@@ -260,7 +300,11 @@ static int doha_platform_probe(struct platform_device *pdev)
+ 		return ret;
+ 
+ 	for_each_card_prelinks(card, i, link) {
+-		if (link->no_pcm) {
++		if (link->no_pcm && link->id == TX_CODEC_DMA_TX_3) {
++			/* DPCM back end: codec DMA to the WCD9370 */
++			link->be_hw_params_fixup = doha_be_hw_params_fixup;
++			link->ops = &doha_sdw_ops;
++		} else if (link->no_pcm) {
+ 			/*
+ 			 * DPCM back end: the MI2S port to the codec. The
+ 			 * codec set-up (clocks, FLL widget) is done once.
+-- 
+2.53.0
+

@@ -1,0 +1,41 @@
+From 3fd015eb87f6335e0897140ba07293a0ad51fb0b Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 15:29:07 +0000
+Subject: [PATCH 120/121] ASoC: qdsp6: q6cvp: send the real port media format
+
+The channel map was written through channel_info while the packet carries
+media_format_info. Both are in one union: offset 8 is the map in the
+first and sample_rate in the second. q6dsp_map_channels() clears eight
+bytes there, and took the port id for the number of channels, so the ADSP
+got 0 Hz and an empty map for both ports.
+
+Now it gets 48 kHz, 16 bit, and 2 channels (FL, FR) for RX or 1 channel
+(FC) for TX: what the AFE ports run at and what downstream sends.
+
+This also changes the downlink, which worked with the wrong format. Not
+tested on hardware.
+
+Fixes: "ASoC: qdsp6: q6cvp: add commands in cvd 2.3"
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/qdsp6/q6cvp.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6cvp.c b/sound/soc/qcom/qdsp6/q6cvp.c
+index d87849b6d..f43984ffd 100644
+--- a/sound/soc/qcom/qdsp6/q6cvp.c
++++ b/sound/soc/qcom/qdsp6/q6cvp.c
+@@ -274,8 +274,8 @@ int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx
+ 	cmd.param_data.media_format_info.bits_per_sample = 16;
+ 	cmd.param_data.media_format_info.sample_rate = 48000;
+ 
+-	q6dsp_map_channels(cmd.param_data.channel_info.channel_mapping,
+-			   cmd.param_data.channel_info.num_channels);
++	q6dsp_map_channels(cmd.param_data.media_format_info.channel_mapping,
++			   cmd.param_data.media_format_info.num_channels);
+ 
+ 	return q6voice_common_send(cvp, &cmd.hdr);
+ }
+-- 
+2.53.0
+

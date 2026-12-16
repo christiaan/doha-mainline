@@ -1,0 +1,72 @@
+From 38870eef210ac4edbcfb9f2a1779657cc837e485 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 21:06:50 +0000
+Subject: [PATCH 089/115] arm64: dts: qcom: sm6125: drop the LPASS clocks this
+ ADSP rejects
+
+On the first boot of the LPASS macros (doha, run m224-run1) the VA macro
+failed to probe, and with it the RX/TX macros (fsgen supplier), both
+SoundWire masters and the whole sound card:
+
+  qcom-q6afe ...: cmd = 0x100f4 returned error = 0x3
+  qcom-q6afe ...: AFE failed to vote (4)
+  va_macro a4a0000.codec: __pm_clk_enable: failed to enable clk ..., error -110
+  qcom-q6afe ...: AFE set params failed -22
+  va_macro a4a0000.codec: __pm_clk_enable: failed to enable clk ..., error -22
+
+0x100f4 is the LPASS core hardware vote, which the SM6125 ADSP firmware
+answers with "unsupported", so LPASS_HW_DCODEC_VOTE can never be enabled;
+the downstream trinket tree doesn't use it either. "dcodec" is optional in
+all three macro drivers, so drop it.
+
+The second failure is the VA macro's npl clock, VA_CORE_2X_MCLK (AFE id
+0x310), which this firmware doesn't know (EBADPARAM). Downstream gives the
+VA macro only VA_CORE_MCLK (0x30b); the driver insists on an npl clock for
+the sm6115 compatible, so hand it VA_CORE_MCLK as well (same 19.2 MHz).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 11 ++++-------
+ 1 file changed, 4 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index e2a172adb..1bc98713c 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -2412,9 +2412,8 @@ lpass_rx_macro: codec@a440000 {
+ 
+ 			clocks = <&q6afecc LPASS_CLK_ID_RX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+ 				 <&q6afecc LPASS_CLK_ID_RX_CORE_NPL_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-				 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+ 				 <&lpass_va_macro>;
+-			clock-names = "mclk", "npl", "dcodec", "fsgen";
++			clock-names = "mclk", "npl", "fsgen";
+ 
+ 			pinctrl-0 = <&rx_swr_active>;
+ 			pinctrl-names = "default";
+@@ -2460,9 +2459,8 @@ lpass_tx_macro: codec@a460000 {
+ 
+ 			clocks = <&q6afecc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+ 				 <&q6afecc LPASS_CLK_ID_TX_CORE_NPL_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-				 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+ 				 <&lpass_va_macro>;
+-			clock-names = "mclk", "npl", "dcodec", "fsgen";
++			clock-names = "mclk", "npl", "fsgen";
+ 
+ 			pinctrl-0 = <&tx_swr_active>;
+ 			pinctrl-names = "default";
+@@ -2508,9 +2506,8 @@ lpass_va_macro: codec@a4a0000 {
+ 			reg = <0x0 0x0a4a0000 0x0 0x1000>;
+ 
+ 			clocks = <&q6afecc LPASS_CLK_ID_VA_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-				 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-				 <&q6afecc LPASS_CLK_ID_VA_CORE_2X_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+-			clock-names = "mclk", "dcodec", "npl";
++				 <&q6afecc LPASS_CLK_ID_VA_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
++			clock-names = "mclk", "npl";
+ 
+ 			#clock-cells = <0>;
+ 			clock-output-names = "fsgen";
+-- 
+2.53.0
+

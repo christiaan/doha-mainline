@@ -9,7 +9,7 @@
 #   doha-adbwifi.sh off    disarm WoWLAN and drop the wakelock (run by init
 #                          after "stop", see the .rc below)
 #
-# Started by init when persist.doha.adbwifi=1. Needs the kernel patch
+# Started by init when persist.vendor.doha.adbwifi=1. Needs the kernel patch
 # "wifi: ath10k: keep the system awake briefly after a WoW wake"
 # (mainline/patches/0077): it holds the system up for 2 s after a pattern
 # wake, long enough for this loop (1 s poll) to see the new connection.

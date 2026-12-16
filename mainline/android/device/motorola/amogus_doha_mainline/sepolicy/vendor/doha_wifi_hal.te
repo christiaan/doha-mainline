@@ -1,0 +1,20 @@
+# doha-wifi-hal (#186, #255): waits for wlan0 and makes the hotspot's wlan1
+# with iw. init starts the Wi-Fi HAL after it: the platform lets only init
+# enter a HAL's domain, and a HAL run no vendor tools.
+type doha_wifi_hal, domain;
+type doha_wifi_hal_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_wifi_hal)
+
+allow doha_wifi_hal vendor_toolbox_exec:file rx_file_perms;
+allow doha_wifi_hal vendor_iw_exec:file rx_file_perms;
+# nl80211
+allow doha_wifi_hal self:netlink_generic_socket create_socket_perms_no_ioctl;
+allow doha_wifi_hal self:capability net_admin;
+# `iw dev wlan0` turns the name into an index with if_nametoindex(), which
+# is SIOCGIFINDEX on a datagram socket in bionic. Nothing goes over it.
+allow doha_wifi_hal self:udp_socket { create ioctl };
+allowxperm doha_wifi_hal self:udp_socket ioctl SIOCGIFINDEX;
+r_dir_file(doha_wifi_hal, sysfs_net)
+
+# stdio_to_kmsg
+allow doha_wifi_hal kmsg_debug_device:chr_file { w_file_perms getattr ioctl };

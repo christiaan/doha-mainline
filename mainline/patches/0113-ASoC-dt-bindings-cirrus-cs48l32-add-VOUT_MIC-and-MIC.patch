@@ -1,0 +1,54 @@
+From 022a4cb0cc9429a71cc93c330c8ada3fff883a66 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 22:04:19 +0000
+Subject: [PATCH 113/115] ASoC: dt-bindings: cirrus,cs48l32: add VOUT_MIC and
+ MICBIAS1 settings
+
+The binding had no way to set the mic supply: the chip stays at its
+reset state, LDO2 (VOUT_MIC) 2.5 V and MICBIAS1 in bypass, so mics get
+the unregulated VOUT_MIC. On the Moto G8 Plus (doha) the vendor kernel
+runs LDO2 at 3.0 V and MICBIAS1 regulated at 2.8 V, and the mainline
+bypass setting is the first suspect for 60 Hz hum on the main mic and
+the silent second mic (doha_android #224). Add optional
+cirrus,micvdd-microvolt, cirrus,micbias1-microvolt and
+cirrus,micbias1-ext-cap.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/sound/cirrus,cs48l32.yaml        | 20 +++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/sound/cirrus,cs48l32.yaml b/Documentation/devicetree/bindings/sound/cirrus,cs48l32.yaml
+index bf087b57a..7f3cefd91 100644
+--- a/Documentation/devicetree/bindings/sound/cirrus,cs48l32.yaml
++++ b/Documentation/devicetree/bindings/sound/cirrus,cs48l32.yaml
+@@ -120,6 +120,26 @@ properties:
+         maximum: 1
+         default: 0
+ 
++  cirrus,micvdd-microvolt:
++    description:
++      VOUT_MIC (LDO2) output voltage. Must be at least 200 mV above the
++      MICBIAS1 voltage when MICBIAS1 is regulated. Reset default 2.5 V.
++    minimum: 900000
++    maximum: 3300000
++
++  cirrus,micbias1-microvolt:
++    description:
++      Regulate MICBIAS1 to this voltage (100 mV steps). Without it MICBIAS1
++      stays in bypass and passes VOUT_MIC through unregulated.
++    minimum: 1500000
++    maximum: 3000000
++
++  cirrus,micbias1-ext-cap:
++    description:
++      An external decoupling capacitor is fitted on MICBIAS1. Only used
++      with cirrus,micbias1-microvolt.
++    type: boolean
++
+ required:
+   - compatible
+   - reg
+-- 
+2.53.0
+

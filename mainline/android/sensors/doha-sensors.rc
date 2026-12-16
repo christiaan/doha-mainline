@@ -18,9 +18,21 @@ service vendor.hexagonrpcd /vendor/bin/doha-sensors-run
     group system
     disabled
 
+on post-fs
+    exec - root root -- /vendor/bin/doha-partition-ro persist
+
 on post-fs-data
-    mkdir /data/vendor/sensors 0750 root system
+    mkdir /data/vendor/sensors 0750 system system
+    mkdir /mnt/vendor/persist-sns 0700 system system
+
+# The mount, and why only with the read-only flag: see doha-modem.rc.
+on post-fs-data && property:vendor.doha.ro.persist=1
+    mount ext4 /dev/block/by-name/persist /mnt/vendor/persist-sns ro nosuid nodev noexec noload,context=u:object_r:doha_persist_file:s0
+
+on post-fs-data
     # exec blocks init until it is done (a second or so). Failure only
     # logs: the tree then has no registry and the service still starts.
-    exec - root root -- /vendor/bin/doha-sensors-prep
+    exec - system system -- /vendor/bin/doha-sensors-prep
+    umount /mnt/vendor/persist-sns
+    rmdir /mnt/vendor/persist-sns
     start vendor.hexagonrpcd

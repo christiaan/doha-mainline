@@ -1,0 +1,42 @@
+From 24554aff7135117fb0e23b5408278f459e8b6baa Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 15 Dec 2026 13:03:23 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: system loads on L14A
+ and S6A
+
+Test for #224 (hypothesis 2): stock votes 650 mA on L14A (WCD buck); the
+Cirrus core on S6A has no stock vote found, so 150 mA is used (above the
+100 mA smpa HPM threshold). Mainline votes nothing on either rail.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index d1a334169..857c83061 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -617,6 +617,9 @@ regulators-0 {
+ 		vreg_s6a: s6 {
+ 			regulator-min-microvolt = <1200000>;
+ 			regulator-max-microvolt = <1200000>;
++			/* no stock vote found for the Cirrus core; smpa HPM threshold is 100 mA */
++			regulator-allow-set-load;
++			regulator-system-load = <150000>;
+ 		};
+ 
+ 		vreg_l1a: l1 {
+@@ -695,6 +698,9 @@ vreg_l13a: l13 {
+ 		vreg_l14a: l14 {
+ 			regulator-min-microvolt = <1800000>;
+ 			regulator-max-microvolt = <1904000>;
++			/* stock: WCD cdc-vdd-buck-current 650 mA */
++			regulator-allow-set-load;
++			regulator-system-load = <650000>;
+ 		};
+ 
+ 		vreg_l15a: l15 {
+-- 
+2.53.0
+

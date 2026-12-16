@@ -2,7 +2,8 @@
 # doha on a mainline kernel (doha_android#184): run once by init before
 # rmtfs (doha-modem.rc).
 #
-# 1. Sets the kernel's read-only flag on the modem's EFS partitions
+# 1. Checks the kernel's read-only flag, which doha-partition-ro has set
+#    (doha-modem.rc), on the modem's EFS partitions
 #    (modemst1/2: the live EFS with the IMEI and RF calibration, fsc,
 #    fsg_a/b: the factory copy). rmtfs runs with -r and then opens them
 #    O_RDONLY into memory buffers and never writes (storage.c), which is
@@ -11,10 +12,10 @@
 #    next reboot; LineageOS is not affected.
 # 2. The modem's FSG (#222): fsg_<slot> is an ext4 filesystem, not a raw
 #    EFS image. Motorola's rmt_storage serves the gunzipped
-#    <device>[_dsds]_<radio>.img.gz from inside it as modem_fsg. This
-#    mounts it ro,noload (no journal replay, so no write) at
-#    /mnt/vendor/fsg, picks the image of this phone's variant from the
-#    boot properties and builds /mnt/vendor/rmtfs (tmpfs, 0700 root) for
+#    <device>[_dsds]_<radio>.img.gz from inside it as modem_fsg. init
+#    has mounted it ro,noload (no journal replay, so no write) at
+#    /mnt/vendor/fsg. This picks the image of this phone's variant from the
+#    boot properties and fills /mnt/vendor/rmtfs (in RAM, 0700 root) for
 #    rmtfs -P -o: symlinks to the EFS partitions and the unpacked image
 #    as a regular file "fsg". tqftpserv serves the MBNs from the same
 #    mount (/readonly/vendor/fsg/). If the variant is unknown or the
@@ -24,8 +25,8 @@
 # read-only; rmtfs, and with it the modem, doesn't start otherwise.
 d=/dev/block/by-name
 for p in modemst1 modemst2 fsc fsg_a fsg_b; do
-	if ! blockdev --setro "$d/$p" || [ "$(blockdev --getro "$d/$p")" != 1 ]; then
-		log -p e -t doha-rmtfs-prep "$d/$p: could not make it read-only; rmtfs and the modem stay off"
+	if [ "$(blockdev --getro "$d/$p")" != 1 ]; then
+		log -p e -t doha-rmtfs-prep "$d/$p is not read-only; rmtfs and the modem stay off"
 		exit 1
 	fi
 done
@@ -36,27 +37,14 @@ _a|_b) ;;
 esac
 
 r=/mnt/vendor/rmtfs
-mkdir -p /mnt/vendor/fsg "$r"
-chmod 0700 "$r"
-# A service restart must not stack another mount on top: reuse a mount
-# that is there, and replace the links/image in it.
-if ! grep -q " $r tmpfs " /proc/mounts; then
-	mount -t tmpfs -o mode=0700 tmpfs "$r" || { log -p e -t doha-rmtfs-prep "cannot mount tmpfs on $r"; exit 1; }
-fi
+[ -d "$r" ] || { log -p e -t doha-rmtfs-prep "no $r"; exit 1; }
 rm -f "$r/modemst1" "$r/modemst2" "$r/fsc" "$r/fsg"
 for p in modemst1 modemst2 fsc; do
 	if [ -e "$d/$p" ]; then ln -s "$d/$p" "$r/$p"; else ln -s "$d/$p$slot" "$r/$p"; fi
 done
 
-# fsg_<slot> was made read-only above; mount it only if it still is.
-fsgdev=$d/fsg$slot
 fsgok=0
-if grep -q " /mnt/vendor/fsg ext4 " /proc/mounts; then
-	fsgok=1
-elif [ "$(blockdev --getro "$fsgdev")" = 1 ] &&
-   mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$fsgdev" /mnt/vendor/fsg; then
-	fsgok=1
-fi
+grep -q " /mnt/vendor/fsg ext4 " /proc/mounts && fsgok=1
 
 img=
 if [ $fsgok = 1 ]; then

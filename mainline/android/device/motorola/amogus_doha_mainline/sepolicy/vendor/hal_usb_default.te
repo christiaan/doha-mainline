@@ -1,0 +1,4 @@
+# For each Type-C port the HAL's power monitor (libusbutils-power) looks for
+# the port's supply, power_supply/usb/usb_type. Ours has another name
+# (tcpm-source-psy-*), so it finds nothing; let it look, not fail.
+r_dir_file(hal_usb_default, sysfs_batteryinfo)

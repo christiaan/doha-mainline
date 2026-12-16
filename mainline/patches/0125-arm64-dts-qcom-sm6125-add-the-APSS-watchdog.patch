@@ -1,0 +1,57 @@
+From ac211a91d1f57f65d9ba9e71e02117093db6bc29 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 17:31:58 +0000
+Subject: [PATCH 125/125] arm64: dts: qcom: sm6125: add the APSS watchdog
+
+A phone that hangs completely stays hung until someone holds the power
+key: nothing on this SoC resets it. Describe the APSS watchdog so that a
+driver can.
+
+Address and interrupts (SPI 3 bark, SPI 4 bite) are those of the 4.14
+tree (trinket.dtsi, qcom,wdt@f017000); it is the block SM6115 has at the
+same address, on the 32764 Hz sleep clock. The counter has 20 bits, so
+32 s is the longest timeout; use 30 s. The bootloader on doha leaves the
+watchdog off (read back in doha #157), so it only starts when userspace
+opens it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Documentation/devicetree/bindings/watchdog/qcom-wdt.yaml | 1 +
+ arch/arm64/boot/dts/qcom/sm6125.dtsi                     | 9 +++++++++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/watchdog/qcom-wdt.yaml b/Documentation/devicetree/bindings/watchdog/qcom-wdt.yaml
+index 4ff61102e..e0afc6ce1 100644
+--- a/Documentation/devicetree/bindings/watchdog/qcom-wdt.yaml
++++ b/Documentation/devicetree/bindings/watchdog/qcom-wdt.yaml
+@@ -47,6 +47,7 @@ properties:
+               - qcom,apss-wdt-sdx65
+               - qcom,apss-wdt-shikra
+               - qcom,apss-wdt-sm6115
++              - qcom,apss-wdt-sm6125
+               - qcom,apss-wdt-sm6350
+               - qcom,apss-wdt-sm8150
+               - qcom,apss-wdt-sm8250
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 2d8d53c59..9e3f49656 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -2927,6 +2927,15 @@ wifi: wifi@c800000 {
+ 			status = "disabled";
+ 		};
+ 
++		watchdog@f017000 {
++			compatible = "qcom,apss-wdt-sm6125", "qcom,kpss-wdt";
++			reg = <0x0 0x0f017000 0x0 0x1000>;
++			clocks = <&sleep_clk>;
++			interrupts = <GIC_SPI 3 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 4 IRQ_TYPE_EDGE_RISING>;
++			timeout-sec = <30>;
++		};
++
+ 		apcs_glb: mailbox@f111000 {
+ 			compatible = "qcom,sm6125-apcs-hmss-global",
+ 				     "qcom,msm8994-apcs-kpss-global";
+-- 
+2.53.0
+

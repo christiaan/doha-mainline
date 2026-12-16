@@ -1,12 +1,8 @@
 # Our AIDL sensors HAL over the ADSP's SSC (doha_android#225, S4).
-# Permissive like the rest of the product; written from what the HAL
-# does, not from denials (never built or run yet). Marked guesses are
-# to be checked against `avc: denied` on the first boot.
 type hal_sensors_doha, domain;
 type hal_sensors_doha_exec, exec_type, vendor_file_type, file_type;
 init_daemon_domain(hal_sensors_doha)
 hal_server_domain(hal_sensors_doha, hal_sensors)
-permissive hal_sensors_doha;
 
 # QRTR: the name-service lookup socket and one socket per SSC stream.
 allow hal_sensors_doha self:qipcrtr_socket create_socket_perms_no_ioctl;
@@ -17,11 +13,10 @@ wakelock_use(hal_sensors_doha)
 allow hal_sensors_doha self:capability2 block_suspend;
 
 # vendor.doha.sensors.* (axes, timestamps) and ro.vendor.doha.sensors.wait_s.
-# Guess: without a property_contexts entry they are vendor_default_prop.
+# No property_contexts entry, so they are vendor_default_prop.
 get_prop(hal_sensors_doha, vendor_default_prop)
 
-# p1215a denials: the sensors framework (system_server) passes the HAL
-# fast message queue as a memfd fd (tmpfs file system_server_tmpfs); the
-# HAL reads, writes and maps it. Same grant as hal_audio_server gets.
+# The sensors framework (system_server) passes the HAL its fast message
+# queue as a memfd (policy_capabilities: memfd_class).
 allow hal_sensors_doha system_server:fd use;
-allow hal_sensors_doha system_server_tmpfs:file { read write getattr map };
+allow hal_sensors_doha system_server:memfd_file { read write getattr map };

@@ -1,0 +1,113 @@
+From 3cf9d09205c40d9b2e37fd09b0be59542f7a6dca Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 17:31:58 +0000
+Subject: [PATCH 124/125] watchdog: qcom: report the time left, stop for
+ suspend if only the kernel feeds
+
+Two things a phone needs before it can rely on this watchdog:
+
+- qcom_wdt_suspend() only stops a watchdog that userspace has opened. One
+  that was already running at boot is fed by the watchdog core until then,
+  and the core's timer doesn't run in s2idle, so the phone would reset
+  about 30 s into suspend. Test "hardware running" instead, which covers
+  both cases.
+- There was no way to see from userspace whether the feeder really
+  restarts the counter. The KPSS status register holds the ticks since the
+  last restart in bits 1-20 (Qualcomm's 4.14 msm_watchdog reads it the same
+  way), so report the time left. Not for the older APCS timer layout,
+  where that field isn't known.
+
+Compile-tested only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/watchdog/qcom-wdt.c | 31 ++++++++++++++++++++++++++++---
+ 1 file changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/watchdog/qcom-wdt.c b/drivers/watchdog/qcom-wdt.c
+index 289e79d89..2912759bb 100644
+--- a/drivers/watchdog/qcom-wdt.c
++++ b/drivers/watchdog/qcom-wdt.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Copyright (c) 2014, The Linux Foundation. All rights reserved.
+  */
++#include <linux/bitfield.h>
+ #include <linux/bits.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+@@ -22,6 +23,8 @@ enum wdt_reg {
+ };
+ 
+ #define QCOM_WDT_ENABLE		BIT(0)
++/* KPSS only: ticks since the last reset of the counter */
++#define QCOM_WDT_STS_COUNT	GENMASK(20, 1)
+ 
+ static const u32 reg_offset_data_apcs_tmr[] = {
+ 	[WDT_RST] = 0x38,
+@@ -151,6 +154,15 @@ static int qcom_wdt_is_running(struct watchdog_device *wdd)
+ 	return (readl(wdt_addr(wdt, WDT_EN)) & QCOM_WDT_ENABLE);
+ }
+ 
++static unsigned int qcom_wdt_get_timeleft(struct watchdog_device *wdd)
++{
++	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
++	u32 bite = readl(wdt_addr(wdt, WDT_BITE_TIME));
++	u32 count = FIELD_GET(QCOM_WDT_STS_COUNT, readl(wdt_addr(wdt, WDT_STS)));
++
++	return count < bite ? (bite - count) / wdt->rate : 0;
++}
++
+ static const struct watchdog_ops qcom_wdt_ops = {
+ 	.start		= qcom_wdt_start,
+ 	.stop		= qcom_wdt_stop,
+@@ -161,6 +173,17 @@ static const struct watchdog_ops qcom_wdt_ops = {
+ 	.owner		= THIS_MODULE,
+ };
+ 
++static const struct watchdog_ops qcom_wdt_kpss_ops = {
++	.start		= qcom_wdt_start,
++	.stop		= qcom_wdt_stop,
++	.ping		= qcom_wdt_ping,
++	.set_timeout	= qcom_wdt_set_timeout,
++	.set_pretimeout	= qcom_wdt_set_pretimeout,
++	.get_timeleft	= qcom_wdt_get_timeleft,
++	.restart	= qcom_wdt_restart,
++	.owner		= THIS_MODULE,
++};
++
+ static const struct watchdog_info qcom_wdt_info = {
+ 	.options	= WDIOF_KEEPALIVEPING
+ 			| WDIOF_MAGICCLOSE
+@@ -321,7 +344,8 @@ static int qcom_wdt_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
+-	wdt->wdd.ops = &qcom_wdt_ops;
++	wdt->wdd.ops = data->offset == reg_offset_data_kpss ?
++		       &qcom_wdt_kpss_ops : &qcom_wdt_ops;
+ 	wdt->wdd.min_timeout = 1;
+ 	wdt->wdd.max_timeout = data->max_tick_count / wdt->rate;
+ 	wdt->wdd.parent = dev;
+@@ -362,7 +386,8 @@ static int __maybe_unused qcom_wdt_suspend(struct device *dev)
+ {
+ 	struct qcom_wdt *wdt = dev_get_drvdata(dev);
+ 
+-	if (watchdog_active(&wdt->wdd))
++	/* Also when only the kernel feeds it: nothing pings while suspended */
++	if (watchdog_hw_running(&wdt->wdd))
+ 		qcom_wdt_stop(&wdt->wdd);
+ 
+ 	return 0;
+@@ -372,7 +397,7 @@ static int __maybe_unused qcom_wdt_resume(struct device *dev)
+ {
+ 	struct qcom_wdt *wdt = dev_get_drvdata(dev);
+ 
+-	if (watchdog_active(&wdt->wdd))
++	if (watchdog_hw_running(&wdt->wdd))
+ 		qcom_wdt_start(&wdt->wdd);
+ 
+ 	return 0;
+-- 
+2.53.0
+

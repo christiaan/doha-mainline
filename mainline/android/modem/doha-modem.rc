@@ -2,16 +2,17 @@
 # Android init, as the test init of #150 starts it (docs/mainline/MODEM.md).
 # Order: tqftpserv, then doha-rmtfs-prep (EFS read-only), then rmtfs,
 # which starts the modem's remoteproc itself (-s) once it serves. ath10k_snoc then finds the WLAN firmware's QMI
-# service and registers wlan0 (WIFI.md). Root, as Qualcomm's own
-# rmt_storage and tftp_server run; SELinux domains come with enforcing.
+# service and registers wlan0 (WIFI.md). Each has its SELinux domain
+# (sepolicy/vendor/doha_modem.te, #231).
 
 # Serves /vendor/firmware/<modem firmware dir>/ (modem.mdt's directory:
 # mcfg, wlanmdsp.mbn) read-only and keeps the modem's /readwrite files in
 # /data/vendor/tmp/tqftpserv, filled from the phone's persist by
-# doha-modem-rfs before it starts (0700 root: it runs as root).
+# doha-modem-rfs before it starts. uid 2903 owns these files on stock too:
+# root would need CAP_DAC_OVERRIDE, which SELinux denies vendor services.
 service vendor.tqftpserv /vendor/bin/tqftpserv
-    user root
-    group root
+    user 2903
+    group 2903
     disabled
 
 service vendor.doha_rmtfs_prep /vendor/bin/doha-rmtfs-prep
@@ -36,12 +37,36 @@ service vendor.rmtfs /vendor/bin/rmtfs -r -P -o /mnt/vendor/rmtfs -s -v
     group root
     disabled
 
+# Before anything mounts or opens them. doha-rmtfs-prep checks the EFS
+# partitions again and keeps the modem off if one is writable. At post-fs,
+# because init evaluates the conditions of all post-fs-data actions below
+# when post-fs-data starts.
+on post-fs
+    exec - root root -- /vendor/bin/doha-partition-ro persist modemst1 modemst2 fsc fsg_a fsg_b
+
 on post-fs-data
-    mkdir /data/vendor/tmp 0700 root root
+    mkdir /data/vendor/tmp 0700 2903 2903
+    mkdir /data/vendor/tmp/tqftpserv 0700 2903 2903
     # persist's rfs/msm/mpss/ into /readwrite, when empty (#222); exec
     # blocks init until it is done. Failure only logs: the modem then
-    # stays offline as before.
-    exec - root root -- /vendor/bin/doha-modem-rfs
+    # stays offline as before. noload: no journal replay, which would write.
+    # context=: the files' own labels are stock's, unknown to our policy.
+    mkdir /mnt/vendor/persist-ro 0700 2903 2903
+    mkdir /mnt/vendor/fsg 0755 root root
+    mkdir /mnt/vendor/rmtfs 0700 root root
+
+# Never without the read-only flag: see doha-partition-ro.
+on post-fs-data && property:vendor.doha.ro.persist=1
+    mount ext4 /dev/block/by-name/persist /mnt/vendor/persist-ro ro nosuid nodev noexec noload,context=u:object_r:doha_persist_file:s0
+
+# fsg: the FSG image and the MBNs, for doha-rmtfs-prep and tqftpserv
+on post-fs-data && property:vendor.doha.ro.fsg_a=1 && property:vendor.doha.ro.fsg_b=1
+    mount ext4 /dev/block/by-name/fsg${ro.boot.slot_suffix} /mnt/vendor/fsg ro nosuid nodev noexec noload,context=u:object_r:doha_fsg_file:s0
+
+on post-fs-data
+    exec - 2903 2903 -- /vendor/bin/doha-modem-rfs
+    umount /mnt/vendor/persist-ro
+    rmdir /mnt/vendor/persist-ro
     start vendor.tqftpserv
     start vendor.doha_rmtfs_prep
 

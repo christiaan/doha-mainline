@@ -1,0 +1,44 @@
+From f3eee94ba1a4e2f619bea15e9965a5432cbb7c4e Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 21:24:24 +0000
+Subject: [PATCH 090/115] arm64: dts: qcom: sm6125: feed the VA macro from the
+ TX core clocks
+
+The nicobar ADSP (ADSP.VT.5.4) answers EBADPARAM to AFE clock id 0x30b
+(VA_CORE_MCLK) at every rate and after retries (m224-run2/run3), so the
+VA macro never probes, fsgen never appears and the whole sound card
+(speaker included) defers. Downstream doha never sends 0x30b either:
+bolero routes every macro's MCLK request through MCLK_MUX0, which is the
+TX macro, so the clocks actually enabled are TX_CORE_MCLK (0x30c) and
+TX_CORE_NPL_MCLK (0x30d). Upstream sm6115 (QRB4210 RB2, also q6afe/APR)
+does the same in its vamacro node. The DCODEC vote stays out (block 4
+is unsupported on this firmware).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 1bc98713c..d13e3a968 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -2505,8 +2505,13 @@ lpass_va_macro: codec@a4a0000 {
+ 			compatible = "qcom,sm6115-lpass-va-macro";
+ 			reg = <0x0 0x0a4a0000 0x0 0x1000>;
+ 
+-			clocks = <&q6afecc LPASS_CLK_ID_VA_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-				 <&q6afecc LPASS_CLK_ID_VA_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
++			/*
++			 * This ADSP (nicobar) refuses VA_CORE_MCLK (0x30b). Like
++			 * downstream bolero (MCLK_MUX0 = TX macro) and like the
++			 * sm6115 RB2, the VA macro runs from the TX core clocks.
++			 */
++			clocks = <&q6afecc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++				 <&q6afecc LPASS_CLK_ID_TX_CORE_NPL_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+ 			clock-names = "mclk", "npl";
+ 
+ 			#clock-cells = <0>;
+-- 
+2.53.0
+
