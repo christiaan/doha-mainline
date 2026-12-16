@@ -1,0 +1,42 @@
+# The bring-up helpers a release needs (doha_android#231), each in its own
+# domain; the ones only test builds need (timer, return, adb over Wi-Fi,
+# stay-on, USB log copy) are in rootdir/test/doha-test.rc and run in `su`,
+# so no rule here is for them.
+
+### doha_rtc: wall clock across reboots (#201). The RTC can't be set, so
+### the script keeps an offset in a file and sets the clock from it.
+type doha_rtc, domain;
+type doha_rtc_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_rtc)
+
+allow doha_rtc vendor_toolbox_exec:file rx_file_perms;
+# `date -s`
+allow doha_rtc self:capability sys_time;
+# /sys/class/rtc/rtc0/since_epoch, read only
+r_dir_file(doha_rtc, sysfs_rtc)
+# its own directory /data/vendor/doha: a temp file, sync, rename over the offset
+allow doha_rtc doha_rtc_data_file:dir create_dir_perms;
+allow doha_rtc doha_rtc_data_file:file create_file_perms;
+allow doha_rtc vendor_data_file:dir search;
+# log() writes /dev/kmsg
+allow doha_rtc kmsg_device:chr_file w_file_perms;
+
+### doha_usb_bind: binds the gadget for MTP and PTP once their FunctionFS
+### endpoints exist (#254), and reports it.
+type doha_usb_bind, domain;
+type doha_usb_bind_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_usb_bind)
+
+allow doha_usb_bind vendor_toolbox_exec:file rx_file_perms;
+# /config/usb_gadget/g1: reads the UDC and the config's links, writes the UDC
+allow doha_usb_bind configfs:dir r_dir_perms;
+allow doha_usb_bind configfs:lnk_file r_file_perms;
+allow doha_usb_bind configfs:file rw_file_perms;
+# looks for ep3 in /dev/usb-ffs/{mtp,ptp}
+allow doha_usb_bind functionfs:dir search;
+allow doha_usb_bind functionfs:file getattr;
+# the mode it falls back to, and the report init copies to sys.usb.state
+set_prop(doha_usb_bind, vendor_usb_config_prop)
+set_prop(doha_usb_bind, vendor_doha_usb_prop)
+get_prop(doha_usb_bind, usb_control_prop)
+allow doha_usb_bind kmsg_device:chr_file w_file_perms;

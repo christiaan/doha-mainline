@@ -1,0 +1,257 @@
+audio: earpiece on by default, volume keys in a call (#224)
+
+The owner heard the first call on the earpiece (image p1219c): clear, but
+too soft at digital 625 (-24 dB) and good at 769 (-6 dB, the kernel's
+limit) with analog 1. So the reason for 0004's gate is gone: calls use the
+earpiece unless vendor.doha.callaudio.earpiece is false, at 769. VoIP
+calls too. A sound card without the earpiece's switches plays calls on the
+speaker, as before.
+
+The volume keys did nothing in a call: its samples don't pass
+AudioFlinger, and the HAL only stored the volume that the framework sends
+for them (ITelephony.setTelecomConfig(), index / steps). Apply it to the
+digital gain of the output in use. The highest step is what was approved
+by ear (earpiece 769, speaker 673), each step below takes 4 dB off, and the
+lowest is 16 dB down, still audible. The framework sends it again when the
+output changes, because each output has its own index. VoIP calls don't get
+it: AudioFlinger has already scaled their samples.
+
+Applies after 0005.
+
+diff --git a/audio/aidl/default/Telephony.cpp b/audio/aidl/default/Telephony.cpp
+index d15fead..059ec57 100644
+--- a/audio/aidl/default/Telephony.cpp
++++ b/audio/aidl/default/Telephony.cpp
+@@ -71,6 +71,7 @@ ndk::ScopedAStatus Telephony::setTelecomConfig(const TelecomConfig& in_config,
+     }
+     if (in_config.voiceVolume.has_value()) {
+         mTelecomConfig.voiceVolume = in_config.voiceVolume;
++        primary::DohaCallAudio::getInstance().setVoiceVolume(in_config.voiceVolume.value().value);
+     }
+     if (in_config.ttyMode != TelecomConfig::TtyMode::UNSPECIFIED) {
+         mTelecomConfig.ttyMode = in_config.ttyMode;
+diff --git a/audio/aidl/default/primary/DohaCallAudio.cpp b/audio/aidl/default/primary/DohaCallAudio.cpp
+index abb81fc..10c8177 100644
+--- a/audio/aidl/default/primary/DohaCallAudio.cpp
++++ b/audio/aidl/default/primary/DohaCallAudio.cpp
+@@ -18,7 +18,9 @@
+ 
+ #include "DohaCallAudio.h"
+ 
++#include <algorithm>
+ #include <chrono>
++#include <cmath>
+ #include <cstring>
+ #include <memory>
+ #include <thread>
+@@ -47,9 +49,9 @@ constexpr char kUplinkRoute[] = "VoiceMMode1 Capture Mixer TX_CODEC_DMA_TX_3";
+ 
+ // Speaker gain. The amplifier runs without its protection firmware, so
+ // doha-audio-init caps it at analog 10 (10.5 dB) and digital 769 (-6 dB;
+-// 817 is 0 dB, 8 steps per dB). A call starts 12 dB below that cap: a
+-// full-scale downlink is then about as loud as #155's quiet test tone. The
+-// property sets another level for tests, never above the cap.
++// 817 is 0 dB, 8 steps per dB). A call stays 12 dB or more below that cap: at
++// full volume a full-scale downlink is about as loud as #155's quiet test tone.
++// The property sets another full volume for tests, never above the cap.
+ constexpr char kAnalogGain[] = "SPK Analog PCM Volume";
+ constexpr char kDigitalGain[] = "SPK Digital PCM Volume";
+ constexpr int kAnalogCap = 10;
+@@ -61,22 +63,26 @@ constexpr char kDigitalCallProperty[] = "vendor.doha.callaudio.spk_volume";
+ constexpr char kSpeakerSwitch[] = "Speaker Switch";
+ constexpr char kEarpieceSwitch[] = "Earpiece Switch";
+ 
+-// Earpiece gain, for a speaker that is held against an ear: analog 1.5 dB and
+-// digital -24 dB, 21 dB below the limit that the kernel puts on these controls
+-// (analog 4, digital 769). Its level at the ear has not been measured. The
+-// property sets another digital gain, read at each switch to the earpiece.
+-// Idle is the kernel's start value.
++// Earpiece gain at full volume: analog 1.5 dB and digital -6 dB, which is good at
++// the ear in a real call (625, -24 dB, was too soft). The kernel limits these
++// controls to analog 4 and digital 769. The property sets another full volume,
++// read at each switch to the earpiece and each volume change. Idle is the
++// kernel's start value.
+ constexpr char kEarpieceAnalogGain[] = "RCV Analog PCM Volume";
+ constexpr char kEarpieceDigitalGain[] = "RCV Digital PCM Volume";
+ constexpr int kEarpieceAnalog = 1;
+ constexpr int kEarpieceDigitalCap = 769;
+-constexpr int kEarpieceDigitalCall = 625;
++constexpr int kEarpieceDigitalCall = 769;
+ constexpr int kEarpieceDigitalIdle = 577;
+ constexpr char kEarpieceProperty[] = "vendor.doha.callaudio.earpiece_volume";
+-// Calls only use the earpiece if this is true (default false): its level at an
+-// ear has not been measured yet. Read at each mode or device change.
++// false keeps calls on the speaker. Read at each mode or device change.
+ constexpr char kEarpieceEnableProperty[] = "vendor.doha.callaudio.earpiece";
+ 
++// Volume keys in a call: Android sends index / steps, 1/5 to 5/5, and this is the
++// digital gain between 0 and 1: 20 dB, so 4 dB per step and 16 dB from the highest
++// to the lowest. Even 0 (the keys don't go there) is soft and not silent.
++constexpr float kVolumeRange = 160;
++
+ // Digital gain of the microphone's decimator: 84 is 0 dB, 0 is -84 dB.
+ constexpr char kMicGain[] = "TX_DEC0 Volume";
+ constexpr int kMicGainOn = 84;
+@@ -131,11 +137,25 @@ bool selectSpeaker(struct mixer* mixer) {
+     return off && set(mixer, kSpeakerSwitch, 1);
+ }
+ 
+-bool selectEarpiece(struct mixer* mixer) {
+-    const int volume = ::android::base::GetIntProperty(kEarpieceProperty, kEarpieceDigitalCall, 0,
+-                                                       kEarpieceDigitalCap);
++int digitalGain(int full, float volume) {
++    return std::max(full - static_cast<int>(std::lround((1.0f - volume) * kVolumeRange)), 0);
++}
++
++int speakerGain(float volume) {
++    return digitalGain(::android::base::GetIntProperty(kDigitalCallProperty, kDigitalCall, 0,
++                                                       kDigitalCap),
++                       volume);
++}
++
++int earpieceGain(float volume) {
++    return digitalGain(::android::base::GetIntProperty(kEarpieceProperty, kEarpieceDigitalCall, 0,
++                                                       kEarpieceDigitalCap),
++                       volume);
++}
++
++bool selectEarpiece(struct mixer* mixer, int gain) {
+     return set(mixer, kSpeakerSwitch, 0) && set(mixer, kEarpieceAnalogGain, kEarpieceAnalog) &&
+-           set(mixer, kEarpieceDigitalGain, volume) && set(mixer, kEarpieceSwitch, 1);
++           set(mixer, kEarpieceDigitalGain, gain) && set(mixer, kEarpieceSwitch, 1);
+ }
+ 
+ // Reads the switches back: after an ADSP restart the card is new and starts with
+@@ -197,6 +217,15 @@ void DohaCallAudio::setEarpiece(bool earpiece) {
+     mCond.notify_one();
+ }
+ 
++void DohaCallAudio::setVoiceVolume(float volume) {
++    if (!(volume >= 0.0f && volume <= 1.0f)) return;  // also NaN
++    std::lock_guard l(mLock);
++    if (mVoiceVolume == volume) return;
++    mVoiceVolume = volume;
++    mGeneration++;
++    mCond.notify_one();
++}
++
+ void DohaCallAudio::setMicMute(bool mute) {
+     std::lock_guard l(mLock);
+     if (mMicMute == mute) return;
+@@ -224,9 +253,13 @@ void DohaCallAudio::run() {
+         const bool micMute = mMicMute;
+         // Outside a call everything plays on the speaker, whatever the policy says.
+         bool earpiece = mEarpiece && (mInCall || mInCommunication);
++        const float volume = mInCall ? mVoiceVolume : 1.0f;
+         l.unlock();
+-        if (earpiece && !::android::base::GetBoolProperty(kEarpieceEnableProperty, false)) {
+-            LOG(INFO) << "earpiece requested but not enabled, using the speaker";
++        const bool newVolume = volume != mVolume;
++        mVolume = volume;
++        if (earpiece && !::android::base::GetBoolProperty(kEarpieceEnableProperty, true)) {
++            LOG(INFO) << "earpiece turned off by " << kEarpieceEnableProperty
++                      << ", using the speaker";
+             earpiece = false;
+         }
+ 
+@@ -243,7 +276,11 @@ void DohaCallAudio::run() {
+                 retry = ++attempts < kMaxAttempts;
+                 LOG(ERROR) << "no call audio, attempt " << attempts << " of " << kMaxAttempts;
+             }
+-        } else if (active && micMute != appliedMute) {
++        } else if (active && newVolume) {
++            // Before an output change below, which then starts at the new volume.
++            if (const auto mixer = openMixer(); mixer != nullptr) applyVolume(mixer.get());
++        }
++        if (active && micMute != appliedMute) {
+             auto mixer = openMixer();
+             if (mixer != nullptr && setMicGain(mixer.get(), micMute)) {
+                 LOG(INFO) << "microphone " << (micMute ? "muted" : "on");
+@@ -297,7 +334,7 @@ bool DohaCallAudio::applyOutput(struct mixer* mixer, bool earpiece) {
+         // A kernel without the earpiece: the speaker is all there is.
+         if (earpiece) LOG(WARNING) << "no earpiece in the sound card, using the speaker";
+         ok = true;
+-    } else if (earpiece && selectEarpiece(mixer)) {
++    } else if (earpiece && selectEarpiece(mixer, earpieceGain(mVolume))) {
+         LOG(INFO) << "output: earpiece";
+         ok = true;
+     } else {
+@@ -310,6 +347,20 @@ bool DohaCallAudio::applyOutput(struct mixer* mixer, bool earpiece) {
+     return ok;
+ }
+ 
++// The speaker's gain also while the earpiece plays: the output can go back to it
++// at any time.
++void DohaCallAudio::applyVolume(struct mixer* mixer) {
++    const int speaker = speakerGain(mVolume);
++    set(mixer, kDigitalGain, speaker);
++    if (mOnEarpiece && hasEarpiece(mixer) && outputIs(mixer, true)) {
++        const int earpiece = earpieceGain(mVolume);
++        set(mixer, kEarpieceDigitalGain, earpiece);
++        LOG(INFO) << "call volume " << mVolume << ", earpiece gain " << earpiece;
++    } else {
++        LOG(INFO) << "call volume " << mVolume << ", speaker gain " << speaker;
++    }
++}
++
+ bool DohaCallAudio::start(bool micMute, bool earpiece) {
+     const auto mixer = openMixer();
+     if (mixer == nullptr) {
+@@ -320,9 +371,8 @@ bool DohaCallAudio::start(bool micMute, bool earpiece) {
+ 
+     // The voice route doesn't pass doha-audio-init's gate, so nothing may be
+     // routed to the amplifier before the gain is known to be low.
+-    const int volume = ::android::base::GetIntProperty(kDigitalCallProperty, kDigitalCall, 0,
+-                                                       kDigitalCap);
+-    if (!set(m, kAnalogGain, kAnalogCap) || !set(m, kDigitalGain, volume)) return false;
++    const int gain = speakerGain(mVolume);
++    if (!set(m, kAnalogGain, kAnalogCap) || !set(m, kDigitalGain, gain)) return false;
+ 
+     // After the speaker's gain, so that a switch to it during the call is safe.
+     if (!applyOutput(m, earpiece)) return false;
+@@ -354,7 +404,7 @@ bool DohaCallAudio::start(bool micMute, bool earpiece) {
+             return false;
+         }
+     }
+-    LOG(INFO) << "call audio on, speaker gain " << volume << (micMute ? ", microphone muted" : "");
++    LOG(INFO) << "call audio on, speaker gain " << gain << (micMute ? ", microphone muted" : "");
+     return true;
+ }
+ 
+diff --git a/audio/aidl/default/primary/DohaCallAudio.h b/audio/aidl/default/primary/DohaCallAudio.h
+index 93a0576..995e4cd 100644
+--- a/audio/aidl/default/primary/DohaCallAudio.h
++++ b/audio/aidl/default/primary/DohaCallAudio.h
+@@ -51,6 +51,9 @@ class DohaCallAudio {
+     void setMode(bool inCall, bool inCommunication);
+     // The device that the framework connected to the output stream.
+     void setEarpiece(bool earpiece);
++    // The volume keys of a cellular call, 0 to 1. Applied only during such a call:
++    // a VoIP call's volume is in its samples.
++    void setVoiceVolume(float volume);
+     void setMicMute(bool mute);
+     // As last set, also outside a call: for recordings.
+     bool isMicMuted();
+@@ -63,6 +66,7 @@ class DohaCallAudio {
+     bool start(bool micMute, bool earpiece);
+     void stop();
+     bool applyOutput(struct mixer* mixer, bool earpiece);
++    void applyVolume(struct mixer* mixer);
+ 
+     std::mutex mLock;
+     std::condition_variable mCond;
+@@ -70,12 +74,14 @@ class DohaCallAudio {
+     bool mInCall = false;
+     bool mInCommunication = false;
+     bool mEarpiece = false;
++    float mVoiceVolume = 1.0f;
+     bool mMicMute = false;
+     uint32_t mGeneration = 0;
+ 
+     // Worker thread only.
+     struct pcm* mPlayback = nullptr;
+     struct pcm* mCapture = nullptr;
++    float mVolume = 1.0f;      // mVoiceVolume in a cellular call, else 1
+     bool mOnEarpiece = false;  // what was last asked of applyOutput()
+     int mOutputFailures = 0;   // since it last worked
+ };

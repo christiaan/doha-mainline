@@ -1,0 +1,109 @@
+From 0b20699c7302e14ec5f6dd97d3a58c1f9b136c3a Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 19:12:43 +0000
+Subject: [PATCH 127/128] ASoC: qcom: motorola-doha: make the receiver
+ amplifier optional
+
+With the earpiece's amplifier in the card's codec list the card waits for
+it forever: on a phone where that amplifier doesn't probe (another
+hardware variant, a defect) there is then no sound card and no sound at
+all, calls included. The loudspeaker doesn't need it.
+
+Take the receiver amplifier from a property of the card, and go on with
+the speaker alone if it isn't there. The card then has no "Earpiece
+Switch", which is what user space looks for before it uses the earpiece.
+
+No change for a device tree that lists both amplifiers on the link.
+
+Compiled only, not tested on hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/motorola-doha.c | 57 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/sound/soc/qcom/motorola-doha.c b/sound/soc/qcom/motorola-doha.c
+index 7ccf079..abfb27c 100644
+--- a/sound/soc/qcom/motorola-doha.c
++++ b/sound/soc/qcom/motorola-doha.c
+@@ -32,6 +32,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+@@ -432,6 +433,58 @@ static int doha_amp_init(struct snd_soc_pcm_runtime *rtd)
+ 	return 0;
+ }
+ 
++/*
++ * Put the receiver amplifier in front of the speaker's on the link @link, if
++ * there is one. The earpiece is not worth the whole card: if its amplifier
++ * didn't probe, go on with the speaker alone, without an "Earpiece Switch".
++ *
++ * No waiting for it: @link's codec, the speaker amplifier, is registered by
++ * now. Both are on one I2C bus with the same supplies and the receiver's
++ * has the lower address, so it has been probed before the speaker's.
++ */
++static int doha_add_earpiece(struct device *dev, struct snd_soc_dai_link *link)
++{
++	struct snd_soc_dai_link_component *codecs;
++	struct of_phandle_args args;
++	int ret;
++
++	if (link->num_codecs != 1 ||
++	    !of_property_present(dev->of_node, "motorola,earpiece-dai"))
++		return 0;
++
++	ret = of_parse_phandle_with_args(dev->of_node, "motorola,earpiece-dai",
++					 "#sound-dai-cells", 0, &args);
++	if (ret)
++		return dev_err_probe(dev, ret, "Bad motorola,earpiece-dai\n");
++
++	codecs = devm_kcalloc(dev, 2, sizeof(*codecs), GFP_KERNEL);
++	if (!codecs) {
++		of_node_put(args.np);
++		return -ENOMEM;
++	}
++
++	ret = snd_soc_get_dlc(&args, &codecs[0]);
++	if (ret) {
++		dev_warn(dev, "No earpiece amplifier (%d), only the speaker\n",
++			 ret);
++		of_node_put(args.np);
++		return 0;
++	}
++
++	/* The name belongs to the amplifier's driver, which may be unbound */
++	codecs[0].dai_name = devm_kstrdup(dev, codecs[0].dai_name, GFP_KERNEL);
++	if (!codecs[0].dai_name) {
++		of_node_put(args.np);
++		return -ENOMEM;
++	}
++
++	codecs[1] = link->codecs[0];
++	link->codecs = codecs;
++	link->num_codecs = 2;
++
++	return 0;
++}
++
+ static int doha_platform_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -486,6 +539,10 @@ static int doha_platform_probe(struct platform_device *pdev)
+ 					SND_SOC_DAIFMT_CBC_CFC;
+ 			link->init = doha_amp_init;
+ 			link->ignore_pmdown_time = 1;
++
++			ret = doha_add_earpiece(dev, link);
++			if (ret)
++				return ret;
+ 		}
+ 	}
+ 
+-- 
+2.53.0
+

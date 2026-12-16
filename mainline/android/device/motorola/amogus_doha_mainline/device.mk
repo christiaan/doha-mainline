@@ -97,14 +97,8 @@ PRODUCT_COPY_FILES += \
 # init and ueventd
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/rootdir/init.doha.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/hw/init.doha.rc \
-    $(LOCAL_PATH)/rootdir/doha_timeout.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_timeout.sh \
-    $(LOCAL_PATH)/rootdir/doha_return.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_return.sh \
     $(LOCAL_PATH)/rootdir/doha_rtc.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_rtc.sh \
     $(LOCAL_PATH)/rootdir/doha_usb_bind.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_usb_bind.sh \
-    $(LOCAL_PATH)/rootdir/doha-adbwifi.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha-adbwifi.sh \
-    $(LOCAL_PATH)/rootdir/doha-adbwifi.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha-adbwifi.rc \
-    $(LOCAL_PATH)/rootdir/doha-usb-dmesg.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha-usb-dmesg.sh \
-    $(LOCAL_PATH)/rootdir/doha-usb-boot.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha-usb-boot.rc \
     $(LOCAL_PATH)/rootdir/ueventd.doha.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc
 
 # Graphics (M5, #180): Mesa freedreno for EGL/GLES on the Adreno 610,
@@ -487,6 +481,11 @@ PRODUCT_COPY_FILES += \
 PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.v4l2_codec2.decoder.supported.h264=$(DOHA_HW_VIDEO_DECODE) \
     ro.vendor.v4l2_codec2.decode_concurrent_instances=2
+# Call volume (#224): start at the highest of the 5 steps, the level found good
+# in a real call. Android's default, step 3, is 8 dB softer. The HAL maps the
+# steps to the amplifier's gain (patches/hardware/interfaces/0006).
+PRODUCT_PRODUCT_PROPERTIES += \
+    ro.config.vc_call_vol_default=5
 # The HAL does no routing: doha-audio-init (rootdir/audio) starts the
 # ADSP and sets the speaker and capture mixer once at boot, with tinymix
 # and a capped speaker gain (the amp's protection firmware is untried).

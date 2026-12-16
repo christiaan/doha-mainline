@@ -29,3 +29,6 @@ type sysfs_rmtfs, fs_type, sysfs_type;
 type sysfs_firmware_path, fs_type, sysfs_type;
 # The device tree's compatible and model strings
 type sysfs_dt_machine, fs_type, sysfs_type;
+
+# /data/vendor/doha: the wall clock's offset (doha_rtc)
+type doha_rtc_data_file, file_type, data_file_type;

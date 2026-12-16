@@ -105,8 +105,6 @@ for f in \
 	system_ext/bin/doha_audiotest \
 	vendor/etc/fstab.doha \
 	system/bin/watchdogd \
-	vendor/bin/doha_timeout.sh \
-	vendor/bin/doha_return.sh \
 	vendor/bin/doha_rtc.sh \
 	vendor/etc/init/hw/init.doha.rc; do
 	[ -e "$product/$f" ] || { echo "missing from the build: /$f"; missing=1; }
@@ -120,6 +118,21 @@ for key in $product/product/etc/security/adb_keys $product/product/etc/init/doha
 	*) [ ! -e "$key" ] || { echo "$key in a build without ADB_KEY"; missing=1; } ;;
 	esac
 done
+# The test helpers (device-test.mk, #231): installed exactly when the build
+# is keyed. debug.doha.return wipes userdata for any shell user, so a build
+# without ADB_KEY must have no trace of it.
+for f in vendor/bin/doha_timeout.sh vendor/bin/doha_return.sh vendor/bin/doha-adbwifi.sh \
+	vendor/bin/doha-usb-dmesg.sh vendor/etc/init/doha-test.rc; do
+	case ${BUILD_NUMBER:-} in
+	adbkey.*) [ -e "$product/$f" ] || { echo "keyed build without /$f"; missing=1; } ;;
+	*) [ ! -e "$product/$f" ] || { echo "/$f in a build without ADB_KEY"; missing=1; } ;;
+	esac
+done
+case ${BUILD_NUMBER:-} in
+adbkey.*) ;;
+*) ! grep -rqs 'debug.doha.return\|doha_timeout\|u:r:su:s0' "$product/vendor/etc/init" ||
+	{ echo "test helpers or su in /vendor/etc/init of a build without ADB_KEY"; missing=1; } ;;
+esac
 # The test-build marker (doha-audio-init's test hook, #194): in the
 # vendor build.prop exactly when the build is keyed
 case ${BUILD_NUMBER:-} in
@@ -183,9 +196,9 @@ grep -qa 'doha-call-audio' "$product/vendor/apex/com.android.hardware.audio.apex
 # Earpiece (#224): without the patch the policy's earpiece does nothing.
 grep -qa 'Earpiece Switch' "$product/vendor/apex/com.android.hardware.audio.apex" 2>/dev/null ||
 	{ echo "the audio HAL APEX lacks the earpiece of patches/hardware/interfaces"; missing=1; }
-# ... and calls stay on the speaker unless a property enables it (0004).
-grep -qa 'earpiece requested but not enabled' "$product/vendor/apex/com.android.hardware.audio.apex" 2>/dev/null ||
-	{ echo "the audio HAL APEX lacks the earpiece gate of patches/hardware/interfaces"; missing=1; }
+# ... on by default, and the volume keys work in a call (0006).
+grep -qa 'earpiece turned off by ' "$product/vendor/apex/com.android.hardware.audio.apex" 2>/dev/null ||
+	{ echo "the audio HAL APEX lacks patches/hardware/interfaces/0006 (earpiece default, call volume)"; missing=1; }
 # doha-audio-init sets and verifies the speaker gain cap before the
 # route (#194); an older copy turned the route on first.
 grep -q 'gain cap set and verified' "$product/vendor/bin/doha-audio-init" 2>/dev/null ||

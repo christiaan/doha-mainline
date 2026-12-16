@@ -13,19 +13,25 @@ emulation in StreamPrimary is for outputs only now.
 AudioManager's microphone mute only reached the mixer during a call. Now
 that recordings carry sound, mute them too.
 
+A skipped transfer (mSkipNextTransfer) zeroes the input buffer, so that
+old sound is never returned. The warning for a failed read, which comes on
+every call once the card is gone, is logged first, then at most once per
+10 s.
+
 Applies after 0004.
 
 --- a/audio/aidl/default/alsa/StreamAlsaMonoPipe.cpp
 +++ b/audio/aidl/default/alsa/StreamAlsaMonoPipe.cpp
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,8 @@
  #define LOG_TAG "AHAL_StreamAlsaMonoPipe"
  #include <Log.h>
  
 +#include <audio_utils/clock.h>
++#include <chrono>
  #include <media/AidlConversionCppNdk.h>
  
  #include "core-impl/StreamAlsaMonoPipe.h"
-@@ -78,8 +79,13 @@
+@@ -78,8 +80,13 @@
          status != ::android::OK) {
          return status;
      }
@@ -40,7 +46,7 @@ Applies after 0004.
          if (sink != nullptr) {
              sinks.push_back(sink);
          } else {
-@@ -96,9 +102,7 @@
+@@ -96,9 +103,7 @@
      mSinks = std::move(sinks);
      mIoThreadIsRunning = true;
      for (size_t i = 0; i < mAlsaDeviceProxies.size(); ++i) {
@@ -51,7 +57,7 @@ Applies after 0004.
      }
      return ::android::OK;
  }
-@@ -113,15 +117,18 @@
+@@ -113,15 +118,25 @@
      unsigned maxLatency = 0;
      if (mIsInput) {
          const size_t i = 0;  // For the input case, only support a single device.
@@ -71,15 +77,22 @@ Applies after 0004.
 +        if (int ret = proxy_read_with_retries(mAlsaDeviceProxies[i].get(), buffer, bytesToTransfer,
 +                                              mReadWriteRetries);
 +            ret != 0) {
-+            LOG(WARNING) << __func__ << ": error reading from ALSA: " << ret << ", inserting "
-+                         << frameCount << " frames of silence";
++            // With the card gone this fails on every call: log the first, then one per 10 s.
++            const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                    std::chrono::steady_clock::now().time_since_epoch()).count();
++            if (mLastReadWarningNs == 0 || nowNs - mLastReadWarningNs >= 10'000'000'000LL) {
++                mLastReadWarningNs = nowNs;
++                LOG(WARNING) << __func__ << ": error reading from ALSA: " << ret
++                             << ", inserting " << frameCount
++                             << " frames of silence (further ones are not logged for 10 s)";
++            }
 +            memset(buffer, 0, bytesToTransfer);
 +            // The sound card may be gone; keep the pace of the stream.
 +            usleep(frameCount * MICROS_PER_SECOND / getContext().getSampleRate());
          }
          maxLatency = proxy_get_latency(mAlsaDeviceProxies[i].get());
      } else {
-@@ -148,39 +155,6 @@
+@@ -148,39 +163,6 @@
      teardownIo();
  }
  
@@ -119,7 +132,7 @@ Applies after 0004.
  void StreamAlsaMonoPipe::outputIoThread(size_t idx) {
  #if defined(__ANDROID__)
      setWorkerThreadPriority(pthread_gettid_np(pthread_self()));
-@@ -212,12 +186,6 @@
+@@ -212,12 +194,6 @@
  
  void StreamAlsaMonoPipe::teardownIo() {
      mIoThreadIsRunning = false;
@@ -147,7 +160,7 @@ Applies after 0004.
  // Used by StreamPrimary (and any other implementation that needs the pipe path).
  class StreamAlsaMonoPipe : public StreamAlsaBase {
    public:
-@@ -47,7 +47,6 @@
+@@ -47,10 +47,12 @@
      ::android::NBAIO_Format getPipeFormat() const;
      ::android::sp<::android::MonoPipe> makeSink(bool writeCanBlock);
      ::android::sp<::android::MonoPipeReader> makeSource(::android::MonoPipe* pipe);
@@ -155,9 +168,15 @@ Applies after 0004.
      void outputIoThread(size_t idx);
      void teardownIo();
  
++    // steady_clock time (ns) of the last logged ALSA read error; 0 for none yet.
++    int64_t mLastReadWarningNs = 0;
++
+     // All fields below are only used on the worker thread.
+     // Only 'libnbaio_mono' is vendor-accessible, thus no access to the multi-reader Pipe.
+     std::vector<::android::sp<::android::MonoPipe>> mSinks;
 --- a/audio/aidl/default/primary/DohaCallAudio.cpp
 +++ b/audio/aidl/default/primary/DohaCallAudio.cpp
-@@ -194,6 +194,11 @@
+@@ -205,6 +205,11 @@
      mCond.notify_one();
  }
  
@@ -182,11 +201,12 @@ Applies after 0004.
      DohaCallAudio();
 --- a/audio/aidl/default/primary/StreamPrimary.cpp
 +++ b/audio/aidl/default/primary/StreamPrimary.cpp
-@@ -106,10 +106,14 @@
+@@ -106,10 +106,16 @@
      } else {
          LOG(DEBUG) << __func__ << ": skipping transfer (" << frameCount << " frames)";
          *actualFrameCount = frameCount;
--        if (mIsInput) memset(buffer, 0, frameCount * mFrameSizeBytes);
++        // Never hand back what the buffer held before.
+         if (mIsInput) memset(buffer, 0, frameCount * mFrameSizeBytes);
          mSkipNextTransfer = false;
      }
 -    if (!mIsAsynchronous) {

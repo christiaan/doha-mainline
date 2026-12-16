@@ -1,0 +1,16 @@
+# Bring-up helpers of test builds only (doha_android#231): the safety
+# timer, the return-to-LineageOS wipe, adb over Wi-Fi, stay-on and the early
+# USB log copy, with their rc file (rootdir/test/doha-test.rc). Not part of
+# device.mk: a release image must not have them (debug.doha.return wipes
+# userdata for any shell user). mainline/android/build.sh inherits this file
+# from vendor/extra/product.mk exactly when ADB_KEY is given, together with
+# the adb key and ro.vendor.doha.adbkey_build=1, and container-build.sh
+# checks that a build has them exactly then.
+DOHA_TEST_PATH := device/motorola/amogus_doha_mainline
+
+PRODUCT_COPY_FILES += \
+    $(DOHA_TEST_PATH)/rootdir/test/doha_timeout.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_timeout.sh \
+    $(DOHA_TEST_PATH)/rootdir/test/doha_return.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_return.sh \
+    $(DOHA_TEST_PATH)/rootdir/test/doha-adbwifi.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha-adbwifi.sh \
+    $(DOHA_TEST_PATH)/rootdir/test/doha-usb-dmesg.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha-usb-dmesg.sh \
+    $(DOHA_TEST_PATH)/rootdir/test/doha-test.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha-test.rc

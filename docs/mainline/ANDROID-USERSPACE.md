@@ -889,7 +889,8 @@ Also in this ticket:
   either fstab). The timer calls it; test scripts run as root call it at
   the end, or a shell sets `debug.doha.return=1` (service `doha_return`).
   SELinux: the services use `seclabel u:r:su:s0` like `doha_timeout`
-  and the image is permissive, so no policy was added. Not covered: a
+  and the image is permissive, so no policy was added (since #231 they
+  are in `rootdir/test/`, installed in keyed builds only, section 24). Not covered: a
   hang so hard the timer can't run. Untested on hardware until t215a.
   Calling it from a plain `adb shell` (uid 2000) fails (p1215c, #254):
   no wake lock, no write to /dev/kmsg, no read of the block device.
@@ -1815,10 +1816,10 @@ the host was enumerating. Changes made for it:
 1. Gadget HAL: a request for the mode that is already `sys.usb.config`
    does nothing (no `none` step, no UDC yank).
 2. Keyed test builds (`ro.vendor.doha.adbkey_build=1`) run `svc power
-   stayon usb` at `sys.boot_completed=1` (`doha-usb-boot.rc`); never in
-   release images. Release builds still suspend with the link active
+   stayon usb` at `sys.boot_completed=1` (`rootdir/test/doha-test.rc` since
+   #231, formerly `doha-usb-boot.rc`); never in release images. Release builds still suspend with the link active
    (dwc3-qcom holds no wakeup source): a kernel task, not filed yet.
-3. `doha-usb-dmesg.sh` copies at most 60 early dwc3/udc/gadget/ffs/
+3. `doha-usb-dmesg.sh` (keyed builds only since #231) copies at most 60 early dwc3/udc/gadget/ffs/
    configfs lines to kmsg at `sys.boot_completed=1` (prefix `early-usb:`),
    so the bring-up window survives in pstore.
 4. `doha_usb_bind.sh`: the adb fallback only sets `vendor.usb.config=adb`
@@ -1852,7 +1853,7 @@ policy in `sepolicy/vendor` and `sepolicy/system_ext/private` was written
 from the denials of image p1217a and checked without the phone: it
 compiles with the tree's tools, passes the platform's neverallows (user
 variant) and `sepolicy_tests`, and allows the recorded denials except
-harmless ones. **No image has booted enforcing yet.**
+harmless ones. **No image had booted enforcing yet when this was written;** image p1219c did on 2026-12-16 (modem, Wi-Fi, hotspot, sensors, video: 0 denials of ours), with the bring-up helpers still in `su`.
 
 First image with it: `p1218a-adbkey` (2026-12-16, branch combo-1218), still
 permissive. The build's neverallow check passed and only `su` and Lineage's
@@ -1888,11 +1889,7 @@ around 70 s after boot and in states it didn't reach.
   mount or to override file modes, so the rc files mount persist and
   fsg, and the scripts run as the files' owner. The owners in `/data`
   changed: **wipe `/data`** when coming from an older image.
-- The bring-up helpers (`doha_timeout`, `doha_return`, `doha_rtc`,
-  `doha_usb_bind`, `doha_stayon`, `doha_adbwifi`) run as `u:r:su:s0`,
-  which is permissive on userdebug policy, so the timer and root adb keep
-  working when enforcing. A `user` build has no `su`: they need their
-  own domains or must go first.
+- The bring-up helpers are split, see "Test-only helpers" below.
 
 Order of tests: (1) boot this build permissive with the timer, check
 `ps -AZ` (nothing of ours in `u:r:init:s0`), `ls -Z` and the avc lines;
@@ -1901,6 +1898,68 @@ Order of tests: (1) boot this build permissive with the timer, check
 (3) only then `fastboot boot` an image without the permissive flag. (2)
 doesn't cover what happens early in boot: labels of userdata, misc and
 metadata, the boot HAL, KeyMint, the allocator, SurfaceFlinger.
+
+### Test-only helpers (branch helpers-231, not yet in an image)
+
+Some helpers exist only to run tests on the phone. They are in a test
+package that only keyed builds (`ADB_KEY` given to `build.sh`, the output
+name ends in `-adbkey`) contain:
+
+- `doha_timeout`: the bring-up timer. With `androidboot.doha.timeout=<s>` on
+  the kernel command line it wipes userdata and reboots after that long.
+- `doha_return` (`debug.doha.return=1`, or `/vendor/bin/doha_return.sh`): the
+  wipe and reboot back to LineageOS on slot A.
+- `doha_adbwifi`: adb over Wi-Fi that wakes the phone.
+- `doha_stayon`: keeps the phone awake while a cable is plugged in.
+- `doha_usb_dmesg`: copies the early USB log lines to the kernel log.
+
+Why they are not in every image: `debug.doha.return` lets any shell user
+wipe the phone, and all of them run as `u:r:su:s0`, a domain that only
+userdebug policy has (and permissive). A `user` build has no `su`, so these
+could not start there at all. They have no domain of their own on purpose:
+they are test aids, not part of the product.
+
+The files are `rootdir/test/*` and `rootdir/test/doha-test.rc` (installed as
+`/vendor/etc/init/doha-test.rc`), listed in `device-test.mk`. `build.sh`
+adds `device-test.mk` to the product exactly when `ADB_KEY` is given, in the
+same generated file that installs the adb key and sets
+`ro.vendor.doha.adbkey_build=1`. `build.sh sync` also deletes the old
+copies of these files from `out/`, which a plain build would keep.
+`container-build.sh` then checks the image: the five files must exist in a
+keyed build and be absent in an unkeyed one, and an unkeyed build must have
+no `debug.doha.return`, `doha_timeout` or `u:r:su:s0` in `/vendor/etc/init`.
+
+How to tell which kind an image is: `getprop ro.vendor.doha.adbkey_build`
+prints 1 and the build number starts with `adbkey.`; `ls
+/vendor/etc/init/doha-test.rc` exists; `-adbkey` is in the image folder's
+name. Never publish or hand out a keyed image.
+
+Two helpers a release does need have their own domains
+(`sepolicy/vendor/doha_helpers.te`):
+
+- `doha_rtc` (`doha_rtc.sh`): the wall clock across reboots (#201). It may
+  set the time (CAP_SYS_TIME), read the RTC's sysfs files and use its own
+  directory `/data/vendor/doha` (label `doha_rtc_data_file`), nothing else.
+- `doha_usb_bind` (`doha_usb_bind.sh`): binds the USB gadget for MTP and PTP
+  (#254). It may use the gadget's configfs and the FunctionFS endpoints.
+  Only init may set `sys.usb.state` (platform neverallow), so the script
+  now sets `vendor.doha.usb.bound` and `init.doha.rc` copies it.
+
+Both scripts start with `#!/vendor/bin/sh` and the services have no
+`seclabel`: init puts them in their domain because of the script's file
+label (`file_contexts`). `host_init_verifier` accepts both rc files.
+
+The bring-up timer's chain in a keyed build (checked on paper; the phone
+test is still to do): `androidboot.doha.timeout=N` on the command line,
+which the kernel exports as `ro.boot.doha.timeout`; `/vendor` is mounted in
+first stage, so init has read `doha-test.rc` before `early-init`; `on
+early-init && property:ro.boot.doha.timeout=*` starts service `doha_timeout`
+(`u:r:su:s0`), which runs `/vendor/bin/doha_timeout.sh N`; the script arms
+`/sys/class/rtc/rtc0/wakealarm`, waits on `/dev/rtc0`, and at the deadline
+runs `/vendor/bin/doha_return.sh doha-timeout`, which refuses on slot A,
+zeroes the first 64 MiB of userdata and sets `sys.powerctl`
+`reboot,doha-timeout`. An unkeyed build has none of these files, so the
+command-line property does nothing there.
 
 ## Sources
 

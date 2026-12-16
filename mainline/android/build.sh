@@ -249,6 +249,16 @@ do_sync() {
 	rm -rf "$TREE/vendor/extra"
 	rm -f "$TREE/out/target/product/$DEVICE/product/etc/security/adb_keys" \
 		"$TREE/out/target/product/$DEVICE/product/etc/init/doha-adbroot.rc"
+	# Same for the bring-up helpers that moved into test/ (#231): the old
+	# rc files must go in every build (they would define the services a
+	# second time), the test package's files in an unkeyed one.
+	local pout=$TREE/out/target/product/$DEVICE/vendor
+	rm -f "$pout/etc/init/doha-adbwifi.rc" "$pout/etc/init/doha-usb-boot.rc"
+	if [ -z "${ADB_KEY:-}" ]; then
+		rm -f "$pout/bin/doha_timeout.sh" "$pout/bin/doha_return.sh" \
+			"$pout/bin/doha-adbwifi.sh" "$pout/bin/doha-usb-dmesg.sh" \
+			"$pout/etc/init/doha-test.rc"
+	fi
 	if [ -n "${ADB_KEY:-}" ]; then
 		case $(cat "$ADB_KEY") in QAAAA*) ;; *) die "ADB_KEY must be an adbkey.pub" ;; esac
 		mkdir -p "$TREE/vendor/extra"
@@ -259,6 +269,9 @@ do_sync() {
 		    vendor/extra/adb_keys:$(TARGET_COPY_OUT_PRODUCT)/etc/security/adb_keys \
 		    vendor/extra/doha-adbroot.rc:$(TARGET_COPY_OUT_PRODUCT)/etc/init/doha-adbroot.rc
 		PRODUCT_SYSTEM_DEFAULT_PROPERTIES += persist.sys.usb.config=adb
+		# The bring-up helpers (timer, return, adb over Wi-Fi, stay-on, USB
+		# log copy) are test-only (#231): a release image has none.
+		$(call inherit-product, device/motorola/amogus_doha_mainline/device-test.mk)
 		# Test hooks such as doha-audio-init's test_cap_fail (#194): the
 		# build is `user`, so ro.debuggable can't tell a test build.
 		PRODUCT_VENDOR_PROPERTIES += ro.vendor.doha.adbkey_build=1

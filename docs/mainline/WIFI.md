@@ -524,7 +524,8 @@ Goal: `adb connect <phone>:5555` works while the phone is suspended, so a
 test phone needs no USB cable. Mainline ath10k has WoWLAN pattern wake
 (`iw phy phyN wowlan`), but nothing in Android arms it. The pieces are
 kernel patches 0075-0077 and the vendor helper `doha-adbwifi.sh` / `.rc`
-(`mainline/android/device/motorola/amogus_doha_mainline/rootdir/`).
+(`mainline/android/device/motorola/amogus_doha_mainline/rootdir/test/`;
+test builds only since #231, see ANDROID-USERSPACE.md section 24).
 
 ### Enable
 

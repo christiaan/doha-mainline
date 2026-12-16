@@ -1,4 +1,4 @@
-#!/system/bin/sh
+#!/vendor/bin/sh
 # Wall clock across reboots (doha_android#201). The PM6125 RTC is
 # read-only for Linux (rtc-pm8xxx without an nvmem offset cell, and the
 # owner ruled out PMIC/SDAM writes), so after every boot the clock reads

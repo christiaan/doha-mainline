@@ -1,0 +1,95 @@
+# Bring-up helpers of test builds only (doha_android#231). Installed as
+# /vendor/etc/init/doha-test.rc by device-test.mk, which build.sh's
+# ADB_KEY switch includes (vendor/extra/product.mk); a release image has
+# none of these services, scripts or properties. They run in the `su`
+# domain, which only the userdebug policy has: a test build is a userdebug
+# variant build. A release must never carry them: debug.doha.return lets
+# any shell user wipe userdata.
+
+# Bring-up safety net (M1, #170): with androidboot.doha.timeout=<seconds>
+# on the kernel command line, reboot after that long. Started before
+# anything is mounted, so a boot that hangs later (or never brings up
+# adb) still ends: the reboot goes to the bootloader's active slot, i.e.
+# LineageOS when the mainline image was started with fastboot boot, and
+# pstore keeps the console. To keep the phone up, run
+# "adb shell setprop debug.doha.timeout_stop 1" (shell may set debug.*;
+# "stop doha_timeout" needs root, and adb root is off on a fresh /data).
+# doha_timeout.sh counts CLOCK_BOOTTIME and arms the RTC wakealarm, so
+# the timer also fires when the phone sits in s2idle (#212).
+service doha_timeout /system/bin/sh /vendor/bin/doha_timeout.sh ${ro.boot.doha.timeout}
+    user root
+    oneshot
+    disabled
+    seclabel u:r:su:s0
+
+# Return to LineageOS from a test (#215): wipe userdata, then reboot.
+# "adb shell setprop debug.doha.return 1" (root scripts can call
+# /vendor/bin/doha_return.sh directly). Runs in the permissive su domain.
+service doha_return /system/bin/sh /vendor/bin/doha_return.sh
+    user root
+    oneshot
+    disabled
+    seclabel u:r:su:s0
+
+on property:debug.doha.return=1
+    start doha_return
+
+on early-init && property:ro.boot.doha.timeout=*
+    start doha_timeout
+
+# Disarm the alarm first, so the stopped timer can't wake the phone later.
+on property:debug.doha.timeout_stop=1
+    write /sys/class/rtc/rtc0/wakealarm 0
+    stop doha_timeout
+
+# doha-adbwifi (doha_android#220): adb over Wi-Fi wakes the phone.
+# "adb shell setprop persist.vendor.doha.adbwifi 1" (as root) arms it, now
+# and after each boot. persist.vendor.*: a vendor rc may not read other
+# persist.* names once SELinux enforces (#231).
+# "... 0" disarms it. Runs in the permissive su domain (nl80211 for iw,
+# /sys/power/wake_lock, /proc/net/tcp*, /dev/kmsg).
+service doha_adbwifi /system/bin/sh /vendor/bin/doha-adbwifi.sh
+    user root
+    disabled
+    seclabel u:r:su:s0
+
+service doha_adbwifi_off /system/bin/sh /vendor/bin/doha-adbwifi.sh off
+    user root
+    oneshot
+    disabled
+    seclabel u:r:su:s0
+
+on property:persist.vendor.doha.adbwifi=1
+    start doha_adbwifi
+
+on property:persist.vendor.doha.adbwifi=0
+    stop doha_adbwifi
+    start doha_adbwifi_off
+
+# Keep the screen and the system awake while a cable is plugged in. The
+# mainline dwc3-qcom holds no wakeup source while the gadget is connected
+# (the downstream dwc3-msm did), so without this the phone suspends at the
+# screen timeout with the link active, and a host that is still trying to
+# enumerate it loses it (p1215b).
+service doha_stayon /system/bin/svc power stayon usb
+    user root
+    oneshot
+    disabled
+    seclabel u:r:su:s0
+
+on property:sys.boot_completed=1 && property:ro.vendor.doha.adbkey_build=1
+    start doha_stayon
+
+# Copy the early USB kernel log lines to kmsg once, so the bring-up window
+# survives in pstore (doha-usb-dmesg.sh).
+service doha_usb_dmesg /system/bin/sh /vendor/bin/doha-usb-dmesg.sh
+    user root
+    oneshot
+    disabled
+    seclabel u:r:su:s0
+
+on property:sys.usb.configfs=1
+    start doha_usb_dmesg
+
+on property:sys.boot_completed=1
+    start doha_usb_dmesg

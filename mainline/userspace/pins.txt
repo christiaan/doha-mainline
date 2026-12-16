@@ -3,4 +3,4 @@ rmtfs https://github.com/linux-msm/rmtfs b30a3eb
 tqftpserv https://github.com/linux-msm/tqftpserv eb4b9a0
 hexagonrpc https://github.com/linux-msm/hexagonrpc da7a374
 tinyalsa https://github.com/tinyalsa/tinyalsa a7cd26a
-qcom-open-daemons https://github.com/christiaan/qcom-open-daemons.git 78eb00b
+qcom-open-daemons https://github.com/christiaan/qcom-open-daemons.git 882f984

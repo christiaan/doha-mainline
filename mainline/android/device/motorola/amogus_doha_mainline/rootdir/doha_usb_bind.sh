@@ -1,4 +1,4 @@
-#!/system/bin/sh
+#!/vendor/bin/sh
 # Binds the USB gadget for the FunctionFS MTP/PTP modes (doha_android#254).
 # Started by init.doha.rc once the config's function links are in place
 # (sys.usb.config = ffsmtp, ffsptp, with or without ,adb).
@@ -16,6 +16,13 @@
 # If MtpServer never shows up (e.g. no UsbService: FEATURE_USB_ACCESSORY
 # missing), the mode can't work. Fall back to adb alone and set
 # sys.usb.config back to adb, so the phone stays reachable.
+# sys.usb.state may only be set by init: the mode is reported in
+# vendor.doha.usb.bound and init.doha.rc copies it (#231). Cleared first, so
+# a mode that was bound before fires its trigger again.
+state() {
+    setprop vendor.doha.usb.bound ""
+    setprop vendor.doha.usb.bound "$1"
+}
 G=/config/usb_gadget/g1
 C=$G/configs/b.1
 
@@ -24,7 +31,7 @@ C=$G/configs/b.1
 # so the HAL's wait times out (an error to the framework) when it did not.
 if [ "$1" = verify ]; then
     if [ "$(cat $G/UDC 2>/dev/null)" = "$(getprop sys.usb.controller)" ]; then
-        setprop sys.usb.state "$(getprop sys.usb.config)"
+        state "$(getprop sys.usb.config)"
     else
         msg="UDC bind FAILED for $(getprop sys.usb.config): $G/UDC reads '$(cat $G/UDC 2>/dev/null)', want '$(getprop sys.usb.controller)'"
         log -p e -t doha_usb_bind "$msg"
@@ -82,7 +89,7 @@ while :; do
     # a failed write (busy, no such UDC) is not an error to sh: read
     # the UDC name back and say so, and only then claim the state
     if [ "$(cat $G/UDC 2>/dev/null)" = "$(getprop sys.usb.controller)" ]; then
-        setprop sys.usb.state "$cfg"
+        state "$cfg"
         log -t doha_usb_bind "bound $cfg after $i x 100 ms"
     else
         msg="UDC bind FAILED for $cfg: $G/UDC reads '$(cat $G/UDC 2>/dev/null)', want '$(getprop sys.usb.controller)'"

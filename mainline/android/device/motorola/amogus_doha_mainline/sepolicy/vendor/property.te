@@ -13,6 +13,8 @@ vendor_internal_prop(vendor_doha_audio_prop)
 vendor_internal_prop(vendor_doha_modem_prop)
 vendor_internal_prop(vendor_doha_ro_prop)
 vendor_internal_prop(vendor_doha_sensors_prop)
+# doha_usb_bind's report of the bound USB mode, which init.doha.rc copies
+vendor_internal_prop(vendor_doha_usb_prop)
 
 # vendor.wlan.{driver,firmware}.version, set by the Wi-Fi HAL.
 vendor_internal_prop(vendor_wlan_version_prop)

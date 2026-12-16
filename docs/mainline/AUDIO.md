@@ -468,59 +468,36 @@ Mainline status:
   Data and VoLTE would still need the same voice path for IMS audio (IMS
   media runs through the same ADSP voice services on Qualcomm; guess).
 
-### Call audio on Android (#268)
+### Call audio on Android (#268, #224)
 
-**Status (2026-12-16): the loudspeaker side works on p1216d; the far side
-did not hear us, and the likely reason is the missing microphone bias,
-fixed in p1217c (patch 0122, section 11). No call has been made since.**
-See "SIM session" below for what was tested. Before the bias was found,
-p1217a carried two untested fixes: patch 0119 asks for no TX
-processing (0x10F70, downstream's choice without calibration data)
-instead of 0x10F71, and 0120 sends the real port format (it said 0 Hz,
-also for the downlink, so recheck that). The topology is the likeliest
-cause but not a proven one; reasoning and fallback tests:
-`~/doha/mainline/m5-orchestration/research/callmic-268.md`. The kernel side
-is in since #266 (patches 0094-0112): the ADSP voice session runs while both
-directions of PCM `VoiceMMode1` (card 0 device 3) are open.
+**Status (2026-12-16, image p1219c): calls work, with sound
+both ways.** The owner heard the test phone's microphone on the other
+phone (outgoing call, 14 s). A 69 s call on the loudspeaker had sound in
+both directions. The earpiece is clear, the speakerphone button switches
+to the loudspeaker and back, and hanging up on the phone ends the call.
+The kernel side is in since #266 (patches 0094-0112): the ADSP voice
+session runs while both directions of PCM `VoiceMMode1` (card 0 device 3)
+are open.
 
-**SIM session 2026-12-16 (p1216d; `MODEM.md` has the whole
-table).**
+What made the far side hear us: the microphone supply (patch 0122,
+section 11; before it no recording or call held real sound) together with
+the two voice fixes. Patch 0119 asks for no TX processing (topology
+0x10F70, downstream's choice without calibration data) instead of 0x10F71.
+Patch 0120 sends the real port format (it said 0 Hz, also for the
+downlink). Which of 0119 and 0120 was needed besides 0122 is not known.
+Research and fallback tests:
+`~/doha/mainline/m5-orchestration/research/callmic-268.md`.
 
-- *Seen:* the far side's voice was heard on this phone's loudspeaker, in
-  an outgoing call. Both voice PCMs were open during the call and closed
-  after. No ADSP or codec errors in the kernel log, apart from one `SWR
-  read enable valid mismatch` around the call.
-- *Seen:* this phone's microphone was not heard on the other side, in two
-  calls (the second with the other phone at the ear). The mixer dump right
-  after the call still had the microphone path set up (ADC1 on, gain 8,
-  decimator 0 from the SoundWire mic).
-- *Seen without a call, same image, empty room:* the path was powered up to
-  the voice front end, the port delivered samples, and they got about 20 dB
-  louder with 20 dB more gain; the ADSP accepted TX topologies 0x10F70,
-  0x10F71 and 0x10F89. Speech was not tested, and those samples came from an
-  unbiased microphone (section 11), so they say the path is live, not that
-  it carried sound.
-- *Assumed at the time, now probably wrong:* that the loss was in the voice
-  processing (topology 0x10F71 without calibration data; channel map filled
-  through the wrong union member, patches 0119 and 0120). The missing bias
-  explains it without them. Whether 0119 and 0120 matter is not known.
-- *Untested:* a call with bias, 0119 and 0120 together (next step: one
-  short call by the owner, hearing the other side first, since 0120 also
-  changes the downlink); echo; the order in which session and ports start;
-  answering and rejecting calls.
-- Calls stay on the loudspeaker (HAL patch 0004) unless
-  `vendor.doha.callaudio.earpiece` is true, so the speakerphone button
-  does nothing yet.
-- `callmic.sh` used to restore topology 0x10F71 at the end of a run (the
-  old default), undoing fix 0119 for later calls. It now restores the value
-  it found.
+**Not tested yet:** echo and sound quality over a longer call; answering
+an incoming call; rejecting a call; the order in which session and ports
+start. `callmic.sh` restores the topology value it found at the start of
+a run (it once put back 0x10F71 and undid 0119 for the next call).
 
 - **Open is not enough.** Opening starts the voice session (MVM, CVP),
   but the ports behind it (`PRI_MI2S_RX`, `TX_CODEC_DMA_TX_3`), the codec
   and the amplifier only start in `.prepare`. So both PCMs need
   `hw_params` (8 kHz mono S16, the only format) and `prepare`. No
-  samples are read or written. #266's test only held open file
-  descriptors, so it did not test the ports.
+  samples are read or written.
 - **In the audio HAL** (`patches/hardware/interfaces/0002-...`,
   `primary/DohaCallAudio.cpp`): `ITelephony.switchAudioMode(IN_CALL)`
   starts it and any other mode ends it, on a worker thread. Telecom sets
@@ -532,34 +509,34 @@ table).**
 - **Audio policy.** Without telephony devices the policy manager uses its
   legacy routing for calls, which only needs an output and an input on
   the primary module. Output: earpiece or loudspeaker, next section.
-- **Volume: fixed** at `SPK Digital PCM Volume` 673 (-18 dB), 12 dB below
-  `doha-audio-init`'s cap, set and read back before the route goes on.
-  The volume keys do nothing in a call yet. Test level:
-  `setprop vendor.doha.callaudio.spk_volume N` before the call, at most 769.
 - **By hand:** `mainline/android/callaudio/call-audio.sh start|stop` does
   the same from the adb root shell, with the static helper `voice-hold`
   (`callaudio/build.sh`). Usage is in the script.
 
-### Earpiece (#224)
-
-**Off by default since p1217a:** HAL patch 0004 keeps calls on the
-loudspeaker until a listening test is agreed. `setprop
-vendor.doha.callaudio.earpiece true` before the call enables what follows.
-
-**Status: written, compile-checked and tested against mocks only. Never
-built into an image, and the earpiece has never made a sound on
-mainline.** Research: `~/doha/mainline/m5-orchestration/research/earpiece-224.md`.
+### Earpiece, call volume and the default route (#224)
 
 The earpiece has its own CS35L41 (`RCV`, 0x40) on the speaker amp's link:
-it plays the left slot, the speaker amp (`SPK`) the right one.
+it plays the left slot, the speaker amp (`SPK`) the right one. Research:
+`~/doha/mainline/m5-orchestration/research/earpiece-224.md`.
 
-- **Kernel.** Patch 0117 (machine driver) adds `Earpiece Switch` (default
-  off) and `Speaker Switch` (default on), and limits the earpiece's gain:
-  `RCV Analog PCM Volume` at most 4, `RCV Digital PCM Volume` at most 769,
-  together 6 dB below stock's setting. Patch 0118 (DT) puts the amp in
-  the card. **Never 0118 without 0117**: both amps would play everything,
-  the earpiece without a limit. With 0118 the card needs both amps: if
-  `RCV` doesn't probe there is no sound at all.
+**Proven on p1219c** (owner listening, switched on with
+`vendor.doha.callaudio.earpiece`, kernel patches 0117 and 0118, HAL 0003):
+sound comes from the earpiece with the loudspeaker off; the speakerphone
+button switches both ways; no amplifier errors in the kernel log. Digital
+625 (-24 dB) was too soft; **769 (-6 dB, the kernel's limit) with analog
+1 is good and clear.** Raised in 6 dB steps during the call.
+
+**Built on this branch, not run on a phone** (HAL patch 0006, kernel
+patches 0127 and 0128; 0006 compiled and tested against a mock mixer, the
+kernel patches compiled and checked with `dtc`). Everything below under
+"Default and volume keys" and "Optional amplifier" is that.
+
+- **Kernel, proven part.** Patch 0117 (machine driver) adds `Earpiece
+  Switch` (default off) and `Speaker Switch` (default on), and limits the
+  earpiece's gain: `RCV Analog PCM Volume` at most 4, `RCV Digital PCM
+  Volume` at most 769. Patch 0118 (DT) puts the amp in the card. **Never
+  0118 without 0117**: both amps would play everything, the earpiece
+  without a limit.
 - **Policy.** Device port `Earpiece` with the speaker's address
   (`CARD_0_DEV_1`): the same PCM. That it exists makes Telecom offer
   earpiece and speakerphone. The policy engine prefers it for calls only;
@@ -569,7 +546,7 @@ it plays the left slot, the speaker amp (`SPK`) the right one.
   `switchAudioMode()` the mode. Its worker selects the amp:
   - the earpiece only in `IN_CALL` or `IN_COMMUNICATION` (VoIP), whatever
     the policy says. So a voice message that an app plays "at the ear"
-    without setting a mode comes from the loudspeaker, as before;
+    without setting a mode comes from the loudspeaker;
   - the old switch off and read back first, then the new amp's gain, then
     its switch: never both on. If the earpiece's switch is stuck on, the
     speaker stays off, the earpiece's gain goes down, and it tries again
@@ -580,24 +557,58 @@ it plays the left slot, the speaker amp (`SPK`) the right one.
   - no `Earpiece Switch` or `Speaker Switch` in the card: neither the
     switches nor the `RCV` gains are written, all sound on the speaker.
     Telecom then still shows an earpiece that has no effect.
-- **Earpiece gain: fixed** at analog 1 (1.5 dB) and digital 625 (-24 dB),
-  21 dB below the limit. By the 1 V at 0 dB estimate a full-scale signal
-  is about 0.08 V peak. **The level at the ear is unknown.** Other level:
-  `setprop vendor.doha.callaudio.earpiece_volume N` (at most 769), used at
-  the next switch to the earpiece.
 - **By hand:** `call-audio.sh earpiece [N]` and `call-audio.sh speaker`
-  during a session of the script, same rules.
-- **Not covered:** volume keys in a call, the proximity sensor (#225), so
-  the cheek can press the speakerphone button.
+  during a session of the script.
 
-Check on the phone, silent tests first and not at an ear (plan: section 5
-of the research doc): the kernel refuses `RCV` analog 5 and digital 770;
-media and ringtone only from the bottom speaker; a call starts on the
-earpiece (the mode arrives before the device, so its first moment may
-come from the speaker); the speakerphone
-button switches both ways without a loud click and without the call
-audio stopping (with both switches off for a moment DAPM may restart the
-amp link, untested); after hanging up `Earpiece Switch` is off.
+#### Default and volume keys (HAL 0006, not run)
+
+- Calls start on the earpiece, VoIP calls too. `setprop
+  vendor.doha.callaudio.earpiece false` keeps them on the loudspeaker,
+  until the next reboot. (HAL patch 0004 used to keep calls on the
+  loudspeaker unless this property was true; 0006 reverses it.)
+- Calls start at the highest step, which is the approved level: earpiece
+  769, loudspeaker 673 (-18 dB, 12 dB below `doha-audio-init`'s cap).
+- Volume keys: the HAL applies the volume that the framework sends
+  (`ITelephony.setTelecomConfig()`, index / steps) to the digital gain of
+  the output in use, 4 dB per step, lowest step 16 dB down, still audible.
+  The framework sends it again when the output changes. VoIP calls don't
+  use this: AudioFlinger scales their samples.
+
+  | Step | Earpiece `RCV Digital PCM Volume` | Loudspeaker `SPK Digital PCM Volume` |
+  | --- | --- | --- |
+  | 5 (default) | 769 | 673 |
+  | 4 | 737 | 641 |
+  | 3 | 705 | 609 |
+  | 2 | 673 | 577 |
+  | 1 (lowest) | 641 | 545 |
+
+- Another full volume for tests, without a rebuild: `setprop
+  vendor.doha.callaudio.spk_volume N` (loudspeaker) and
+  `vendor.doha.callaudio.earpiece_volume N` (earpiece), at most 769 each.
+  The earpiece one is read at each switch to the earpiece and at each
+  volume change.
+- Screen off at the ear (#225) is not in the HAL. The dialer does it
+  on the earpiece route; see `SENSORS.md` ("Proximity").
+
+#### Optional amplifier (kernel 0127 and 0128, not run)
+
+Patch 0118 made the card wait for the earpiece's amplifier. On a phone
+where it doesn't probe (another hardware variant, a defect) there would
+be no sound card and no sound at all, calls included. Patch 0127 reads the
+receiver amplifier from a property of the card and goes on with the
+speaker alone if it is missing; the card then has no `Earpiece Switch`,
+which is what the HAL looks for before it uses the earpiece. Patch 0128
+names the amplifier in that property in the DT instead of the link's codec
+list. With an older machine driver 0128 leaves only the speaker, so never
+0128 without 0127.
+
+**Check on the phone** (silent tests first, not at an ear): the kernel
+refuses `RCV` analog 5 and digital 770; media and ringtone come only from
+the bottom speaker; a call starts on the earpiece at 769 (the mode arrives
+before the device, so its first moment may come from the speaker); the
+volume keys step the table above and the loudspeaker stays off; the
+speakerphone button switches both ways without a loud click and without
+the call audio stopping; after hanging up `Earpiece Switch` is off.
 
 ## 6. What can be tested without risk
 
@@ -1308,8 +1319,8 @@ measured again with bias):
   The page-flip and CPU-wakeup shares of run25 may no longer apply. #224
   stays parked until that recording.
 
-**Not tested:** a real call with bias; speech through the microphones;
-the headset microphone and the jack; other hardware variants (the DT is only tried on the test unit).
+**Not tested:** speech through the microphones (a real call has the
+main microphone heard, section 5); the headset microphone and the jack; other hardware variants (the DT is only tried on the test unit).
 
 ### Lessons
 
@@ -1326,6 +1337,46 @@ the headset microphone and the jack; other hardware variants (the DT is only tri
   brightness: read the value first, write it back after.
 - A check that reads back what was set (registers saying "clock on") says
   nothing about the signal; measure the output that matters.
+
+### Silent recordings: switching ADC2 off takes ADC1 down (#224, patch 0126, 2026-12-16)
+
+Cause of recordings that were "a short transient and then zeros" (found
+on the phone with the ADC mixer switches; the old runs were not re-read for
+it): in
+`wcd937x.c`, `wcd937x_enable_req()` powers all three TX channels up and
+down together, and `wcd937x_codec_enable_adc()` clears the ADC clock that
+all ADCs share, each without checking whether another ADC is still on.
+Switching `ADC2_MIXER Switch` off while `ADC1_MIXER Switch` stays on turns
+ADC1's enable bit and clocks off (ANA_TX_CH1 0xa8 -> 0x28, CDC_ANA_CLK_CTL
+0x18 -> 0x10, CDC_DIG_CLK_CTL 0xf0 -> 0x60), but DAPM still counts ADC1 as
+powered and never turns it on again. No stream has to be open: the mixer
+switch alone powers the ADC. Only a power cycle of ADC1 itself recovers.
+
+Patch 0126 counts powered ADCs and ADC REQ widgets and only does the shared
+parts with the last one. It is in images from p1220a on.
+
+Rule for scripts on images **without 0126** (p1219c and older): switch ADC2
+off before ADC1 on, and don't switch ADC2 off while ADC1 is on and wanted.
+The reverse order, or one ADC alone, is fine. Check a recording by its
+zero count (`rec.sh`) before believing a level.
+
+Hum with working microphones (2026-12-16, p1219c, main mic, ADC1 volume 8,
+MultiMedia1 48 kHz S16 mono, 22 s per run, 3 repeats, quiet room; "on" =
+static launcher at brightness 128/255, "off" = screen off; table in
+`~/doha/mainline/logs/p1219c/hum/levels.txt`):
+
+| | total dBFS | A-weighted | 60 Hz harmonics sum |
+| --- | --- | --- | --- |
+| on, 3 runs | -76.9 / -75.4 / -77.0 | -84.7 / -82.7 / -84.8 | -91.9 / -90.8 / -92.4 |
+| off, 3 runs | -77.0 / -77.3 / -77.4 | -84.6 / -85.0 / -85.1 | -92.1 / -92.9 / -93.1 |
+
+On a still screen there is **no clear hum**: on and off differ by no more
+than the spread between repeats (the middle "on" run has one short room
+noise). Gain 20 raises everything by about 17 dB, on and off alike
+(on -59.5, off -58.7 total). The case that matters, an app drawing at
+60 fps, was **not measured again** with working microphones: the run16-25
+findings above (hum only while frames are drawn) are still from
+unpowered inputs.
 
 ## Sources
 

@@ -657,3 +657,43 @@ Image p1215e (master with the sensors HAL), `test-boot.sh run ... s6-225 super`,
 - **Return:** `debug.doha.return 1`, back on LineageOS slot A; userdata was already erased by the run (`device_provisioned=0`), so `device_provisioning_mobile_data 0` and `svc data disable` were set; no SIM, no `ni{MOBILE ... CONNECTED`, no rmnet address.
 
 Left: mag figure-eight and `mag_cal` bias (human), HAL-level light/proximity/gyro/mag values (needs a client), S7 (rotation, compass, proximity wake from suspend, light), sepolicy rule for toybox exec before enforcing.
+
+### Proximity (#225, #224, #268; image p1219c, 2026-12-16)
+
+What the sources show, and what they do not.
+
+- **The sensor and the HAL.** The LTR2568 (Lite-On) is listed by
+  `dumpsys sensorservice` as an on-change, wake-up sensor. The HAL logs
+  `proximity: on, on-change 0.0 Hz, batch 0 us, wakeup` each time a client
+  turns it on. Logs: `~/doha/mainline/logs/p1219c/s1`, `s4`, `s6`.
+- **Who uses it.** After the first screen-on, SystemUI
+  (`ThresholdSensorImpl`) is registered for it. It is the first client the
+  image has had, so these are the first proximity events that came through
+  the HAL and not only through `ssc-stream`.
+- **Values at the HAL are always 0.00.** Every proximity event in those
+  dumps is `0.00, 0.00, 0.00` (1 event in `s1`, 5 in `s4`, 3 in `s6`),
+  at the moments the screen turned on, and the first one arrives within
+  5 ms of the HAL enabling the sensor. The HAL reports near as 0 and far
+  as 5 (cm). So the HAL reported "near" each time. But on the desk, with
+  nothing over the sensor, `ssc-stream` read far (`near=0 raw=1019`,
+  S6 of #225). The logs do not say whether the sensor was covered at those
+  moments, and the far value of 5 has not been seen at the HAL yet.
+  **Open:** whether the HAL maps the SSC's near flag correctly (mind that
+  the SSC's field is called `near` and holds 0 for far), or the sensor was
+  really covered. `ssc-stream` and the HAL's output for the same moment,
+  with the phone in the open air, settle it.
+- **During a call: nothing recorded.** The call logs of p1219c
+  (`call-watch.txt`, `call3.txt`, `earpiece-watch.txt`) have no proximity
+  line, and no test with the sensor covered in a call is recorded. Whether the screen goes
+  off at the ear and wakes up again has not been seen.
+- **What to expect.** From the dialer's code (comment on #224): it turns
+  the screen off through a proximity wake lock, and only on the earpiece
+  route. With the earpiece the default (branch `callux-224`, HAL patch
+  0006) that should apply to every call. Not run.
+- **Test without a call:** `adb shell cmd power set-prox acquire`, cover
+  and uncover the sensor, then `cmd power set-prox release`. The screen
+  should go off when covered. Then a real call at the ear, which also
+  needs the wake-up path: the sensor's socket holds a wakeup source
+  (`EPOLLWAKEUP`) so a covered or uncovered sensor wakes the phone from
+  suspend; that has not been tested either.
+

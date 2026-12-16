@@ -67,3 +67,8 @@
 /data/vendor/sensors(/.*)?                          u:object_r:doha_sensors_data_file:s0
 /data/vendor/tmp/tqftpserv(\.new)?(/.*)?            u:object_r:tqftpserv_data_file:s0
 /mnt/vendor/rmtfs(/.*)?                             u:object_r:doha_rmtfs_file:s0
+
+### Bring-up helpers a release needs (#231)
+/vendor/bin/doha_rtc\.sh        u:object_r:doha_rtc_exec:s0
+/vendor/bin/doha_usb_bind\.sh   u:object_r:doha_usb_bind_exec:s0
+/data/vendor/doha(/.*)?         u:object_r:doha_rtc_data_file:s0

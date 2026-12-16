@@ -1,59 +1,28 @@
 # doha on a mainline kernel (doha_android#158, M1 #170).
 
-# Bring-up safety net (M1, #170): with androidboot.doha.timeout=<seconds>
-# on the kernel command line, reboot after that long. Started before
-# anything is mounted, so a boot that hangs later (or never brings up
-# adb) still ends: the reboot goes to the bootloader's active slot, i.e.
-# LineageOS when the mainline image was started with fastboot boot, and
-# pstore keeps the console. To keep the phone up, run
-# "adb shell setprop debug.doha.timeout_stop 1" (shell may set debug.*;
-# "stop doha_timeout" needs root, and adb root is off on a fresh /data).
-# doha_timeout.sh counts CLOCK_BOOTTIME and arms the RTC wakealarm, so
-# the timer also fires when the phone sits in s2idle (#212).
-service doha_timeout /system/bin/sh /vendor/bin/doha_timeout.sh ${ro.boot.doha.timeout}
-    user root
-    oneshot
-    disabled
-    seclabel u:r:su:s0
-
-# Return to LineageOS from a test (#215): wipe userdata, then reboot.
-# "adb shell setprop debug.doha.return 1" (root scripts can call
-# /vendor/bin/doha_return.sh directly). Runs in the permissive su domain.
-service doha_return /system/bin/sh /vendor/bin/doha_return.sh
-    user root
-    oneshot
-    disabled
-    seclabel u:r:su:s0
+# The bring-up helpers (safety timer, return to LineageOS, adb over Wi-Fi,
+# stay-on) are not here: test builds get them from test/doha-test.rc
+# (device-test.mk), a release has none (#231).
 
 # Wall clock across reboots (#201): the RTC can't be set, so the offset
 # lives in /data/vendor/doha/rtc_offset (doha_rtc.sh). Restored at
 # post-fs-data (DE storage, usable before unlock), saved every 30 s when
-# Android changed the time, and on shutdown.
-service doha_rtc /system/bin/sh /vendor/bin/doha_rtc.sh loop
+# Android changed the time, and on shutdown. The script's file label puts
+# it in the doha_rtc domain (#231): CAP_SYS_TIME, the RTC's sysfs files and
+# its own directory, nothing else.
+service doha_rtc /vendor/bin/doha_rtc.sh loop
     user root
     disabled
-    seclabel u:r:su:s0
 
 on post-fs-data
     mkdir /data/vendor/doha 0700 root root
-    exec u:r:su:s0 root root -- /system/bin/sh /vendor/bin/doha_rtc.sh restore
+    exec - root root -- /vendor/bin/doha_rtc.sh restore
     start doha_rtc
 
 on shutdown
     # stop the loop first so it can't write at the same time
     stop doha_rtc
-    exec u:r:su:s0 root root -- /system/bin/sh /vendor/bin/doha_rtc.sh save
-
-on property:debug.doha.return=1
-    start doha_return
-
-on early-init && property:ro.boot.doha.timeout=*
-    start doha_timeout
-
-# Disarm the alarm first, so the stopped timer can't wake the phone later.
-on property:debug.doha.timeout_stop=1
-    write /sys/class/rtc/rtc0/wakealarm 0
-    stop doha_timeout
+    exec - root root -- /vendor/bin/doha_rtc.sh save
 
 # Hardware watchdog (docs/mainline/WATCHDOG.md): AOSP's watchdogd pings it
 # every 5 s; 30 s (5 + 25) without a ping resets the phone, so a complete
@@ -211,7 +180,7 @@ on property:sys.usb.config=ncm && property:sys.usb.configfs=1
     write /config/usb_gadget/g1/UDC ${sys.usb.controller}
     # init's write does not report failure: the verify mode logs it and sets
     # sys.usb.state only if the UDC took the bind
-    exec u:r:su:s0 root root -- /system/bin/sh /vendor/bin/doha_usb_bind.sh verify
+    exec - root root -- /vendor/bin/doha_usb_bind.sh verify
 
 on property:sys.usb.config=ncm,adb && property:sys.usb.configfs=1
     start adbd
@@ -223,16 +192,32 @@ on property:sys.usb.ffs.ready=1 && property:sys.usb.config=ncm,adb && property:s
     write /config/usb_gadget/g1/UDC ${sys.usb.controller}
     # init's write does not report failure: the verify mode logs it and sets
     # sys.usb.state only if the UDC took the bind
-    exec u:r:su:s0 root root -- /system/bin/sh /vendor/bin/doha_usb_bind.sh verify
+    exec - root root -- /vendor/bin/doha_usb_bind.sh verify
 
 # Binds the UDC once the ffs.mtp or ffs.ptp endpoints exist (MtpServer
 # started by the framework), then reports sys.usb.state like AOSP's rc.
-service doha_usb_bind /system/bin/sh /vendor/bin/doha_usb_bind.sh
+service doha_usb_bind /vendor/bin/doha_usb_bind.sh
     user root
     group root
     oneshot
     disabled
-    seclabel u:r:su:s0
+
+# sys.usb.state is usb_control_prop: only init (vendor_init) may set it, not
+# the doha_usb_bind domain (the platform's neverallow, #231). The script
+# reports the bound mode in vendor.doha.usb.bound (cleared first, so the
+# same mode twice still fires) and init copies it.
+on property:vendor.doha.usb.bound=ffsmtp
+    setprop sys.usb.state ffsmtp
+on property:vendor.doha.usb.bound=ffsmtp,adb
+    setprop sys.usb.state ffsmtp,adb
+on property:vendor.doha.usb.bound=ffsptp
+    setprop sys.usb.state ffsptp
+on property:vendor.doha.usb.bound=ffsptp,adb
+    setprop sys.usb.state ffsptp,adb
+on property:vendor.doha.usb.bound=ncm
+    setprop sys.usb.state ncm
+on property:vendor.doha.usb.bound=ncm,adb
+    setprop sys.usb.state ncm,adb
 
 on fs
     mount_all --early

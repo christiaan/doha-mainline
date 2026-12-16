@@ -14,10 +14,10 @@ touch).
 
 ## Where things stand (2026-12-16)
 
-This snapshot goes with our image p1219c. Reached, on the Tianma/FocalTech
+This snapshot goes with our image p1220c. Reached, on the Tianma/FocalTech
 unit:
 
-- Kernel: mainline with 124 patches (`mainline/patches/`): SM6125
+- Kernel: mainline with 127 patches (`mainline/patches/`): SM6125
   interconnect, DSI panels, SPI touch (FocalTech and Himax), PMI632 charger,
   remoteprocs (ADSP, CDSP, modem), Wi-Fi fixes, CPU idle states, microphones,
   call audio (the q6voice series by its upstream authors), and more.
@@ -25,29 +25,42 @@ unit:
   freedreno on the Adreno 610, touch and keys, Bluetooth, Wi-Fi, the modem,
   speaker playback, USB adb/MTP, and the sensors over the ADSP (accelerometer,
   light, proximity, ...).
-- With a SIM: LTE registration, outgoing calls with sound on the loudspeaker,
-  incoming calls ring, sending an SMS (`MODEM.md`).
+- With a SIM: LTE registration, outgoing calls with sound both ways on the
+  earpiece and the loudspeaker, incoming calls ring, sending an SMS
+  (`MODEM.md`, `AUDIO.md` section 5; on call audio, `AUDIO.md` is newer than
+  the session log in `MODEM.md`).
 
 In the tree, but not or only partly tested on the phone (the docs say which):
-the far side hearing you in a call, answering and rejecting calls, receiving
-SMS, mobile data (off by default), hotspot, hardware H.264 decode, the
-SELinux policy (the image still boots permissive), the hardware watchdog.
+answering and rejecting calls, the earpiece as the default and the volume
+keys in a call, the screen going off at the ear, receiving SMS, mobile data
+(off by default), the fix for recordings that went silent (patch 0126),
+hotspot, hardware H.264 decode, the hardware watchdog. SELinux: p1219c was
+also booted enforcing without denials of our services, but images still boot
+permissive by default.
 
 **Know before you use it:**
 
-- **Emergency calls aren't implemented.** Never rely on this as a phone.
-- Test images have a debug hook: `setprop debug.doha.return 1` from any adb
-  shell **erases userdata** and reboots to the other slot.
-- Recordings can go silent when the second microphone (ADC2) is switched off
-  while the first one (ADC1) stays on. A fix exists but isn't in this
-  snapshot.
-- The hum measurements in `AUDIO.md` (runs 8-25) were made while the
+- **You can't call emergency services with this. Never rely on it as a
+  phone.** Emergency calls aren't implemented, and since this snapshot the
+  radio service refuses emergency numbers and every number of up to 6 digits.
+- **Don't test calls with the previous snapshot** (2026-12-16, p1219c,
+  `qcom-open-daemons` `78eb00b` or older): it has no such guard, so dialling
+  112 or 911 there can really reach the emergency services. Leave the guard
+  on (`allow-real-emergency-calls` in `crates/qmi` switches it off). It only
+  covers calls made through the radio service, not SIM toolkit calls, eCall
+  or other programs that talk to the modem.
+- Builds made with `ADB_KEY` (test builds) have a debug hook: `setprop
+  debug.doha.return 1` from any adb shell **erases userdata** and reboots to
+  the other slot. Their bring-up timer does the same by itself when the kernel
+  command line has `androidboot.doha.timeout=<seconds>` and that time is up.
+  Builds without `ADB_KEY` have neither.
+- Most hum measurements in `AUDIO.md` (runs 8-25) were made while the
   microphones had no bias voltage; read the correction at the top of that
   doc first.
 
 Open (rough order of the work):
 
-- Earpiece and headset jack (WCD937x), VoLTE/IMS
+- Headset jack (WCD937x), VoLTE/IMS
 - Battery fuel gauge (PMI632 QG), thermal, suspend and battery drain
 - GNSS and haptics (open HALs are in the tree; the docs here record no
   working result on the phone yet)
@@ -56,7 +69,7 @@ Open (rough order of the work):
 - Camera (later)
 - **HX83112A (Himax) panel and touch: written, but never tested on Android**,
   because our only Himax phone is a borrowed daily-use phone
-- SELinux enforcing, packaging/OTA
+- SELinux enforcing from boot, packaging/OTA
 
 Start with:
 

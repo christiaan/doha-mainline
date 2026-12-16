@@ -17,7 +17,7 @@
 #         per dB, default 673 (-18 dB), never above 769 (-6 dB), the cap of
 #         doha-audio-init: the amp has no protection firmware loaded.
 # earpiece [N], speaker    during the call: where it is heard. A call starts
-#         on the speaker. N: RCV Digital PCM Volume, default 625 (-24 dB),
+#         on the speaker. N: RCV Digital PCM Volume, default 769 (-6 dB),
 #         never above 769, the kernel's limit. Raise it in steps of 24 (3 dB)
 #         with the phone away from the ear. Needs kernel patches 0117 and 0118.
 # status  PCM state, routes and the kernel's voice errors.
@@ -35,7 +35,7 @@ LOG=$DIR/call-audio.log
 LOCK=doha-call-audio
 VOL=673
 CAP=769
-EARVOL=625
+EARVOL=769
 EARIDLE=577
 RX='PRI_MI2S_RX Voice Mixer VoiceMMode1'
 TX='VoiceMMode1 Capture Mixer TX_CODEC_DMA_TX_3'
