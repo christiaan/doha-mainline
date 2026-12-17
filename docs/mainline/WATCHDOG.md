@@ -123,3 +123,12 @@ If the phone isn't back 3 minutes after step 3, the bite didn't give a
 normal reset. `lsusb` with `05c6:900e` or `05c6:9008` means the dump mode
 described above. Either way it takes the owner once: hold the power key
 for 10-15 s. So do step 3 only when the owner is reachable.
+
+## Real hangs so far (2026-12-17, #256)
+
+Five bus hangs (one in the owner's alarm test on p1221a, four provoked on
+p1221c) all ended without a key press, with LineageOS's adb back 56-59 s after
+the four provoked ones. That does **not** prove the watchdog: those resets seem
+to come 20-22 s after the hang, while the bite was due at 25-30 s, and no bark
+was logged. Something else, such as a bus timeout in the firmware, may have
+reset the phone. Step 3 above is still needed.

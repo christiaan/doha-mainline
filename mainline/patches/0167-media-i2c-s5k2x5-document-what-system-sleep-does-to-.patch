@@ -1,0 +1,36 @@
+From 775c88d833b3881369a5e7ce9897894c9e1da8df Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 19:12:22 +0000
+Subject: [PATCH 167/167] media: i2c: s5k2x5: document what system sleep does
+ to a stream
+
+System sleep uses the runtime PM callbacks, so a sensor that streams loses
+its power and registers and is in standby afterwards: the stream gives no
+more frames until userspace restarts it. imx355 and ov08x40 do the same.
+Restarting the stream in the driver would need the receiver to be ready,
+which a sensor driver can't know. Keep that behaviour and write it down.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/s5k2x5.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/media/i2c/s5k2x5.c b/drivers/media/i2c/s5k2x5.c
+index 6626be035..be848b6ef 100644
+--- a/drivers/media/i2c/s5k2x5.c
++++ b/drivers/media/i2c/s5k2x5.c
+@@ -617,6 +617,11 @@ static void s5k2x5_remove(struct i2c_client *client)
+ 	}
+ }
+ 
++/*
++ * System sleep also goes through these, so it powers a streaming sensor off
++ * and leaves it in standby afterwards. As with other sensor drivers, the
++ * stream isn't restarted: userspace must stop it and start it again.
++ */
+ static DEFINE_RUNTIME_DEV_PM_OPS(s5k2x5_pm_ops, s5k2x5_power_off,
+ 				 s5k2x5_power_on, NULL);
+ 
+-- 
+2.53.0
+

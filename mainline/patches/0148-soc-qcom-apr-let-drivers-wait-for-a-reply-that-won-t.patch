@@ -1,0 +1,268 @@
+From b42da19a2ebe7b99a49c6095543348c6e29e84a6 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 15:14:25 +0000
+Subject: [PATCH 148/151] soc: qcom: apr: let drivers wait for a reply that
+ won't come
+
+When the DSP crashes, a command sent just before the GLINK channel goes
+down is never answered. The drivers for its audio services then sleep for
+their whole timeout, up to 5 s. The removal of the sound card waits for
+such a user in turn, so the restart of the DSP is held up as well.
+
+Only the packet router learns that the DSP is gone, from the removal of its
+rpmsg device or from the protection domain notifier, but each driver waits
+on queues of its own. Give every service and GPR port a wait queue and a
+flag, and a helper to wait on them. Before the first service is removed,
+set the flag for all that will be, so that the order of removal doesn't
+matter, and wake them up. New commands are refused from then on.
+
+The flag is never cleared: the services are new devices after a restart.
+Queued replies are delivered first, so none arrives after its waiter has
+given up. When the channel itself is gone, services that a protection domain
+notifier still adds during the removal start with the flag set.
+
+The services are found through the IDR, under its lock. A service without a
+bound driver was never taken out of it, because only the driver's removal did
+that, so the IDR kept a pointer to freed memory. Take every service out
+before it is freed.
+
+Waiters of one service share a queue now and can be woken while the callback
+is still storing their reply. The helper therefore orders its reads after the
+condition, and apr_set_result() stores the opcode, which the drivers wait
+for, last.
+
+No functional change until the drivers use the helper, except that sending
+to a service that is being removed now fails with -ENODEV.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/qcom/apr.c       | 75 +++++++++++++++++++++++++++++++++---
+ include/linux/soc/qcom/apr.h | 44 +++++++++++++++++++++
+ 2 files changed, 113 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/soc/qcom/apr.c b/drivers/soc/qcom/apr.c
+index 028e57bfa..39e03ab2c 100644
+--- a/drivers/soc/qcom/apr.c
++++ b/drivers/soc/qcom/apr.c
+@@ -30,6 +30,8 @@ struct packet_router {
+ 	spinlock_t svcs_lock;
+ 	spinlock_t rx_lock;
+ 	struct idr svcs_idr;
++	/* The channel is gone, protected by svcs_lock */
++	bool down;
+ 	int dest_domain_id;
+ 	int type;
+ 	struct pdr_handle *pdr;
+@@ -59,6 +61,9 @@ int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt)
+ 	unsigned long flags;
+ 	int ret;
+ 
++	if (READ_ONCE(adev->svc.down))
++		return -ENODEV;
++
+ 	spin_lock_irqsave(&adev->svc.lock, flags);
+ 
+ 	hdr = &pkt->hdr;
+@@ -105,6 +110,7 @@ gpr_port_t *gpr_alloc_port(struct apr_device *gdev, struct device *dev,
+ 	svc->priv = priv;
+ 	svc->dev = dev;
+ 	spin_lock_init(&svc->lock);
++	init_waitqueue_head(&svc->wait);
+ 
+ 	spin_lock(&pr->svcs_lock);
+ 	id = idr_alloc_cyclic(&pr->svcs_idr, svc, GPR_DYNAMIC_PORT_START,
+@@ -117,6 +123,7 @@ gpr_port_t *gpr_alloc_port(struct apr_device *gdev, struct device *dev,
+ 	}
+ 
+ 	svc->id = id;
++	svc->down = gdev->svc.down;
+ 	spin_unlock(&pr->svcs_lock);
+ 
+ 	return port;
+@@ -130,6 +137,9 @@ static int pkt_router_send_svc_pkt(struct pkt_router_svc *svc, const struct gpr_
+ 	unsigned long flags;
+ 	int ret;
+ 
++	if (READ_ONCE(svc->down))
++		return -ENODEV;
++
+ 	hdr = &pkt->hdr;
+ 
+ 	spin_lock_irqsave(&svc->lock, flags);
+@@ -405,6 +415,7 @@ static int apr_add_device(struct device *dev, struct device_node *np,
+ 	svc->priv = adev;
+ 	svc->dev = dev;
+ 	spin_lock_init(&svc->lock);
++	init_waitqueue_head(&svc->wait);
+ 
+ 	adev->domain_id = domain_id;
+ 
+@@ -435,6 +446,7 @@ static int apr_add_device(struct device *dev, struct device_node *np,
+ 		goto out_put_device;
+ 
+ 	spin_lock(&apr->svcs_lock);
++	svc->down = apr->down;
+ 	ret = idr_alloc(&apr->svcs_idr, svc, svc_id, svc_id + 1, GFP_ATOMIC);
+ 	spin_unlock(&apr->svcs_lock);
+ 	if (ret < 0) {
+@@ -549,16 +561,65 @@ static void of_register_apr_devices(struct device *dev, const char *svc_path)
+ 	}
+ }
+ 
++/*
++ * Fail the commands of all services that apr_remove_device() is going to remove
++ * for this svc_path, before it removes the first one: the sound card spans
++ * several services, and its removal waits for its users, who may be waiting for
++ * a reply from any of them.
++ */
++static void apr_services_down(struct packet_router *apr, const char *svc_path)
++{
++	struct pkt_router_svc *svc;
++	unsigned long flags;
++	int id;
++
++	/* Deliver the replies that did arrive */
++	flush_work(&apr->rx_work);
++
++	spin_lock_irqsave(&apr->svcs_lock, flags);
++	/*
++	 * Without the channel, a protection domain that comes up now can still
++	 * add services until its notifier is released: they start as down. After
++	 * a restart of only the domain the new services work.
++	 */
++	if (!svc_path)
++		apr->down = true;
++
++	idr_for_each_entry(&apr->svcs_idr, svc, id) {
++		/* Dynamic GPR ports don't have a device of their own */
++		if (svc_path && id < GPR_DYNAMIC_PORT_START) {
++			struct apr_device *adev = svc_to_apr_device(svc);
++
++			if (adev->service_path &&
++			    strcmp(adev->service_path, svc_path))
++				continue;
++		}
++
++		WRITE_ONCE(svc->down, true);
++		wake_up_all(&svc->wait);
++	}
++	spin_unlock_irqrestore(&apr->svcs_lock, flags);
++}
++
+ static int apr_remove_device(struct device *dev, void *svc_path)
+ {
+ 	struct apr_device *adev = to_apr_device(dev);
++	struct packet_router *apr = adev->svc.pr;
++	unsigned long flags;
+ 
+-	if (svc_path && adev->service_path) {
+-		if (!strcmp(adev->service_path, (char *)svc_path))
+-			device_unregister(&adev->dev);
+-	} else {
+-		device_unregister(&adev->dev);
+-	}
++	if (svc_path && adev->service_path &&
++	    strcmp(adev->service_path, (char *)svc_path))
++		return 0;
++
++	get_device(&adev->dev);
++	device_unregister(&adev->dev);
++
++	/* apr_device_remove() isn't called for a device without a driver */
++	spin_lock_irqsave(&apr->svcs_lock, flags);
++	if (idr_find(&apr->svcs_idr, adev->svc.id) == &adev->svc)
++		idr_remove(&apr->svcs_idr, adev->svc.id);
++	spin_unlock_irqrestore(&apr->svcs_lock, flags);
++	put_device(&adev->dev);
+ 
+ 	return 0;
+ }
+@@ -572,6 +633,7 @@ static void apr_pd_status(int state, char *svc_path, void *priv)
+ 		of_register_apr_devices(apr->dev, svc_path);
+ 		break;
+ 	case SERVREG_SERVICE_STATE_DOWN:
++		apr_services_down(apr, svc_path);
+ 		device_for_each_child(apr->dev, svc_path, apr_remove_device);
+ 		break;
+ 	}
+@@ -644,6 +706,7 @@ static void apr_remove(struct rpmsg_device *rpdev)
+ {
+ 	struct packet_router *apr = dev_get_drvdata(&rpdev->dev);
+ 
++	apr_services_down(apr, NULL);
+ 	pdr_handle_release(apr->pdr);
+ 	device_for_each_child(&rpdev->dev, NULL, apr_remove_device);
+ 	destroy_workqueue(apr->rxwq);
+diff --git a/include/linux/soc/qcom/apr.h b/include/linux/soc/qcom/apr.h
+index 2e4231092..58c2d365d 100644
+--- a/include/linux/soc/qcom/apr.h
++++ b/include/linux/soc/qcom/apr.h
+@@ -4,6 +4,7 @@
+ #define __QCOM_APR_H_
+ 
+ #include <linux/spinlock.h>
++#include <linux/wait.h>
+ #include <linux/device.h>
+ #include <dt-bindings/soc/qcom,apr.h>
+ #include <dt-bindings/soc/qcom,gpr.h>
+@@ -130,6 +131,10 @@ struct pkt_router_svc {
+ 	spinlock_t lock;
+ 	int id;
+ 	void *priv;
++	/* For replies from the DSP, see pkt_router_wait_event_timeout() */
++	wait_queue_head_t wait;
++	/* The DSP is gone, this service won't come back */
++	bool down;
+ };
+ 
+ typedef struct pkt_router_svc gpr_port_t;
+@@ -186,6 +191,45 @@ void apr_driver_unregister(struct apr_driver *drv);
+ 			apr_driver_unregister)
+ #define module_gpr_driver(__gpr_driver) module_apr_driver(__gpr_driver)
+ 
++/**
++ * pkt_router_wait_event_timeout() - Wait for a reply from the DSP
++ * @service: the &struct pkt_router_svc the command was sent from
++ * @condition: expression that is true once the reply is there
++ * @timeout: timeout in jiffies
++ *
++ * The callback that makes @condition true has to wake up @service->wait.
++ * Commands of one service share that queue, so @condition must only be true
++ * for the caller's own reply. The waiter can be woken for another reply while
++ * the callback is still storing this one, so the callback has to store what
++ * @condition checks last, with smp_store_release() or apr_set_result().
++ *
++ * Return: the remaining jiffies (at least 1) if @condition became true, 0 on a
++ * timeout, or -ENODEV if the DSP went down first.
++ */
++#define pkt_router_wait_event_timeout(service, condition, timeout)	\
++({									\
++	struct pkt_router_svc *__svc = (service);			\
++	bool __replied = false;						\
++	long __left;							\
++									\
++	__left = wait_event_timeout(__svc->wait,			\
++				    (__replied = (condition)) ||	\
++				    READ_ONCE(__svc->down), timeout);	\
++	if (__replied)							\
++		smp_rmb(); /* pairs with smp_store_release() */		\
++	else if (READ_ONCE(__svc->down))				\
++		__left = -ENODEV;					\
++	__left;								\
++})
++
++/* Store a result for a waiter that checks the opcode, see above */
++static inline void apr_set_result(struct aprv2_ibasic_rsp_result_t *result,
++				  uint32_t opcode, uint32_t status)
++{
++	result->status = status;
++	smp_store_release(&result->opcode, opcode);
++}
++
+ int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt);
+ 
+ gpr_port_t *gpr_alloc_port(gpr_device_t *gdev, struct device *dev,
+-- 
+2.53.0
+

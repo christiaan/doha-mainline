@@ -1,0 +1,220 @@
+audio: start the call audio again after an ADSP restart (doha_android#256)
+
+The call audio holds two PCMs. When the sound card went away under it nobody
+noticed: no sound for the rest of the call, and no new card either, because
+the kernel first waits for the old card's files to be closed. A call that
+began without a card gave up after three attempts in two seconds.
+
+Look every second during a call whether the card is still the same one, by
+the inode of its control node as doha-audio-init does. If not, close the PCMs
+and start again when there is a card. Waiting for it doesn't count as an
+attempt, and keeps the wake lock.
+
+doha-audio-init sets the mixer of a new card up at the same time, with the
+speaker gain for everything but calls, 12 dB above a call's. Check the gain
+for the first ten seconds of the call audio and set it again.
+
+A VoIP call on the earpiece would go on over the loudspeaker, which a new
+card starts with. The same check selects the earpiece again.
+
+Applies after 0007.
+
+--- a/audio/aidl/default/primary/DohaCallAudio.cpp
++++ b/audio/aidl/default/primary/DohaCallAudio.cpp
+@@ -23,11 +23,13 @@
+ #include <cmath>
+ #include <cstring>
+ #include <memory>
++#include <string>
+ #include <thread>
+ 
+ #include <Log.h>
+ #include <android-base/properties.h>
+ #include <hardware_legacy/power.h>
++#include <sys/stat.h>
+ 
+ extern "C" {
+ #include <tinyalsa/mixer.h>
+@@ -42,6 +44,11 @@
+ constexpr unsigned int kVoiceDevice = 3;  // VoiceMMode1
+ constexpr int kMaxAttempts = 3;
+ constexpr auto kRetryDelay = std::chrono::seconds(1);
++// How often to look for a new sound card while it matters.
++constexpr auto kCardCheckInterval = std::chrono::seconds(1);
++// For so many of these, check the speaker's gain too: doha-audio-init sets a new card's
++// mixer up to about 4 s after it appeared, and with it the gain for everything but calls.
++constexpr int kVolumeChecks = 10;
+ constexpr char kWakeLock[] = "doha-call-audio";
+ 
+ constexpr char kDownlinkRoute[] = "PRI_MI2S_RX Voice Mixer VoiceMMode1";
+@@ -90,6 +97,14 @@
+ 
+ using MixerPtr = std::unique_ptr<struct mixer, decltype(&mixer_close)>;
+ 
++// Identifies the sound card, 0 if there is none. A new card gets a new control node;
++// doha-audio-init goes by the same.
++uint64_t cardId() {
++    struct stat st;
++    const std::string node = "/dev/snd/controlC" + std::to_string(kCard);
++    return stat(node.c_str(), &st) == 0 ? st.st_ino : 0;
++}
++
+ // Opened for each use: the card is a new one after an ADSP restart.
+ MixerPtr openMixer() {
+     MixerPtr mixer(mixer_open(kCard), &mixer_close);
+@@ -246,6 +261,9 @@
+     bool active = false;
+     bool appliedMute = false;
+     int attempts = 0;
++    int volumeChecks = 0;
++    bool waitingForCard = false;
++    bool timedOut = false;
+     std::unique_lock l(mLock);
+     while (true) {
+         const uint32_t generation = mGeneration;
+@@ -264,12 +282,28 @@
+         }
+ 
+         bool retry = false;
+-        if (!inCall) {
+-            if (active) stop();
++        if (active && inCall && cardId() != mCardId) {
++            LOG(WARNING) << "the sound card is gone, the call audio starts again with the next";
++            // Closes the PCMs, which the next card waits for.
++            stop();
+             active = false;
+             attempts = 0;
++        }
++        if (!inCall) {
++            if (active || waitingForCard || attempts > 0) stop();
++            active = waitingForCard = false;
++            attempts = 0;
++        } else if (!active && attempts < kMaxAttempts && cardId() == 0) {
++            // Not an attempt: it takes as long as the ADSP needs.
++            if (!waitingForCard) LOG(WARNING) << "no sound card, the call audio waits for it";
++            waitingForCard = true;
++            attempts = 0;
++            retry = true;
+         } else if (!active && attempts < kMaxAttempts) {
++            waitingForCard = false;
++            mCardId = cardId();
+             active = start(micMute, earpiece);
++            volumeChecks = kVolumeChecks;
+             appliedMute = micMute;
+             if (!active) {
+                 stop();
+@@ -279,13 +313,18 @@
+         } else if (active && newVolume) {
+             // Before an output change below, which then starts at the new volume.
+             if (const auto mixer = openMixer(); mixer != nullptr) applyVolume(mixer.get());
++        } else if (active && timedOut && volumeChecks > 0) {
++            volumeChecks--;
++            checkVolume();
+         }
++        // stop() released it, and a suspended phone wouldn't try again.
++        if (retry) acquire_wake_lock(PARTIAL_WAKE_LOCK, kWakeLock);
+         if (active && micMute != appliedMute) {
+             auto mixer = openMixer();
+             if (mixer != nullptr && setMicGain(mixer.get(), micMute)) {
+                 LOG(INFO) << "microphone " << (micMute ? "muted" : "on");
+                 appliedMute = micMute;
+-            } else if (micMute) {
++            } else if (micMute && cardId() == mCardId) {  // Else it starts again, muted.
+                 // Better no call audio than an open microphone that shows as muted.
+                 LOG(ERROR) << "mute failed, ending the call audio";
+                 stop();
+@@ -300,23 +339,32 @@
+         // The earpiece is only trusted if the card says so: a card that came back
+         // after an ADSP restart has the speaker on. (The speaker needs no check:
+         // it is what a new card starts with.)
+-        bool reapply = earpiece != mOnEarpiece || mOutputFailures > 0;
+-        if (!reapply && earpiece) {
++        // A timeout doesn't repeat what has failed too often.
++        bool reapply = earpiece != mOnEarpiece ||
++                       (mOutputFailures > 0 && (!timedOut || mOutputFailures < kMaxAttempts));
++        if (!reapply && earpiece && (!timedOut || cardId() != mOutputCardId)) {
+             const auto mixer = openMixer();
+             reapply = mixer == nullptr || !outputIs(mixer.get(), earpiece);
+             if (reapply) LOG(WARNING) << "the card is not on the earpiece, applying it again";
+         }
+         if (reapply) {
+-            applyOutput(openMixer().get(), earpiece);
++            if (cardId() != mOutputCardId) mOutputFailures = 0;
++            const auto mixer = openMixer();
++            applyOutput(mixer.get(), earpiece);
++            // No card isn't a failure of the earpiece: wait for the next one.
++            if (mixer == nullptr) mOutputFailures = std::min(mOutputFailures, 1);
+             if (mOutputFailures > 0 && mOutputFailures < kMaxAttempts) retry = true;
+         }
+ 
+         l.lock();
+         const auto changed = [&] { return mGeneration != generation; };
+         if (retry) {
+-            mCond.wait_for(l, kRetryDelay, changed);
++            timedOut = !mCond.wait_for(l, kRetryDelay, changed);
++        } else if (active || mOnEarpiece) {
++            timedOut = !mCond.wait_for(l, kCardCheckInterval, changed);
+         } else {
+             mCond.wait(l, changed);
++            timedOut = false;
+         }
+     }
+ }
+@@ -326,6 +374,7 @@
+ // isn't known to be in either state: then at most one of the two is on, or the
+ // earpiece's switch is stuck and the speaker stays off.
+ bool DohaCallAudio::applyOutput(struct mixer* mixer, bool earpiece) {
++    mOutputCardId = cardId();
+     bool ok;
+     if (mixer == nullptr) {
+         // No card (ADSP restart). The next one starts on the speaker.
+@@ -361,6 +410,17 @@
+     }
+ }
+ 
++// doha-audio-init may have set the speaker's gain after start().
++void DohaCallAudio::checkVolume() {
++    const auto mixer = openMixer();
++    if (mixer == nullptr) return;
++    struct mixer_ctl* ctl = mixer_get_ctl_by_name(mixer.get(), kDigitalGain);
++    if (ctl != nullptr && mixer_ctl_get_value(ctl, 0) != speakerGain(mVolume)) {
++        LOG(INFO) << "the speaker's gain was changed, setting it again";
++        applyVolume(mixer.get());
++    }
++}
++
+ bool DohaCallAudio::start(bool micMute, bool earpiece) {
+     const auto mixer = openMixer();
+     if (mixer == nullptr) {
+--- a/audio/aidl/default/primary/DohaCallAudio.h
++++ b/audio/aidl/default/primary/DohaCallAudio.h
+@@ -39,6 +39,11 @@
+  * belong to this process, so the kernel ends the session if it dies; the next
+  * HAL process then puts the mixer back.
+  *
++ * The sound card goes away when the ADSP restarts (doha_android#256), and the new
++ * one can't come before the PCMs of the old one are closed. So the worker looks
++ * every second whether the card is still the same, and starts the call audio again
++ * once there is a new one.
++ *
+  * It also selects the earpiece or the speaker amplifier (doha_android#224):
+  * both hang on the same link, and a mixer switch each says which one plays.
+  * Never both, and the earpiece only in a call (cellular or VoIP).
+@@ -67,6 +72,7 @@
+     void stop();
+     bool applyOutput(struct mixer* mixer, bool earpiece);
+     void applyVolume(struct mixer* mixer);
++    void checkVolume();
+ 
+     std::mutex mLock;
+     std::condition_variable mCond;
+@@ -84,6 +90,9 @@
+     float mVolume = 1.0f;      // mVoiceVolume in a cellular call, else 1
+     bool mOnEarpiece = false;  // what was last asked of applyOutput()
+     int mOutputFailures = 0;   // since it last worked
++    // Sound cards, see cardId(): of the call, and of the last applyOutput().
++    uint64_t mCardId = 0;
++    uint64_t mOutputCardId = 0;
+ };
+ 
+ }  // namespace aidl::android::hardware::audio::core::primary

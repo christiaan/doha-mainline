@@ -1,0 +1,499 @@
+From ce78614f2bb4d21d541163dc2a30d630c8f33532 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 15:14:25 +0000
+Subject: [PATCH 149/151] ASoC: qdsp6: don't wait for replies from a DSP that
+ is gone
+
+After an ADSP crash, closing or preparing a PCM could block for seconds on
+a command the DSP never saw:
+
+  q6asm-dai ...:apr:service@7:dais: CMD 10bcd timeout
+  qcom-q6afe aprsvc:service:4:4: AFE close failed -110
+
+that is 5 s for q6asm and 3 s for q6afe, with the PCM's and the service's
+mutex held. The sound card can't go away before the PCM is closed and the
+DSP isn't started before that, so audio was gone for that time too. On
+Android it blocked the audio HAL long enough for a watchdog to abort
+audioserver.
+
+Wait on the service's own queue in the packet router, which ends the wait
+with -ENODEV when the DSP goes down. This replaces the queues per stream,
+COPP and port: a reply now wakes all waiters of its service, at most a few,
+and each still checks for its own result. As another reply can wake a waiter
+halfway through the callback, store the opcode it waits for last, after the
+status, COPP ID, memory map handle or vote handle that it reads next.
+
+q6core's ready check took a failed command for a DSP that doesn't know it,
+or tried again until its timeout. Make it return false at once.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/qdsp6/q6adm.c  | 41 +++++++++++++----------------
+ sound/soc/qcom/qdsp6/q6afe.c  | 34 ++++++++++--------------
+ sound/soc/qcom/qdsp6/q6asm.c  | 49 +++++++++++++++--------------------
+ sound/soc/qcom/qdsp6/q6core.c | 22 ++++++++--------
+ 4 files changed, 63 insertions(+), 83 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6adm.c b/sound/soc/qcom/qdsp6/q6adm.c
+index 235bcbcb1..9b4744e8c 100644
+--- a/sound/soc/qcom/qdsp6/q6adm.c
++++ b/sound/soc/qcom/qdsp6/q6adm.c
+@@ -13,7 +13,6 @@
+ #include <linux/sched.h>
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/apr.h>
+-#include <linux/wait.h>
+ #include <sound/asound.h>
+ #include "q6adm.h"
+ #include "q6afe.h"
+@@ -48,7 +47,6 @@ struct q6copp {
+ 
+ 	struct aprv2_ibasic_rsp_result_t result;
+ 	struct kref refcount;
+-	wait_queue_head_t wait;
+ 	struct list_head node;
+ 	struct q6adm *adm;
+ };
+@@ -62,7 +60,6 @@ struct q6adm {
+ 	spinlock_t copps_list_lock;
+ 	struct aprv2_ibasic_rsp_result_t result;
+ 	struct mutex lock;
+-	wait_queue_head_t matrix_map_wait;
+ };
+ 
+ struct q6adm_cmd_device_open_v5 {
+@@ -128,14 +125,14 @@ static int q6adm_apr_send_copp_pkt(struct q6adm *adm, struct q6copp *copp,
+ 
+ 	/* Wait for the callback with copp id */
+ 	if (rsp_opcode)
+-		ret = wait_event_timeout(copp->wait,
+-					 (copp->result.opcode == opcode) ||
+-					 (copp->result.opcode == rsp_opcode),
+-					 msecs_to_jiffies(TIMEOUT_MS));
++		ret = pkt_router_wait_event_timeout(&adm->apr->svc,
++						    (copp->result.opcode == opcode) ||
++						    (copp->result.opcode == rsp_opcode),
++						    msecs_to_jiffies(TIMEOUT_MS));
+ 	else
+-		ret = wait_event_timeout(copp->wait,
+-					 (copp->result.opcode == opcode),
+-					 msecs_to_jiffies(TIMEOUT_MS));
++		ret = pkt_router_wait_event_timeout(&adm->apr->svc,
++						    (copp->result.opcode == opcode),
++						    msecs_to_jiffies(TIMEOUT_MS));
+ 
+ 	if (!ret) {
+ 		dev_err(dev, "ADM copp cmd timedout\n");
+@@ -221,15 +218,16 @@ static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 		case ADM_CMD_DEVICE_CLOSE_V5:
+ 			list_for_each_entry(copp, &adm->copps_list, node) {
+ 				if ((port_idx == copp->afe_port) && (copp_idx == copp->copp_idx)) {
+-					copp->result = *result;
+-					wake_up(&copp->wait);
++					apr_set_result(&copp->result, result->opcode,
++						       result->status);
++					wake_up(&adev->svc.wait);
+ 					break;
+ 				}
+ 			}
+ 			break;
+ 		case ADM_CMD_MATRIX_MAP_ROUTINGS_V5:
+-			adm->result = *result;
+-			wake_up(&adm->matrix_map_wait);
++			apr_set_result(&adm->result, result->opcode, result->status);
++			wake_up(&adev->svc.wait);
+ 			break;
+ 
+ 		default:
+@@ -254,13 +252,13 @@ static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 			dev_err(&adev->dev, "Invalid coppid rxed %d\n",
+ 				open->copp_id);
+ 			copp->result.status = ADSP_EBADPARAM;
+-			wake_up(&copp->wait);
++			wake_up(&adev->svc.wait);
+ 			kref_put(&copp->refcount, q6adm_free_copp);
+ 			break;
+ 		}
+-		copp->result.opcode = hdr->opcode;
+ 		copp->id = open->copp_id;
+-		wake_up(&copp->wait);
++		apr_set_result(&copp->result, hdr->opcode, 0);
++		wake_up(&adev->svc.wait);
+ 		kref_put(&copp->refcount, q6adm_free_copp);
+ 	}
+ 	break;
+@@ -293,8 +291,6 @@ static struct q6copp *q6adm_alloc_copp(struct q6adm *adm, int port_idx)
+ 	c->afe_port = port_idx;
+ 	c->adm = adm;
+ 
+-	init_waitqueue_head(&c->wait);
+-
+ 	return c;
+ }
+ 
+@@ -528,9 +524,9 @@ int q6adm_matrix_map(struct device *dev, int path,
+ 		       payload_map.session_id, ret);
+ 		goto fail_cmd;
+ 	}
+-	ret = wait_event_timeout(adm->matrix_map_wait,
+-				 adm->result.opcode == pkt->hdr.opcode,
+-				 msecs_to_jiffies(TIMEOUT_MS));
++	ret = pkt_router_wait_event_timeout(&adm->apr->svc,
++					    adm->result.opcode == pkt->hdr.opcode,
++					    msecs_to_jiffies(TIMEOUT_MS));
+ 	if (!ret) {
+ 		dev_err(dev, "routing for stream %d failed\n",
+ 		       payload_map.session_id);
+@@ -579,7 +575,6 @@ static int q6adm_probe(struct apr_device *adev)
+ 	adm->dev = dev;
+ 	q6core_get_svc_api_info(adev->svc_id, &adm->ainfo);
+ 	mutex_init(&adm->lock);
+-	init_waitqueue_head(&adm->matrix_map_wait);
+ 
+ 	INIT_LIST_HEAD(&adm->copps_list);
+ 	spin_lock_init(&adm->copps_list_lock);
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index dbccf4b01..037a77e52 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -6,7 +6,6 @@
+ #include <linux/slab.h>
+ #include <linux/kernel.h>
+ #include <linux/uaccess.h>
+-#include <linux/wait.h>
+ #include <linux/jiffies.h>
+ #include <linux/sched.h>
+ #include <linux/module.h>
+@@ -398,7 +397,6 @@ struct q6afe {
+ 	struct mutex lock;
+ 	struct aprv2_ibasic_rsp_result_t result;
+ 	uint32_t vote_result;
+-	wait_queue_head_t wait;
+ 	struct list_head port_list;
+ 	spinlock_t port_list_lock;
+ 	struct q6afe_clkctl *clkctl;
+@@ -684,7 +682,6 @@ struct afe_param_id_slot_mapping_cfg {
+ } __packed;
+ 
+ struct q6afe_port {
+-	wait_queue_head_t wait;
+ 	union afe_port_config port_cfg;
+ 	struct afe_param_id_slot_mapping_cfg *scfg;
+ 	struct aprv2_ibasic_rsp_result_t result;
+@@ -1066,12 +1063,12 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 		case AFE_SVC_CMD_SET_PARAM:
+ 			port = q6afe_find_port(afe, hdr->token);
+ 			if (port) {
+-				port->result = *res;
+-				wake_up(&port->wait);
++				apr_set_result(&port->result, res->opcode, res->status);
++				wake_up(&adev->svc.wait);
+ 				kref_put(&port->refcount, q6afe_port_free);
+ 			} else if (hdr->token == AFE_CLK_TOKEN) {
+-				afe->result = *res;
+-				wake_up(&afe->wait);
++				apr_set_result(&afe->result, res->opcode, res->status);
++				wake_up(&adev->svc.wait);
+ 			}
+ 			break;
+ 		default:
+@@ -1082,10 +1079,9 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 		break;
+ 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+ 		vote_res = data->payload;
+-		afe->result.opcode = hdr->opcode;
+-		afe->result.status = 0;
+ 		afe->vote_result = *vote_res;
+-		wake_up(&afe->wait);
++		apr_set_result(&afe->result, hdr->opcode, 0);
++		wake_up(&adev->svc.wait);
+ 		break;
+ 	default:
+ 		break;
+@@ -1113,18 +1109,14 @@ EXPORT_SYMBOL_GPL(q6afe_get_port_id);
+ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
+ 			    struct q6afe_port *port, uint32_t rsp_opcode)
+ {
+-	wait_queue_head_t *wait;
+ 	struct aprv2_ibasic_rsp_result_t *result;
+ 	int ret;
+ 
+ 	mutex_lock(&afe->lock);
+-	if (port) {
+-		wait = &port->wait;
++	if (port)
+ 		result = &port->result;
+-	} else {
++	else
+ 		result = &afe->result;
+-		wait = &afe->wait;
+-	}
+ 
+ 	result->opcode = 0;
+ 	result->status = 0;
+@@ -1136,8 +1128,11 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
+ 		goto err;
+ 	}
+ 
+-	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode),
+-				 msecs_to_jiffies(TIMEOUT_MS));
++	ret = pkt_router_wait_event_timeout(&afe->apr->svc,
++					    (result->opcode == rsp_opcode),
++					    msecs_to_jiffies(TIMEOUT_MS));
++	if (ret < 0)
++		goto err;
+ 	if (!ret) {
+ 		ret = -ETIMEDOUT;
+ 	} else if (result->status > 0) {
+@@ -1907,8 +1902,6 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
+ 	if (!port)
+ 		return ERR_PTR(-ENOMEM);
+ 
+-	init_waitqueue_head(&port->wait);
+-
+ 	port->token = id;
+ 	port->id = port_id;
+ 	port->afe = afe;
+@@ -2117,7 +2110,6 @@ static int q6afe_probe(struct apr_device *adev)
+ 	q6core_get_svc_api_info(adev->svc_id, &afe->ainfo);
+ 	afe->apr = adev;
+ 	mutex_init(&afe->lock);
+-	init_waitqueue_head(&afe->wait);
+ 	afe->dev = dev;
+ 	INIT_LIST_HEAD(&afe->port_list);
+ 	spin_lock_init(&afe->port_list_lock);
+diff --git a/sound/soc/qcom/qdsp6/q6asm.c b/sound/soc/qcom/qdsp6/q6asm.c
+index d042132ca..41cef04e4 100644
+--- a/sound/soc/qcom/qdsp6/q6asm.c
++++ b/sound/soc/qcom/qdsp6/q6asm.c
+@@ -4,7 +4,6 @@
+ 
+ #include <dt-bindings/sound/qcom,q6asm.h>
+ #include <linux/mutex.h>
+-#include <linux/wait.h>
+ #include <linux/module.h>
+ #include <linux/atomic.h>
+ #include <linux/soc/qcom/apr.h>
+@@ -256,7 +255,6 @@ struct q6asm {
+ 	struct apr_device *adev;
+ 	struct device *dev;
+ 	struct q6core_svc_api_info ainfo;
+-	wait_queue_head_t mem_wait;
+ 	spinlock_t slock;
+ 	struct audio_client *session[MAX_SESSIONS + 1];
+ };
+@@ -272,7 +270,6 @@ struct audio_client {
+ 	struct kref refcount;
+ 	/* idx:1 out port, 0: in port */
+ 	struct audio_port_data port[2];
+-	wait_queue_head_t cmd_wait;
+ 	struct aprv2_ibasic_rsp_result_t result;
+ 	int perf_mode;
+ 	struct q6asm *q6asm;
+@@ -305,14 +302,14 @@ static int q6asm_apr_send_session_pkt(struct q6asm *a, struct audio_client *ac,
+ 		goto err;
+ 
+ 	if (rsp_opcode)
+-		rc = wait_event_timeout(a->mem_wait,
+-					(ac->result.opcode == hdr->opcode) ||
+-					(ac->result.opcode == rsp_opcode),
+-					5 * HZ);
++		rc = pkt_router_wait_event_timeout(&a->adev->svc,
++						   (ac->result.opcode == hdr->opcode) ||
++						   (ac->result.opcode == rsp_opcode),
++						   5 * HZ);
+ 	else
+-		rc = wait_event_timeout(a->mem_wait,
+-					(ac->result.opcode == hdr->opcode),
+-					5 * HZ);
++		rc = pkt_router_wait_event_timeout(&a->adev->svc,
++						   (ac->result.opcode == hdr->opcode),
++						   5 * HZ);
+ 
+ 	if (!rc) {
+ 		dev_err(a->dev, "CMD %x timeout\n", hdr->opcode);
+@@ -648,8 +645,8 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 				dev_err(ac->dev,
+ 					"cmd = 0x%x returned error = 0x%x\n",
+ 					result->opcode, result->status);
+-				ac->result = *result;
+-				wake_up(&ac->cmd_wait);
++				apr_set_result(&ac->result, result->opcode, result->status);
++				wake_up(&adev->svc.wait);
+ 				ret = 0;
+ 				goto done;
+ 			}
+@@ -665,8 +662,8 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 			break;
+ 		}
+ 
+-		ac->result = *result;
+-		wake_up(&ac->cmd_wait);
++		apr_set_result(&ac->result, result->opcode, result->status);
++		wake_up(&adev->svc.wait);
+ 
+ 		if (ac->cb)
+ 			ac->cb(client_event, hdr->token,
+@@ -751,7 +748,6 @@ static int q6asm_srvc_callback(struct apr_device *adev,
+ 	struct audio_port_data *port;
+ 	struct audio_client *ac = NULL;
+ 	const struct apr_hdr *hdr = &data->hdr;
+-	struct q6asm *a;
+ 	uint32_t sid = 0;
+ 	uint32_t dir = 0;
+ 	int session_id;
+@@ -767,7 +763,6 @@ static int q6asm_srvc_callback(struct apr_device *adev,
+ 		return 0;
+ 	}
+ 
+-	a = dev_get_drvdata(ac->dev->parent);
+ 	dir = (hdr->token & 0x0F);
+ 	port = &ac->port[dir];
+ 	result = data->payload;
+@@ -777,8 +772,8 @@ static int q6asm_srvc_callback(struct apr_device *adev,
+ 		switch (result->opcode) {
+ 		case ASM_CMD_SHARED_MEM_MAP_REGIONS:
+ 		case ASM_CMD_SHARED_MEM_UNMAP_REGIONS:
+-			ac->result = *result;
+-			wake_up(&a->mem_wait);
++			apr_set_result(&ac->result, result->opcode, result->status);
++			wake_up(&adev->svc.wait);
+ 			break;
+ 		default:
+ 			dev_err(&adev->dev, "command[0x%x] not expecting rsp\n",
+@@ -787,16 +782,14 @@ static int q6asm_srvc_callback(struct apr_device *adev,
+ 		}
+ 		goto done;
+ 	case ASM_CMDRSP_SHARED_MEM_MAP_REGIONS:
+-		ac->result.status = 0;
+-		ac->result.opcode = hdr->opcode;
+ 		port->mem_map_handle = result->opcode;
+-		wake_up(&a->mem_wait);
++		apr_set_result(&ac->result, hdr->opcode, 0);
++		wake_up(&adev->svc.wait);
+ 		break;
+ 	case ASM_CMD_SHARED_MEM_UNMAP_REGIONS:
+-		ac->result.opcode = hdr->opcode;
+-		ac->result.status = 0;
+ 		port->mem_map_handle = 0;
+-		wake_up(&a->mem_wait);
++		apr_set_result(&ac->result, hdr->opcode, 0);
++		wake_up(&adev->svc.wait);
+ 		break;
+ 	default:
+ 		dev_dbg(&adev->dev, "command[0x%x]success [0x%x]\n",
+@@ -869,7 +862,6 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
+ 	ac->adev = a->adev;
+ 	kref_init(&ac->refcount);
+ 
+-	init_waitqueue_head(&ac->cmd_wait);
+ 	mutex_init(&ac->cmd_lock);
+ 	spin_lock_init(&ac->lock);
+ 
+@@ -890,8 +882,10 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
+ 	if (rc < 0)
+ 		goto err;
+ 
+-	rc = wait_event_timeout(ac->cmd_wait,
+-				(ac->result.opcode == hdr->opcode), 5 * HZ);
++	rc = pkt_router_wait_event_timeout(&ac->adev->svc,
++					   (ac->result.opcode == hdr->opcode), 5 * HZ);
++	if (rc < 0)
++		goto err;
+ 	if (!rc) {
+ 		dev_err(ac->dev, "CMD %x timeout\n", hdr->opcode);
+ 		rc =  -ETIMEDOUT;
+@@ -1660,7 +1654,6 @@ static int q6asm_probe(struct apr_device *adev)
+ 
+ 	q6asm->dev = dev;
+ 	q6asm->adev = adev;
+-	init_waitqueue_head(&q6asm->mem_wait);
+ 	spin_lock_init(&q6asm->slock);
+ 	dev_set_drvdata(dev, q6asm);
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6core.c b/sound/soc/qcom/qdsp6/q6core.c
+index dd55a1f94..210b6773c 100644
+--- a/sound/soc/qcom/qdsp6/q6core.c
++++ b/sound/soc/qcom/qdsp6/q6core.c
+@@ -3,7 +3,6 @@
+ // Copyright (c) 2018, Linaro Limited
+ 
+ #include <linux/slab.h>
+-#include <linux/wait.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/sched.h>
+@@ -68,7 +67,6 @@ struct avcs_cmdrsp_get_fwk_version {
+ 
+ struct q6core {
+ 	struct apr_device *adev;
+-	wait_queue_head_t wait;
+ 	uint32_t avcs_state;
+ 	struct mutex lock;
+ 	bool resp_received;
+@@ -159,7 +157,7 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
+ 	}
+ 
+ 	if (core->resp_received)
+-		wake_up(&core->wait);
++		wake_up(&adev->svc.wait);
+ 
+ 	return 0;
+ }
+@@ -179,8 +177,8 @@ static int q6core_get_fwk_versions(struct q6core *core)
+ 	if (rc < 0)
+ 		return rc;
+ 
+-	rc = wait_event_timeout(core->wait, (core->resp_received),
+-				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
++	rc = pkt_router_wait_event_timeout(&adev->svc, (core->resp_received),
++					   msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
+ 	if (rc > 0 && core->resp_received) {
+ 		core->resp_received = false;
+ 
+@@ -209,8 +207,8 @@ static int q6core_get_svc_versions(struct q6core *core)
+ 	if (rc < 0)
+ 		return rc;
+ 
+-	rc = wait_event_timeout(core->wait, (core->resp_received),
+-				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
++	rc = pkt_router_wait_event_timeout(&adev->svc, (core->resp_received),
++					   msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
+ 	if (rc > 0 && core->resp_received) {
+ 		core->resp_received = false;
+ 		return 0;
+@@ -236,8 +234,10 @@ static bool __q6core_is_adsp_ready(struct q6core *core)
+ 	if (rc < 0)
+ 		return false;
+ 
+-	rc = wait_event_timeout(core->wait, (core->resp_received),
+-				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
++	rc = pkt_router_wait_event_timeout(&adev->svc, (core->resp_received),
++					   msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
++	if (rc < 0)
++		return false;
+ 	if (rc > 0 && core->resp_received) {
+ 		core->resp_received = false;
+ 
+@@ -362,7 +362,8 @@ bool q6core_is_adsp_ready(void)
+ 			break;
+ 		}
+ 
+-		if (!time_after(timeout, jiffies)) {
++		if (READ_ONCE(g_core->adev->svc.down) ||
++		    !time_after(timeout, jiffies)) {
+ 			ret = false;
+ 			break;
+ 		}
+@@ -480,7 +481,6 @@ static int q6core_probe(struct apr_device *adev)
+ 
+ 	mutex_init(&g_core->lock);
+ 	g_core->adev = adev;
+-	init_waitqueue_head(&g_core->wait);
+ 
+ 	return q6core_load_and_register_topologies(&adev->dev);
+ }
+-- 
+2.53.0
+

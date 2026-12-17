@@ -1391,3 +1391,133 @@ unpowered inputs.
 - cs48l32 series: [lkml v4](https://lkml.iu.edu/hypermail/linux/kernel/2504.1/11997.html),
   [commit e2bcbf99d045](https://code.amethyst.name/public-mirrors/linux/commit/e2bcbf99d045).
 - q6voice: see section 5 links.
+
+## After an ADSP restart (#256, 2026-12-17)
+
+An ADSP crash takes the sound card down; the ADSP starts again by itself and the
+card comes back. Write-up and logs:
+`~/doha/mainline/m5-orchestration/research/adsp-alarm-256.md` (sections 7 and 8),
+`~/doha/mainline/logs/p1221c/` (before the fix) and `.../p1221d-restart/` (after).
+
+### Before: the phone could freeze
+
+Measured on p1221c, awake over USB, with the DSP crashed on purpose
+(`tools/boot5.sh`):
+
+- The RX, TX and VA macros lose their NPL and MCLK clocks. The DSP refuses
+  to give them back: three times `cmd = 0x100f3 returned error = 0x2`.
+- Nothing unbinds the macros. Their device link goes to the remoteproc, which
+  stays bound through a restart, and not to the clock controller.
+- Playing alone works without errors (8 times). Recording alone gives only
+  zeros. **Recording while sound plays froze the phone, 3 of 3 times.** So did
+  reading the RX SoundWire master's registers through debugfs during playback.
+- All four freezes ended in a reset after about 20 s (WATCHDOG.md).
+
+This is what hit the owner's alarm on p1221a. Patches 0129-0135 removed the
+trigger at suspend (SENSORS.md), 0136 gives the clocks a valid attribute.
+
+### Kernel fix: no freeze (patches 0137-0142)
+
+q6afe keeps its clock controller and asks for the clocks again after a restart
+(0137, 0138). It tells the macros, the SoundWire controllers and the WCD9370
+before the clocks go and when they are back; they leave their registers alone in
+between, and restore them after that (0140-0142). 0139 stops a loop in the codec's
+interrupt handler when its status can't be read.
+
+Measured on p1221d-restart (test unit, one boot of 16 minutes, awake over USB):
+
+- **No freeze in 14 forced crashes**: idle, while playing, while recording, at
+  random moments, and while the mixer was being set.
+- Recording during playback, 15 times, and reading the SoundWire registers
+  during playback, 5 times: no hang. Both froze the phone before.
+- The mixer is set again about 4 s after a crash when idle, about 10 s when
+  something was playing or recording.
+- Two faults were left, both below.
+
+### Fixed after that, not yet run on the phone
+
+0. **Register access in two windows** (review, not seen on the phone). Patch 0146:
+   a crashed DSP's clocks are gone when the notifiers run, and the SoundWire
+   controllers, last in the order, still accessed their registers until then. A
+   second notifier, called first, now only stops the accesses; the order of the
+   rest is as tested. Patch 0147: a restart during the SoundWire probe was missed.
+   The accesses are protected from the first one on, and the probe is deferred and
+   run again. The VA macro needs no SoundWire reset after a restart here, unlike RX
+   and TX: the SM6125 has no SoundWire controller behind it (`has_swr_master`
+   false). On SM8450 and SM8550 it has one, and this would be missing.
+1. **Microphone silent after every restart** (6 of 6 checked). The TX macro
+   remembered decimator 0 as connected, so `TX_AIF1_CAP Mixer DEC0` = 1 did nothing
+   on the new card: the control read On, DAPM had no path. Switching it off and on
+   brought the sound back each time (rms 6-7, as before the crash). Patch 0143
+   clears that state for each new card. The RX and VA macros kept the same kind of
+   state; there it made the channel count wrong, not the path. The WSA macro has
+   the same code and isn't changed (not used here). The WCD9370 and
+   CS35L41 drivers keep no routes of an old card.
+2. **Playback silent for good** if a sound started while the card was gone or had
+   no speaker route yet. The HAL's stream went to ERROR (`start failed: -19`),
+   which by the AIDL contract it never leaves, and AudioFlinger doesn't reopen it.
+   An alarm in that window would have been silent. HAL patch 0007: a missing
+   device is no longer an error. The stream keeps its pace, drops the output (or
+   records silence), and tries to open the PCM again after 250 ms, 500 ms and then
+   every second.
+
+Also from reading the code: the kernel builds the new card only after all
+files of the old one are closed (`snd_card_disconnect_sync`). A stream kept its
+dead PCM until standby, so a sound that went on, like an alarm, would have kept the
+card away. That fits the 10 s above, against 4 s when idle. Patch 0007 closes the
+PCM on the first error.
+
+What should happen now:
+
+| When the ADSP crashes | Output or recording |
+|---|---|
+| nothing open, a sound starts with the card gone | silent until the card and its route are there, then it plays from that point |
+| card back, route not set yet | the same: the PCM can't be opened before `doha-audio-init` has set the gain cap and the route |
+| a sound or recording is running | silent, its PCM is closed at once, goes on with the new card |
+| cellular call | no sound until the new card is there; the call audio starts again by itself, at the call's gain and with the mute as it was (HAL patch 0008) |
+| call begins with the card gone | the call audio waits for the card; it gave up after 2 s before |
+| VoIP call on the earpiece | the earpiece is selected again within a second or so of the new card; until then a new card has the loudspeaker on |
+
+What was lost meanwhile isn't played later.
+
+The stream code was tested on the PC only, against a fake card (start without
+one, card lost, new card, 60 starts and stops in between): right pace, no PCM left
+open, no data races (ThreadSanitizer). The call part is only compiled.
+
+### Commands fail at once when the DSP is gone (patches 0148-0150)
+
+Built and reviewed, **not yet tested on the phone**.
+
+- **What waited:** a command sent to a crashed DSP gets no reply, and each driver
+  slept for its full timeout: 5 s in q6asm, 3 s in q6afe, 300 ms per command in
+  q6voice. Closing a PCM between the crash and the removal of the card took
+  that long, held up the new card, and once made audioserver abort itself (p1221f).
+- **What happens now:** only the packet router (`apr.c`) learns that the DSP is
+  gone. It marks all services of that DSP first, then removes them. A waiting
+  command ends at once with `-ENODEV`, and new ones are refused. The services are
+  new after a restart and start unmarked. That also holds when only the audio
+  protection domain restarts.
+- The waiters of a service share one queue, so a reply to one wakes the others.
+  The callbacks therefore store the opcode a waiter checks last (`apr_set_result()`).
+- 0148 also fixes an older fault: a service without a bound driver stayed in the
+  router's table after it was freed.
+- Not covered: a crash that the router hasn't been told about yet. Until the
+  GLINK channel or the protection domain goes down, a command still waits.
+- AudioReach (newer SoCs) still waits for its timeouts. A patch for it was
+  dropped: the SM6125 can't test it, and a review found a missing barrier in it.
+
+### Open
+
+- Run 0148-0150 on the phone: close, start and stop a sound right after a crash, and
+  end a call after one; no `CMD ... timeout` or `AFE close failed -110` in the log.
+- Run 0143, 0146, 0147 and HAL patches 0007 and 0008 on the phone: recording after a restart
+  without the workaround; a sound started within 3 s after a crash; a crash during
+  a long sound; a crash during a call.
+- Whether the modem and the ADSP pick up a call's voice session again after an
+  ADSP restart. The HAL opens the PCMs again, more isn't known.
+- `doha-audio-init` sets the gain for everything but calls on a new card, 12 dB
+  above a call's. The HAL corrects it, up to a second later: that long the call can
+  be louder. Both are within the cap.
+- A real suspend and a real alarm with these kernel patches.
+- Light and proximity sensors after a restart, headphones, other hardware
+  variants.

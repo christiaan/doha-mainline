@@ -1,0 +1,314 @@
+From 0975d581d7ac14fcf034ab004eca10ebd323f489 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 11:02:39 +0000
+Subject: [PATCH 138/143] ASoC: qdsp6: q6afe: keep the clock controller across
+ DSP restarts
+
+The LPASS macros take their clocks from the clock controller below q6afe,
+which is unregistered when the ADSP stops. fw_devlink links the macros to
+the remoteproc instead, because the controller has no device yet when the
+remoteproc binds. So they stay bound with dead clock handles, and run on
+without clocks once the ADSP is back.
+
+Do what "ASoC: qcom: q6prm: Keep the clock controller across DSP restarts"
+(Shawn Guo, v2, not merged) does for q6prm, and most of the code is from
+there: create the controller once, below the remoteproc platform device,
+and ask the new DSP again for the clocks that are still prepared.
+
+Not enough by itself: nobody restores the macros' and the SoundWire
+controllers' registers, or keeps others from accessing them in between.
+The next patches do.
+
+Link: https://lore.kernel.org/all/20261130075333.43354-4-shengchao.guo@oss.qualcomm.com/
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/Kconfig       |   1 +
+ sound/soc/qcom/qdsp6/q6afe.c | 180 ++++++++++++++++++++++++++++++++++-
+ 2 files changed, 176 insertions(+), 5 deletions(-)
+
+diff --git a/sound/soc/qcom/Kconfig b/sound/soc/qcom/Kconfig
+index 9cd23e900..4ec50df06 100644
+--- a/sound/soc/qcom/Kconfig
++++ b/sound/soc/qcom/Kconfig
+@@ -89,6 +89,7 @@ config SND_SOC_QDSP6_CORE
+ 
+ config SND_SOC_QDSP6_AFE
+ 	tristate
++	select SND_SOC_QDSP6_COMMON
+ 
+ config SND_SOC_QDSP6_AFE_DAI
+ 	tristate
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 4f7b706c7..9017a1ff9 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -23,6 +23,7 @@
+ #include "q6dsp-errno.h"
+ #include "q6core.h"
+ #include "q6afe.h"
++#include "q6dsp-lpass-clocks.h"
+ 
+ /* AFE CMDs */
+ #define AFE_PORT_CMD_DEVICE_START	0x000100E5
+@@ -387,6 +388,8 @@
+ #define AFE_CMD_RESP_NONE	1
+ #define AFE_CLK_TOKEN		1024
+ 
++struct q6afe_clkctl;
++
+ struct q6afe {
+ 	struct apr_device *apr;
+ 	struct device *dev;
+@@ -397,8 +400,40 @@ struct q6afe {
+ 	wait_queue_head_t wait;
+ 	struct list_head port_list;
+ 	spinlock_t port_list_lock;
++	struct q6afe_clkctl *clkctl;
+ };
+ 
++/*
++ * The q6afe APR device is removed whenever the DSP stops, but clock consumers
++ * hold their clk handles across a DSP restart. The clock controller device is
++ * therefore created only once, under the remoteproc device, and kept until the
++ * module is unloaded. Its clock ops reach the q6afe instance of the running
++ * DSP through @afe, which is NULL while the DSP is down.
++ */
++struct q6afe_clkctl {
++	struct list_head node;
++	struct device_node *np;
++	struct platform_device *pdev;
++	struct q6afe *afe;
++};
++
++static DEFINE_MUTEX(q6afe_clkctl_lock);
++static LIST_HEAD(q6afe_clkctl_list);
++
++/* Called with q6afe_clkctl_lock held */
++static struct q6afe *q6afe_clkctl_get_afe(struct device *dev)
++{
++	struct q6afe_clkctl *ctl;
++
++	lockdep_assert_held(&q6afe_clkctl_lock);
++
++	list_for_each_entry(ctl, &q6afe_clkctl_list, node)
++		if (ctl->np == dev->of_node)
++			return ctl->afe;
++
++	return NULL;
++}
++
+ struct afe_port_cmd_device_start {
+ 	u16 port_id;
+ 	u16 reserved;
+@@ -1244,8 +1279,14 @@ static int q6afe_set_digital_codec_core_clock(struct q6afe_port *port,
+ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
+ 			  int clk_root, unsigned int freq)
+ {
+-	struct q6afe *afe = dev_get_drvdata(dev->parent);
+ 	struct afe_clk_set cset = {0,};
++	struct q6afe *afe;
++
++	guard(mutex)(&q6afe_clkctl_lock);
++
++	afe = q6afe_clkctl_get_afe(dev);
++	if (!afe)
++		return -EBUSY;
+ 
+ 	cset.clk_set_minor_version = AFE_API_VERSION_CLOCK_SET;
+ 	cset.clk_id = clk_id;
+@@ -1895,12 +1936,18 @@ EXPORT_SYMBOL_GPL(q6afe_port_put);
+ int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+ 			       uint32_t client_handle)
+ {
+-	struct q6afe *afe = dev_get_drvdata(dev->parent);
+ 	struct afe_cmd_remote_lpass_core_hw_devote_request *vote_cfg;
++	struct q6afe *afe;
+ 	struct apr_pkt *pkt;
+ 	int ret = 0;
+ 	int pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
+ 
++	guard(mutex)(&q6afe_clkctl_lock);
++
++	afe = q6afe_clkctl_get_afe(dev);
++	if (!afe)
++		return -EBUSY;
++
+ 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
+ 	if (!p)
+ 		return -ENOMEM;
+@@ -1930,12 +1977,18 @@ EXPORT_SYMBOL(q6afe_unvote_lpass_core_hw);
+ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+ 			     const char *client_name, uint32_t *client_handle)
+ {
+-	struct q6afe *afe = dev_get_drvdata(dev->parent);
+ 	struct afe_cmd_remote_lpass_core_hw_vote_request *vote_cfg;
++	struct q6afe *afe;
+ 	struct apr_pkt *pkt;
+ 	int ret = 0;
+ 	int pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
+ 
++	guard(mutex)(&q6afe_clkctl_lock);
++
++	afe = q6afe_clkctl_get_afe(dev);
++	if (!afe)
++		return -EBUSY;
++
+ 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
+ 	if (!p)
+ 		return -ENOMEM;
+@@ -1966,10 +2019,88 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+ }
+ EXPORT_SYMBOL(q6afe_vote_lpass_core_hw);
+ 
++/*
++ * The APR device sits on a chain of rpmsg and remoteproc devices that are all
++ * torn down when the DSP stops. Its closest platform device ancestor is the
++ * remoteproc platform device, which stays across DSP restarts.
++ */
++static struct device *q6afe_clkctl_parent(struct device *dev)
++{
++	for (dev = dev->parent; dev; dev = dev->parent)
++		if (dev_is_platform(dev))
++			return dev;
++
++	return NULL;
++}
++
++static int q6afe_clkctl_attach(struct q6afe *afe)
++{
++	struct device *dev = afe->dev;
++	struct q6afe_clkctl *ctl = NULL, *iter;
++	struct device_node *np;
++
++	np = of_get_child_by_name(dev->of_node, "clock-controller");
++	if (!np)
++		return 0;
++
++	scoped_guard(mutex, &q6afe_clkctl_lock) {
++		list_for_each_entry(iter, &q6afe_clkctl_list, node) {
++			if (iter->np == np) {
++				ctl = iter;
++				break;
++			}
++		}
++
++		if (ctl) {
++			of_node_put(np);
++		} else {
++			ctl = kzalloc_obj(*ctl);
++			if (!ctl) {
++				of_node_put(np);
++				return -ENOMEM;
++			}
++
++			ctl->np = np;
++			list_add(&ctl->node, &q6afe_clkctl_list);
++		}
++
++		ctl->afe = afe;
++	}
++
++	/* Created on first probe, once its clock ops can already reach the DSP */
++	if (!ctl->pdev) {
++		ctl->pdev = of_platform_device_create(ctl->np, NULL,
++						      q6afe_clkctl_parent(dev));
++		if (!ctl->pdev) {
++			scoped_guard(mutex, &q6afe_clkctl_lock)
++				ctl->afe = NULL;
++			return dev_err_probe(dev, -ENODEV,
++					     "Failed to create clock controller\n");
++		}
++	}
++
++	afe->clkctl = ctl;
++
++	return 0;
++}
++
++static void q6afe_clkctl_detach(struct q6afe *afe)
++{
++	if (!afe->clkctl)
++		return;
++
++	/* Fail new clock requests first, then mark what the DSP dropped */
++	scoped_guard(mutex, &q6afe_clkctl_lock)
++		afe->clkctl->afe = NULL;
++
++	q6dsp_clock_dsp_down(&afe->clkctl->pdev->dev);
++}
++
+ static int q6afe_probe(struct apr_device *adev)
+ {
+ 	struct q6afe *afe;
+ 	struct device *dev = &adev->dev;
++	int ret;
+ 
+ 	afe = devm_kzalloc_obj(dev, *afe);
+ 	if (!afe)
+@@ -1985,7 +2116,24 @@ static int q6afe_probe(struct apr_device *adev)
+ 
+ 	dev_set_drvdata(dev, afe);
+ 
+-	return devm_of_platform_populate(dev);
++	ret = q6afe_clkctl_attach(afe);
++	if (ret)
++		return ret;
++
++	if (afe->clkctl)
++		q6dsp_clock_dsp_up(&afe->clkctl->pdev->dev);
++
++	/* The clock controller's node is marked populated, so this skips it */
++	ret = devm_of_platform_populate(dev);
++	if (ret)
++		q6afe_clkctl_detach(afe);
++
++	return ret;
++}
++
++static void q6afe_remove(struct apr_device *adev)
++{
++	q6afe_clkctl_detach(dev_get_drvdata(&adev->dev));
+ }
+ 
+ #ifdef CONFIG_OF
+@@ -1998,6 +2146,7 @@ MODULE_DEVICE_TABLE(of, q6afe_device_id);
+ 
+ static struct apr_driver qcom_q6afe_driver = {
+ 	.probe = q6afe_probe,
++	.remove = q6afe_remove,
+ 	.callback = q6afe_callback,
+ 	.driver = {
+ 		.name = "qcom-q6afe",
+@@ -2006,6 +2155,27 @@ static struct apr_driver qcom_q6afe_driver = {
+ 	},
+ };
+ 
+-module_apr_driver(qcom_q6afe_driver);
++static int __init q6afe_init(void)
++{
++	return apr_driver_register(&qcom_q6afe_driver);
++}
++module_init(q6afe_init);
++
++static void __exit q6afe_exit(void)
++{
++	struct q6afe_clkctl *ctl, *tmp;
++
++	apr_driver_unregister(&qcom_q6afe_driver);
++
++	list_for_each_entry_safe(ctl, tmp, &q6afe_clkctl_list, node) {
++		if (ctl->pdev)
++			of_platform_device_destroy(&ctl->pdev->dev, NULL);
++		of_node_put(ctl->np);
++		list_del(&ctl->node);
++		kfree(ctl);
++	}
++}
++module_exit(q6afe_exit);
++
+ MODULE_DESCRIPTION("Q6 Audio Front End");
+ MODULE_LICENSE("GPL v2");
+-- 
+2.53.0
+

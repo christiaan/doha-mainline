@@ -1,0 +1,153 @@
+From ab2c2d95c11c6e3ad0544e6a3a743871cfef4dbe Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 12:09:21 +0000
+Subject: [PATCH 142/143] ASoC: codecs: wcd937x: reset the codec around a DSP
+ restart
+
+A DSP restart stops the SoundWire clock without a clock stop sequence, and
+the controller then starts from scratch. What the codec makes of that isn't
+documented. Hold it in reset while the DSP is down, as the vendor kernel
+does, so that it enumerates like after power-on.
+
+Its registers are lost then: go cache-only when the device leaves the bus,
+and write all values back when it attaches again.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/codecs/Kconfig       |  1 +
+ sound/soc/codecs/wcd937x-sdw.c | 19 ++++++++++++++++++-
+ sound/soc/codecs/wcd937x.c     | 29 ++++++++++++++++++++++++++++-
+ sound/soc/codecs/wcd937x.h     |  1 +
+ 4 files changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index ba59dabee..3ba9032fa 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -2497,6 +2497,7 @@ config SND_SOC_WCD937X
+ 	depends on SND_SOC_WCD937X_SDW
+ 	tristate
+ 	depends on SOUNDWIRE || !SOUNDWIRE
++	select SND_SOC_LPASS_MACRO_COMMON
+ 	select SND_SOC_WCD_CLASSH
+ 	select SND_SOC_WCD_COMMON
+ 
+diff --git a/sound/soc/codecs/wcd937x-sdw.c b/sound/soc/codecs/wcd937x-sdw.c
+index 575495187..3b5c767ed 100644
+--- a/sound/soc/codecs/wcd937x-sdw.c
++++ b/sound/soc/codecs/wcd937x-sdw.c
+@@ -956,8 +956,25 @@ static const struct regmap_config wcd937x_regmap_config = {
+ 	.volatile_reg = wcd937x_volatile_register,
+ };
+ 
++static int wcd9370_update_status(struct sdw_slave *slave,
++				 enum sdw_slave_status status)
++{
++	struct wcd937x_sdw_priv *wcd = dev_get_drvdata(&slave->dev);
++
++	if (wcd->regmap && status == SDW_SLAVE_UNATTACHED) {
++		regcache_cache_only(wcd->regmap, true);
++		wcd->restore = true;
++	} else if (wcd->regmap && status == SDW_SLAVE_ATTACHED && wcd->restore) {
++		/* Back on the bus, possibly after a reset of the codec */
++		regcache_mark_dirty(wcd->regmap);
++		wcd->restore = false;
++	}
++
++	return wcd_update_status(slave, status);
++}
++
+ static const struct sdw_slave_ops wcd9370_slave_ops = {
+-	.update_status = wcd_update_status,
++	.update_status = wcd9370_update_status,
+ 	.interrupt_callback = wcd9370_interrupt_callback,
+ };
+ 
+diff --git a/sound/soc/codecs/wcd937x.c b/sound/soc/codecs/wcd937x.c
+index 8f57b4f60..e25bd014c 100644
+--- a/sound/soc/codecs/wcd937x.c
++++ b/sound/soc/codecs/wcd937x.c
+@@ -14,6 +14,7 @@
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
++#include <sound/qcom-lpass-restart.h>
+ #include <sound/jack.h>
+ #include <sound/pcm_params.h>
+ #include <sound/pcm.h>
+@@ -104,6 +105,7 @@ struct wcd937x_priv {
+ 
+ 	struct gpio_desc *us_euro_gpio;
+ 	struct gpio_desc *reset_gpio;
++	struct notifier_block lpass_nb;
+ 
+ 	atomic_t rx_clk_cnt;
+ 	atomic_t ana_clk_count;
+@@ -249,6 +251,21 @@ static void wcd937x_reset(struct wcd937x_priv *wcd937x)
+ 	usleep_range(20, 30);
+ }
+ 
++/*
++ * A restart of the DSP stops the SoundWire clock without any notice to the
++ * codec. Hold it in reset meanwhile, so that it enumerates like after power-on.
++ */
++static int wcd937x_lpass_notify(struct notifier_block *nb, unsigned long event,
++				void *data)
++{
++	struct wcd937x_priv *wcd937x = container_of(nb, struct wcd937x_priv, lpass_nb);
++
++	gpiod_set_value(wcd937x->reset_gpio, event == QCOM_LPASS_DOWN);
++	usleep_range(20, 30);
++
++	return NOTIFY_OK;
++}
++
+ static void wcd937x_io_init(struct regmap *regmap)
+ {
+ 	u32 val = 0, temp = 0, temp1 = 0;
+@@ -2975,10 +2992,18 @@ static int wcd937x_probe(struct platform_device *pdev)
+ 
+ 	wcd937x_reset(wcd937x);
+ 
+-	ret = component_master_add_with_match(dev, &wcd937x_comp_ops, match);
++	wcd937x->lpass_nb.notifier_call = wcd937x_lpass_notify;
++	wcd937x->lpass_nb.priority = QCOM_LPASS_PRIO_CODEC;
++	ret = qcom_lpass_restart_register(&wcd937x->lpass_nb);
+ 	if (ret)
+ 		return ret;
+ 
++	ret = component_master_add_with_match(dev, &wcd937x_comp_ops, match);
++	if (ret) {
++		qcom_lpass_restart_unregister(&wcd937x->lpass_nb);
++		return ret;
++	}
++
+ 	pm_runtime_set_autosuspend_delay(dev, 1000);
+ 	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_mark_last_busy(dev);
+@@ -2992,7 +3017,9 @@ static int wcd937x_probe(struct platform_device *pdev)
+ static void wcd937x_remove(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
++	struct wcd937x_priv *wcd937x = dev_get_drvdata(dev);
+ 
++	qcom_lpass_restart_unregister(&wcd937x->lpass_nb);
+ 	component_master_del(&pdev->dev, &wcd937x_comp_ops);
+ 
+ 	pm_runtime_disable(dev);
+diff --git a/sound/soc/codecs/wcd937x.h b/sound/soc/codecs/wcd937x.h
+index 3d0ba3cc0..38a2b106d 100644
+--- a/sound/soc/codecs/wcd937x.h
++++ b/sound/soc/codecs/wcd937x.h
+@@ -523,6 +523,7 @@ struct wcd937x_sdw_priv {
+ 	struct wcd937x_priv *wcd937x;
+ 	struct irq_domain *slave_irq;
+ 	struct regmap *regmap;
++	bool restore;	/* registers lost while off the bus */
+ };
+ 
+ #if IS_ENABLED(CONFIG_SND_SOC_WCD937X_SDW)
+-- 
+2.53.0
+

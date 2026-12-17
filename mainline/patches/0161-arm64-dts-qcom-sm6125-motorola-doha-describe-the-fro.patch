@@ -1,0 +1,173 @@
+From 209bedb57737ff09c712b48008667a93856da10f Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 18:24:40 +0000
+Subject: [PATCH 161/161] arm64: dts: qcom: sm6125-motorola-doha: describe the
+ front camera
+
+A Samsung S5K2X5 on the second CCI bus and CSIPHY2. GPIOs, supplies,
+clock and lanes are from the vendor device tree and the stock camera's
+observed power sequence (doha_android#127). The switch in front of
+CSIPHY2, which the ultra-wide camera shares, is set to the front camera
+by a pin state until there is a driver for the other one.
+
+The CAMSS and CCI nodes stay disabled; motorola-doha-camera.ko enables
+them. The two fixed regulators do probe at boot, but stay off.
+
+Both panel variants have the same front camera in the vendor device tree.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 116 ++++++++++++++++++
+ 1 file changed, 116 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 5bca698e2..d105bf54f 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -16,6 +16,7 @@
+ #include <dt-bindings/input/input.h>
+ #include <dt-bindings/input/gpio-keys.h>
+ #include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/media/video-interfaces.h>
+ #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+ #include <dt-bindings/sound/qcom,q6voice.h>
+ #include "sm6125.dtsi"
+@@ -137,6 +138,28 @@ vreg_codec_bob: regulator-codec-bob {
+ 		pinctrl-names = "default";
+ 	};
+ 
++	/*
++	 * Supplies of the front camera, each a load switch or LDO that a GPIO
++	 * turns on. Their voltages are not known.
++	 */
++	vreg_cam_front_avdd: regulator-cam-front-avdd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam_front_avdd";
++		gpio = <&tlmm 49 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		pinctrl-0 = <&cam_front_avdd_en>;
++		pinctrl-names = "default";
++	};
++
++	vreg_cam_front_dvdd: regulator-cam-front-dvdd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam_front_dvdd";
++		gpio = <&tlmm 45 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		pinctrl-0 = <&cam_front_dvdd_en>;
++		pinctrl-names = "default";
++	};
++
+ 	/*
+ 	 * MCLK1 of the CS48L32, from PM6125 GPIO5 (codec_mclk below). Not the
+ 	 * PMIC's 9.6 MHz divider clock, which only EVT1 used: on every other
+@@ -317,6 +340,58 @@ codec {
+ 	};
+ };
+ 
++/*
++ * The camera nodes stay disabled: without drivers, which are modules that
++ * nothing loads by itself, enabled ones would hold up the sync_state of the
++ * interconnects and power domains. motorola-doha-camera.ko enables them.
++ */
++&camss {
++	vdda-supply = <&vreg_l18a>;
++
++	ports {
++		port@2 {
++			camss_csiphy2_in: endpoint {
++				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++				clock-lanes = <7>;
++				data-lanes = <0 1 2 3>;
++				remote-endpoint = <&cam_front_out>;
++			};
++		};
++	};
++};
++
++&cci_i2c1 {
++	camera@10 {
++		compatible = "samsung,s5k2x5";
++		reg = <0x10>;
++
++		clocks = <&gcc GCC_CAMSS_MCLK1_CLK>;
++		assigned-clocks = <&gcc GCC_CAMSS_MCLK1_CLK>;
++		assigned-clock-rates = <24000000>;
++
++		reset-gpios = <&tlmm 42 GPIO_ACTIVE_LOW>;
++
++		vdda-supply = <&vreg_cam_front_avdd>;
++		vddd-supply = <&vreg_cam_front_dvdd>;
++		vddio-supply = <&vreg_l12a>;
++
++		pinctrl-0 = <&cam_mclk1_default>, <&cam_front_reset>,
++			    <&cam_mipi_sel_front>;
++		pinctrl-names = "default";
++
++		orientation = <0>; /* front */
++		rotation = <270>;
++
++		port {
++			cam_front_out: endpoint {
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <750000000>;
++				remote-endpoint = <&camss_csiphy2_in>;
++			};
++		};
++	};
++};
++
+ /*
+  * The bootloader leaves the display scanning out its splash here through
+  * apps_smmu. Map it 1:1 in MDSS's default domain, so the scanout keeps
+@@ -981,6 +1056,47 @@ wcd937x_tx: codec@0,3 {
+ &tlmm {
+ 	gpio-reserved-ranges = <0 4>, <22 2>, <28 6>;
+ 
++	/*
++	 * The front camera and the ultra-wide one share CSIPHY2 behind a
++	 * switch: low selects the front camera. A fixed state will do while
++	 * the ultra-wide camera has no driver.
++	 */
++	cam_mipi_sel_front: cam-mipi-sel-front-state {
++		pins = "gpio27";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++		output-low;
++	};
++
++	cam_mclk1_default: cam-mclk1-default-state {
++		pins = "gpio35";
++		function = "cam_mclk";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_front_reset: cam-front-reset-state {
++		pins = "gpio42";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_front_dvdd_en: cam-front-dvdd-en-state {
++		pins = "gpio45";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_front_avdd_en: cam-front-avdd-en-state {
++		pins = "gpio49";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	amp_rcv_reset: amp-rcv-reset-state {
+ 		pins = "gpio67";
+ 		function = "gpio";
+-- 
+2.53.0
+

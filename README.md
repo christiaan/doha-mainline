@@ -12,12 +12,12 @@ are replaced by `<test-unit>` (XT2019-1, Tianma FT8719 panel with FocalTech
 touch, FPC fingerprint) and `<himax-unit>` (Dongshan HX83112A panel with Himax
 touch).
 
-## Where things stand (2026-12-16)
+## Where things stand (2026-12-17)
 
-This snapshot goes with our image p1220c. Reached, on the Tianma/FocalTech
-unit:
+This snapshot goes with our image p1221k, plus the camera work that came
+after it. Reached, on the Tianma/FocalTech unit:
 
-- Kernel: mainline with 127 patches (`mainline/patches/`): SM6125
+- Kernel: mainline with 166 patches (`mainline/patches/`): SM6125
   interconnect, DSI panels, SPI touch (FocalTech and Himax), PMI632 charger,
   remoteprocs (ADSP, CDSP, modem), Wi-Fi fixes, CPU idle states, microphones,
   call audio (the q6voice series by its upstream authors), and more.
@@ -29,26 +29,49 @@ unit:
   earpiece and the loudspeaker, incoming calls ring, sending an SMS
   (`MODEM.md`, `AUDIO.md` section 5; on call audio, `AUDIO.md` is newer than
   the session log in `MODEM.md`).
+- Mobile data worked once (IPv4 on LTE, 2026-12-17) with an earlier version of
+  the radio service; see below for the switch.
+- The phone survives a crash of the audio DSP: 40 forced crashes on image
+  p1221j without a freeze, and sound, microphone and sensors come back. The
+  crash at every suspend is fixed. An alarm rang from sleep on p1221d, but
+  suspend and alarms weren't tried again with the crash recovery that came
+  after it, nor was a crash during a call.
+- Android shows a battery level, estimated from the voltage (first seen on
+  p1221f).
+- The front camera gives raw pictures at 30 fps from test scripts, not in
+  Android (`CAMERA.md`). **This copy can't build its driver**: the sensor's
+  register settings (patch 0158) are the vendor's tuning and aren't published. The
+  scripts in `mainline/camera/` need that driver.
 
 In the tree, but not or only partly tested on the phone (the docs say which):
 answering and rejecting calls, the earpiece as the default and the volume
-keys in a call, the screen going off at the ear, receiving SMS, mobile data
-(off by default), the fix for recordings that went silent (patch 0126),
-hotspot, hardware H.264 decode, the hardware watchdog. SELinux: p1219c was
-also booted enforcing without denials of our services, but images still boot
-permissive by default.
+keys in a call, the screen going off at the ear, receiving SMS (fixed after
+a first test failed), the mobile data switch in Settings with a SIM in, the
+fix for recordings that went silent (patch 0126), hotspot, hardware H.264
+decode. Images boot with SELinux permissive by default; `SELINUX=enforcing` builds one that enforces, which
+ran on the phone (`ANDROID-USERSPACE.md` section 24).
 
 **Know before you use it:**
 
 - **You can't call emergency services with this. Never rely on it as a
-  phone.** Emergency calls aren't implemented, and since this snapshot the
-  radio service refuses emergency numbers and every number of up to 6 digits.
-- **Don't test calls with the previous snapshot** (2026-12-16, p1219c,
+  phone.** Emergency calls aren't implemented, and since image
+  p1220c the radio service refuses emergency numbers and every number of up to 6 digits.
+- **Don't test calls with an older snapshot** (p1219c,
   `qcom-open-daemons` `78eb00b` or older): it has no such guard, so dialling
   112 or 911 there can really reach the emergency services. Leave the guard
   on (`allow-real-emergency-calls` in `crates/qmi` switches it off). It only
   covers calls made through the radio service, not SIM toolkit calls, eCall
   or other programs that talk to the modem.
+- **The battery doesn't charge while mainline Android runs**, also with the
+  cable in: the level only goes down, and test builds (`ADB_KEY`) don't shut
+  down at 0 %. Reboot to your normal ROM to charge (`PMI632-CHARGER.md`).
+- **Mobile data can cost money.** It was off on a freshly wiped phone
+  (p1221h, no SIM in) and is meant to follow the switch in Settings. A new SIM
+  needs the switch on, off and on again with that SIM in. None of this was
+  tried on a phone with a SIM in yet, only on the PC, so don't count on it to
+  protect you from costs. Roaming is on once the switch is on. Remove the value of
+  `persist.vendor.radio.open.data_sim` from logs you share: it can identify
+  your SIM.
 - Builds made with `ADB_KEY` (test builds) have a debug hook: `setprop
   debug.doha.return 1` from any adb shell **erases userdata** and reboots to
   the other slot. Their bring-up timer does the same by itself when the kernel
@@ -61,15 +84,19 @@ permissive by default.
 Open (rough order of the work):
 
 - Headset jack (WCD937x), VoLTE/IMS
-- Battery fuel gauge (PMI632 QG), thermal, suspend and battery drain
+- Charging from Android, battery fuel gauge (PMI632 QG), thermal, suspend and
+  battery drain
 - GNSS and haptics (open HALs are in the tree; the docs here record no
   working result on the phone yet)
 - NFC, notification LED, camera flash
 - Fingerprint and hardware KeyMint (needs the TrustZone path)
-- Camera (later)
+- Camera in Android, the other three cameras
 - **HX83112A (Himax) panel and touch: written, but never tested on Android**,
   because our only Himax phone is a borrowed daily-use phone
-- SELinux enforcing from boot, packaging/OTA
+- SELinux enforcing by default, packaging/OTA
+
+The newest phone results are in the list above; some docs still say "not run
+yet" about the same work.
 
 Start with:
 

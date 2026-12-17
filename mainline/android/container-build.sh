@@ -133,6 +133,20 @@ adbkey.*) ;;
 *) ! grep -rqs 'debug.doha.return\|doha_timeout\|u:r:su:s0' "$product/vendor/etc/init" ||
 	{ echo "test helpers or su in /vendor/etc/init of a build without ADB_KEY"; missing=1; } ;;
 esac
+# SELinux (#231): no domain of ours may be permissive. `su` is (userdebug
+# policy), and so is Lineage's `backuptool`. A keyed build needs a
+# permissive su: the timer and the return to LineageOS run in it, and
+# without it an enforcing boot that hangs stays hung.
+if perm=$(out/host/linux-x86/bin/sepolicy-analyze "$product/vendor/etc/selinux/precompiled_sepolicy" permissive); then
+	for d in $perm; do
+		case $d in su|backuptool) ;; *) echo "permissive SELinux domain: $d"; missing=1 ;; esac
+	done
+	case ${BUILD_NUMBER:-} in
+	adbkey.*) grep -qx su <<< "$perm" || { echo "keyed build without a permissive su domain"; missing=1; } ;;
+	esac
+else
+	echo "could not read the permissive domains of the SELinux policy"; missing=1
+fi
 # The test-build marker (doha-audio-init's test hook, #194): in the
 # vendor build.prop exactly when the build is keyed
 case ${BUILD_NUMBER:-} in
@@ -140,6 +154,16 @@ adbkey.*) grep -qx 'ro.vendor.doha.adbkey_build=1' "$product/vendor/build.prop" 
 	{ echo "keyed build without ro.vendor.doha.adbkey_build=1"; missing=1; } ;;
 *) ! grep -q 'ro.vendor.doha.adbkey_build' "$product/vendor/build.prop" ||
 	{ echo "ro.vendor.doha.adbkey_build in a build without ADB_KEY"; missing=1; } ;;
+esac
+# TEMPORARY (#302): overlay-temp-302-no-battery-shutdown keeps the phone on at
+# 0 %, which would drain the battery of a release. Read the value that got into
+# the framework, whatever put it there. Goes with the overlay.
+shutdown=$(out/host/linux-x86/bin/aapt2 dump resources "$product/system/framework/framework-res.apk" |
+	grep -A1 ' bool/config_shutdownIfNoPower$' | tail -1 | tr -d ' ') || true
+case ${BUILD_NUMBER:-} in
+adbkey.*) ;;
+*) [ "$shutdown" = '()true' ] ||
+	{ echo "no shutdown at 0 % battery ('$shutdown') in a build without ADB_KEY"; missing=1; } ;;
 esac
 # The modem's EFS (IMEI, calibration) must never be in an image: rmtfs
 # reads each phone's own partitions (M7b). Look for rmtfs' file names
@@ -171,6 +195,11 @@ for f in system/build.prop vendor/build.prop system_ext/etc/build.prop product/e
 done
 grep -qa '<fqname>IBluetoothAudioProviderFactory/default</fqname>' "$product/vendor/apex/com.android.hardware.audio.apex" 2>/dev/null ||
 	{ echo "the audio HAL APEX lacks the Bluetooth audio provider"; missing=1; }
+# Mobile data stays off until someone turns it on (#229)
+for p in ro.com.android.mobiledata ro.com.android.prov_mobiledata; do
+	grep -qx "$p=false" "$product/product/etc/build.prop" ||
+		{ echo "product/etc/build.prop lacks $p=false"; missing=1; }
+done
 # Audio (M8a, #189): the HAL's PCMs only open on q6asm with the fixed
 # period that patches/system/media adds to libalsautils and device.mk sets.
 # Codec2 on AIDL, or only the in-process AAC decoder is listed (#203)
@@ -207,7 +236,8 @@ grep -q 'gain cap set and verified' "$product/vendor/bin/doha-audio-init" 2>/dev
 # puts the rest in extra_cmdline, which this bootloader isn't known to
 # pass on (the end, e.g. androidboot.super_partition, would be lost), so
 # all of it must fit in the first field. USB audio stays off card 0 (#194).
-python3 - "$product/boot.img" <<'PY' || missing=1
+# SELinux in the mode build.sh was asked for, named once (#231).
+python3 - "$product/boot.img" "${DOHA_SELINUX:?}" "${DOHA_NO_RETURN:-}" <<'PY' || missing=1
 import struct, sys
 h = open(sys.argv[1], "rb").read(1632)
 cmdline = h[64:576].rstrip(b"\0").decode()
@@ -217,6 +247,16 @@ if h[608:1632].strip(b"\0"):
     sys.exit("boot.img: kernel command line longer than 511 bytes")
 if "snd_usb_audio.index=-2" not in cmdline:
     sys.exit("boot.img: no snd_usb_audio.index on the command line")
+mode = [a for a in cmdline.split() if a.startswith("androidboot.selinux=")]
+if mode != ["androidboot.selinux=" + sys.argv[2]]:
+    sys.exit(f"boot.img: {mode} on the command line, not {sys.argv[2]}")
+# The command line comes from sync, so check what really got in (#231).
+if sys.argv[2] == "enforcing" and sys.argv[3] != "1":
+    args = dict(a.split("=", 1) for a in cmdline.split() if "=" in a)
+    if not args.get("androidboot.doha.timeout", "0").strip("0"):
+        sys.exit("boot.img: enforcing without a bring-up timer")
+    if args.get("androidboot.slot_suffix") != "_b":
+        sys.exit("boot.img: enforcing without slot_suffix=_b")
 print(f"boot.img command line: {len(cmdline)} of 511 bytes")
 PY
 [ "$missing" = 0 ] || exit 1

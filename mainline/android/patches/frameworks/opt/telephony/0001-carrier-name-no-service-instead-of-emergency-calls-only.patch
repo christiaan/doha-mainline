@@ -1,0 +1,29 @@
+--- a/src/java/com/android/internal/telephony/ServiceStateTracker.java
++++ b/src/java/com/android/internal/telephony/ServiceStateTracker.java
+@@ -2351,7 +2351,10 @@
+             showPlmn = true;
+ 
+             // Force display no service
+-            final boolean forceDisplayNoService = shouldForceDisplayNoService() && !mIsSimReady;
++            // doha mainline (#295): emergency calls don't work, so don't offer them
++            final boolean forceDisplayNoService = (shouldForceDisplayNoService() && !mIsSimReady)
++                    || Resources.getSystem().getBoolean(
++                            com.android.internal.R.bool.config_dohaNoEmergencyCallsOnlyText);
+             if (!forceDisplayNoService && (mEmergencyOnly || Phone.isEmergencyCallOnly())) {
+                 // The slot is emc only or the slot is masked as oos due to device is emc only
+                 plmn = Resources.getSystem()
+--- a/src/java/com/android/internal/telephony/cdnr/CarrierDisplayNameResolver.java
++++ b/src/java/com/android/internal/telephony/cdnr/CarrierDisplayNameResolver.java
+@@ -429,8 +429,11 @@
+         String plmn = null;
+         boolean isSimReady = mPhone.getUiccCardApplication() != null
+                 && mPhone.getUiccCardApplication().getState() == AppState.APPSTATE_READY;
++        // doha mainline (#295): emergency calls don't work, so don't offer them
+         boolean forceDisplayNoService =
+-                mPhone.getServiceStateTracker().shouldForceDisplayNoService() && !isSimReady;
++                (mPhone.getServiceStateTracker().shouldForceDisplayNoService() && !isSimReady)
++                || mContext.getResources().getBoolean(
++                        com.android.internal.R.bool.config_dohaNoEmergencyCallsOnlyText);
+         ServiceState ss = getServiceState();
+         // The slot is emc only or oos but the device is emc only.
+         boolean isEmcOnly = ss.isEmergencyOnly() || Phone.isEmergencyCallOnly();

@@ -529,6 +529,13 @@ PRODUCT_AAPT_PREF_CONFIG := xhdpi
 PRODUCT_VENDOR_PROPERTIES += \
     ro.sf.lcd_density=380
 
+# Stay awake for 2 s after each resume (#256). system_suspend's default is
+# 100 ms, and AlarmManager drops its wake lock before a service that gets
+# an alarm (DeskClock) has taken its own: the phone slept again without
+# ringing.
+PRODUCT_VENDOR_PROPERTIES += \
+    suspend.post_resume_min_stay_awake_time_millis=2000
+
 # Radio (#222): clean-room radio AIDL HAL (qcom-open-daemons
 # daemons/radio-hal, pinned in userspace/pins.txt, put into
 # vendor/open/qcom-daemons by build.sh sync) over QMI on QRTR. It brings
@@ -536,6 +543,19 @@ PRODUCT_VENDOR_PROPERTIES += \
 # no vendor RIL for it to load): patches/build/make removes it from
 # telephony_vendor.mk, as an inherited makefile's entry can't be filtered here.
 PRODUCT_PACKAGES += radio-hal-open
+# Mobile data (#229) is off until someone turns on the switch in Settings,
+# also right after a wipe: data costs money on some SIMs. vendor/lineage and
+# AOSP have both of Android's defaults off already (the switch, and data
+# before setup is finished); repeated here so that a change there fails the
+# build instead of turning data on. The radio service makes no data call
+# while the switch is off, or after a SIM swap until it is toggled again;
+# persist.vendor.radio.open.data=1 lets it look at the switch at all, and
+# "setprop persist.vendor.radio.open.data 0" keeps data off for good.
+PRODUCT_PRODUCT_PROPERTIES += \
+    ro.com.android.mobiledata=false \
+    ro.com.android.prov_mobiledata=false
+PRODUCT_VENDOR_PROPERTIES += \
+    persist.vendor.radio.open.data=1
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.telephony.radio.access.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.radio.access.xml \
     frameworks/native/data/etc/android.hardware.telephony.subscription.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.subscription.xml \

@@ -1,0 +1,48 @@
+From 53fddf93cad38a06f5eec213d45f05239fe9b357 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 19:12:22 +0000
+Subject: [PATCH 165/167] media: qcom: camss: only allow a CSID without a VFE
+ next to an ISPIF
+
+Since "let a CSID without a VFE of its own power up", powering a CSID whose
+number is not that of a VFE succeeds on every SoC. From SDM845 on a CSID is
+part of a VFE and can't be used without it, so there a missing VFE is an
+error in the resource table, which would then show up as an access to
+unpowered registers.
+
+Restrict it to SoCs with an ISPIF, whose CSIDs are separate, and return
+-EINVAL for the others as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/qcom/camss/camss.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index 6c2920d1c..24a8e7100 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -4873,13 +4873,18 @@ static int camss_read_version(struct camss *camss)
+ 
+ static int vfe_parent_dev_ops_get(struct camss *camss, int id)
+ {
+-	/* Up to SDM660 there are more CSIDs than VFEs: no VFE to power then */
+-	int ret = 0;
++	int ret = -EINVAL;
+ 
+ 	if (id < camss->res->vfe_num) {
+ 		struct vfe_device *vfe = &camss->vfe[id];
+ 
+ 		ret = vfe_get(vfe);
++	} else if (camss->res->ispif_res) {
++		/*
++		 * With an ISPIF the CSIDs aren't part of a VFE, and there can
++		 * be more of them: nothing to power then.
++		 */
++		ret = 0;
+ 	}
+ 
+ 	return ret;
+-- 
+2.53.0
+

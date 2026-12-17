@@ -1,0 +1,95 @@
+From e61f2a90ccacad56b8d3679c5d94ffd371c3b0ae Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 13:11:12 +0000
+Subject: [PATCH 143/143] ASoC: codecs: lpass macros: forget the old card's
+ routes on a new card
+
+The RX, TX and VA macros remember in their driver data which decimators and
+ports the mixer controls have connected. DAPM knows the same from the
+controls, and starts from scratch each time a sound card is built. The
+driver data was only set up at platform probe.
+
+After a DSP restart the card is built anew while the macros stay bound. The
+TX macro then still has decimator 0 as the active one, so setting
+"TX_AIF1_CAP Mixer DEC0" to 1 returns early: the control reads back as on,
+but DAPM has no path, and every recording is silent. That was so after each
+of the restarts tested on the Moto G8 Plus, until the control was set to 0
+and then to 1.
+
+The RX and VA macros do update DAPM, but count the same channel twice in
+active_ch_cnt, which is what they report as the number of channels.
+
+Clear this state in the component's probe, which runs once per card.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/codecs/lpass-rx-macro.c |  5 +++++
+ sound/soc/codecs/lpass-tx-macro.c | 12 +++++++-----
+ sound/soc/codecs/lpass-va-macro.c |  4 ++++
+ 3 files changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+index dc04c5f14..99c1bece8 100644
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -3619,6 +3619,11 @@ static int rx_macro_component_probe(struct snd_soc_component *component)
+ 
+ 	snd_soc_component_init_regmap(component, rx->regmap);
+ 
++	/* A new card has no port connected, whatever the last one had */
++	memset(rx->rx_port_value, 0, sizeof(rx->rx_port_value));
++	memset(rx->active_ch_mask, 0, sizeof(rx->active_ch_mask));
++	memset(rx->active_ch_cnt, 0, sizeof(rx->active_ch_cnt));
++
+ 	snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_SEC7(rx, 0),
+ 				      CDC_RX_DSM_OUT_DELAY_SEL_MASK,
+ 				      CDC_RX_DSM_OUT_DELAY_TWO_SAMPLE);
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index e433c9abf..e8389cda9 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2120,6 +2120,13 @@ static int tx_macro_component_probe(struct snd_soc_component *comp)
+ 
+ 	snd_soc_component_init_regmap(comp, tx->regmap);
+ 
++	/* A new card has no decimator connected, whatever the last one had */
++	for (i = 0; i < TX_MACRO_MAX_DAIS; i++) {
++		tx->active_ch_mask[i] = 0;
++		tx->active_ch_cnt[i] = 0;
++		tx->active_decimator[i] = -1;
++	}
++
+ 	for (i = 0; i < NUM_DECIMATORS; i++) {
+ 		tx->tx_hpf_work[i].tx = tx;
+ 		tx->tx_hpf_work[i].decimator = i;
+@@ -2339,11 +2346,6 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 
+ 	tx->dev = dev;
+ 
+-	/* Set active_decimator default value */
+-	tx->active_decimator[TX_MACRO_AIF1_CAP] = -1;
+-	tx->active_decimator[TX_MACRO_AIF2_CAP] = -1;
+-	tx->active_decimator[TX_MACRO_AIF3_CAP] = -1;
+-
+ 	/* set MCLK and NPL rates */
+ 	ret = clk_set_rate(tx->mclk, MCLK_FREQ);
+ 	if (ret)
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+index a9d586a0d..9826d6c3c 100644
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -1345,6 +1345,10 @@ static int va_macro_component_probe(struct snd_soc_component *component)
+ 
+ 	snd_soc_component_init_regmap(component, va->regmap);
+ 
++	/* A new card has no decimator connected, whatever the last one had */
++	memset(va->active_ch_mask, 0, sizeof(va->active_ch_mask));
++	memset(va->active_ch_cnt, 0, sizeof(va->active_ch_cnt));
++
+ 	return 0;
+ }
+ 
+-- 
+2.53.0
+

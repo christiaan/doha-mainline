@@ -1,0 +1,209 @@
+From 3bc47a337813f1f83d9a93060bfb0ddb8847d0ac Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 18:24:40 +0000
+Subject: [PATCH 160/161] soc: qcom: add a switch for the Moto G8 Plus's camera
+ nodes
+
+The camera controllers hang the SoC when a register is read without its
+clock or power domain, and no mainline code has run on SM6125's yet. If
+they were enabled in the device tree, a mistake there could keep the
+phone from booting; and enabled but without a driver, they would hold
+back the sync_state of the interconnects and power domains for good.
+
+So keep the nodes disabled and enable them from a module that only a
+person loads: the CCI at once, CAMSS on request, so that a hang shows
+which of the two it was.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/qcom/Kconfig                |  15 +++
+ drivers/soc/qcom/Makefile               |   1 +
+ drivers/soc/qcom/motorola-doha-camera.c | 138 ++++++++++++++++++++++++
+ 3 files changed, 154 insertions(+)
+ create mode 100644 drivers/soc/qcom/motorola-doha-camera.c
+
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+index 944301f3f..c26bd5aff 100644
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -66,6 +66,21 @@ config QCOM_LLCC
+ 	  SDM845. This provides interfaces to clients that use the LLCC.
+ 	  Say yes here to enable LLCC slice driver.
+ 
++config QCOM_MOTOROLA_DOHA_CAMERA
++	tristate "Motorola Moto G8 Plus (doha) camera switch"
++	depends on ARCH_QCOM || COMPILE_TEST
++	depends on OF
++	depends on m
++	select OF_DYNAMIC
++	help
++	  The device tree of the Motorola Moto G8 Plus keeps the camera
++	  controllers disabled. This module enables them when it is loaded, so
++	  that a fault in their bring-up can't keep the phone from booting.
++	  It is never loaded automatically.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called motorola-doha-camera.
++
+ config QCOM_MOTOROLA_DOHA_VARIANT
+ 	bool "Motorola Moto G8 Plus (doha) panel variant selection"
+ 	depends on ARCH_QCOM || COMPILE_TEST
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index dbc2aa870..62b123651 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -6,6 +6,7 @@ obj-$(CONFIG_QCOM_GENI_SE) +=	qcom-geni-se.o
+ obj-$(CONFIG_QCOM_COMMAND_DB) += cmd-db.o
+ obj-$(CONFIG_QCOM_GSBI)	+=	qcom_gsbi.o
+ obj-$(CONFIG_QCOM_MDT_LOADER)	+= mdt_loader.o
++obj-$(CONFIG_QCOM_MOTOROLA_DOHA_CAMERA)	+= motorola-doha-camera.o
+ obj-$(CONFIG_QCOM_MOTOROLA_DOHA_VARIANT)	+= motorola-doha-variant.o
+ obj-$(CONFIG_QCOM_MMI_UNIT_INFO)	+= mmi_unit_info.o
+ obj-$(CONFIG_QCOM_OCMEM)	+= ocmem.o
+diff --git a/drivers/soc/qcom/motorola-doha-camera.c b/drivers/soc/qcom/motorola-doha-camera.c
+new file mode 100644
+index 000000000..9a50c9621
+--- /dev/null
++++ b/drivers/soc/qcom/motorola-doha-camera.c
+@@ -0,0 +1,138 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Switches the camera nodes of the Motorola Moto G8 Plus (doha) on.
++ *
++ * The camera controllers hang the SoC when their registers are read without
++ * a clock or power, and that code has never run on this SoC. So the device
++ * tree keeps the nodes disabled, and this module enables them on request:
++ * the CCI (I2C) controller with the sensors when it is loaded, and CAMSS when
++ * the "camss" parameter is set, at load time or later through sysfs. A boot
++ * without the module never touches the camera hardware.
++ *
++ * Once enabled, a node stays enabled until the next boot: unloading is not
++ * possible, as the drivers' remove paths are as untested as the rest.
++ *
++ * Copyright (C) 2026 Christiaan <christiaan@baartse.nl>
++ */
++
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include <linux/kstrtox.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++
++static DEFINE_MUTEX(doha_camera_lock);
++static struct of_changeset doha_cci_ocs, doha_camss_ocs;
++static bool doha_camera_ready;	/* module init has run */
++static bool doha_camss_done;
++static bool camss;
++
++static int doha_camera_enable(const char *compatible, struct of_changeset *ocs)
++{
++	struct device_node *np;
++	int ret;
++
++	np = of_find_compatible_node(NULL, NULL, compatible);
++	if (!np) {
++		pr_err("no %s node\n", compatible);
++		return -ENODEV;
++	}
++
++	if (of_device_is_available(np)) {
++		pr_info("%pOF is already enabled\n", np);
++		ret = 0;
++		goto out;
++	}
++
++	/* Last message before the first register access, should that hang */
++	pr_notice("enabling %pOF\n", np);
++
++	of_changeset_init(ocs);
++	ret = of_changeset_update_prop_string(ocs, np, "status", "okay");
++	if (!ret)
++		ret = of_changeset_apply(ocs);
++	if (ret) {
++		pr_err("failed to enable %pOF: %d\n", np, ret);
++		of_changeset_destroy(ocs);
++	}
++
++out:
++	of_node_put(np);
++	return ret;
++}
++
++static int doha_camss_enable(void)
++{
++	int ret;
++
++	if (doha_camss_done)
++		return 0;
++
++	ret = doha_camera_enable("qcom,sm6125-camss", &doha_camss_ocs);
++	if (!ret)
++		doha_camss_done = true;
++
++	return ret;
++}
++
++static int doha_camss_set(const char *val, const struct kernel_param *kp)
++{
++	bool on;
++	int ret;
++
++	ret = kstrtobool(val, &on);
++	if (ret)
++		return ret;
++
++	guard(mutex)(&doha_camera_lock);
++
++	if (doha_camss_done && !on)
++		return -EBUSY;
++
++	if (doha_camera_ready && on) {
++		ret = doha_camss_enable();
++		if (ret)
++			return ret;
++	}
++
++	camss = on;
++
++	return 0;
++}
++
++static const struct kernel_param_ops doha_camss_ops = {
++	.set = doha_camss_set,
++	.get = param_get_bool,
++};
++
++module_param_cb(camss, &doha_camss_ops, &camss, 0644);
++MODULE_PARM_DESC(camss, "Also enable CAMSS; can be set later, not cleared");
++
++static int __init doha_camera_init(void)
++{
++	int ret;
++
++	if (!of_machine_is_compatible("motorola,doha"))
++		return -ENODEV;
++
++	guard(mutex)(&doha_camera_lock);
++
++	ret = doha_camera_enable("qcom,sm6125-cci", &doha_cci_ocs);
++	if (ret)
++		return ret;
++
++	doha_camera_ready = true;
++
++	/* The CCI node can't be taken back, so stay loaded on an error */
++	if (camss)
++		doha_camss_enable();
++
++	return 0;
++}
++module_init(doha_camera_init);
++/* No module_exit: see above */
++
++MODULE_AUTHOR("Christiaan <christiaan@baartse.nl>");
++MODULE_DESCRIPTION("Enables the camera nodes of the Motorola Moto G8 Plus");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

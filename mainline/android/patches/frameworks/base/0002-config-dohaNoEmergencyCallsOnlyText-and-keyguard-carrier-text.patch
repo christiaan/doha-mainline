@@ -1,0 +1,66 @@
+--- a/core/res/res/values/config.xml
++++ b/core/res/res/values/config.xml
+@@ -2405,6 +2405,13 @@
+     -->
+     <bool name="config_voice_capable">true</bool>
+ 
++    <!-- doha mainline (#295): show "No service" where Android would show
++         "Emergency calls only" (carrier text of the status bar, lock screen
++         and quick settings). Only the text changes, not the service state or
++         any emergency call logic. Set in the mainline device overlay while
++         the radio service refuses emergency calls. -->
++    <bool name="config_dohaNoEmergencyCallsOnlyText">false</bool>
++
+     <!-- Flag indicating whether all audio streams should be mapped to
+          one single stream. If true, all audio streams are mapped to
+          STREAM_MUSIC as if it's on TV platform. -->
+--- a/core/res/res/values/symbols.xml
++++ b/core/res/res/values/symbols.xml
+@@ -356,6 +356,7 @@
+   <java-symbol type="bool" name="config_volume_down_to_enter_silent" />
+   <java-symbol type="bool" name="config_volume_up_to_exit_silent" />
+   <java-symbol type="bool" name="config_voice_capable" />
++  <java-symbol type="bool" name="config_dohaNoEmergencyCallsOnlyText" />
+   <java-symbol type="bool" name="config_requireCallCapableAccountForHandle" />
+   <java-symbol type="bool" name="config_user_notification_of_restrictied_mobile_access" />
+   <java-symbol type="bool" name="config_wifiDisplaySupportsProtectedBuffers" />
+--- a/packages/SystemUI/src/com/android/keyguard/CarrierTextManager.java
++++ b/packages/SystemUI/src/com/android/keyguard/CarrierTextManager.java
+@@ -260,8 +260,7 @@
+             // overwrite the text and only show "Invalid card"
+             if (noSims) {
+                 return concatenate(carrierTextForSimIOError,
+-                        getContext().getText(
+-                                com.android.internal.R.string.emergency_calls_only),
++                        getEmergencyCallsOnlyText(),
+                         mSeparator);
+             } else if (subOrderBySlot[index] != -1) {
+                 int subIndex = subOrderBySlot[index];
+@@ -412,8 +411,7 @@
+                 // Grab it from the old sticky broadcast if possible instead. We can use it
+                 // here because no subscriptions are active, so we don't have
+                 // to worry about MSIM clashing.
+-                CharSequence text =
+-                        getContext().getText(com.android.internal.R.string.emergency_calls_only);
++                CharSequence text = getEmergencyCallsOnlyText();
+                 Intent i = getContext().registerReceiver(null,
+                         new IntentFilter(TelephonyManager.ACTION_SERVICE_PROVIDERS_UPDATED));
+                 if (i != null) {
+@@ -554,6 +552,17 @@
+         return carrierText;
+     }
+ 
++    /**
++     * "Emergency calls only", or "No service" where the device config says emergency calls
++     * don't work (doha mainline, #295).
++     */
++    private CharSequence getEmergencyCallsOnlyText() {
++        return getContext().getText(getContext().getResources().getBoolean(
++                com.android.internal.R.bool.config_dohaNoEmergencyCallsOnlyText)
++                ? com.android.internal.R.string.lockscreen_carrier_default
++                : com.android.internal.R.string.emergency_calls_only);
++    }
++
+     /*
+      * Add emergencyCallMessage to carrier string only if phone supports emergency calls.
+      */

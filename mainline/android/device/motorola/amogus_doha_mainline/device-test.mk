@@ -14,3 +14,8 @@ PRODUCT_COPY_FILES += \
     $(DOHA_TEST_PATH)/rootdir/test/doha-adbwifi.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha-adbwifi.sh \
     $(DOHA_TEST_PATH)/rootdir/test/doha-usb-dmesg.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha-usb-dmesg.sh \
     $(DOHA_TEST_PATH)/rootdir/test/doha-test.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha-test.rc
+
+# TEMPORARY (#302): no shutdown at 0 % for the first boots with a battery.
+# Here and not in device.mk, so a release image can't get it by accident.
+# Remove with the folder, see its config.xml.
+DEVICE_PACKAGE_OVERLAYS += $(DOHA_TEST_PATH)/overlay-temp-302-no-battery-shutdown

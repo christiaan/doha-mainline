@@ -1,0 +1,4 @@
+# The call audio part of the audio HAL (#224) holds a wake lock during a
+# call; without it the call goes silent if the phone suspends (denied on
+# p1221a, the first enforcing image that made a call).
+wakelock_use(hal_audio_default)

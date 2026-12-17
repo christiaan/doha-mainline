@@ -1,0 +1,44 @@
+From 8487adc3b9c6ac79dd1ad2e0528d053f9aed4d98 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 11:00:18 +0000
+Subject: [PATCH 8/8] ASoC: qdsp6: q6dsp-lpass-clocks: default to a valid clock
+ attribute
+
+The LPASS macros stay bound when the ADSP restarts and keep their clock
+gates prepared. When the new clock controller registers the NPL clocks,
+the clock core reparents those gates to them and prepares them. No
+consumer has looked the clocks up by then, so their attribute is still 0
+(LPASS_CLK_ATTRIBUTE_INVALID). That is most likely why the DSP refused
+all three requests ("cmd = 0x100f3 returned error = 0x2"). The clock
+core ignores the error, so the macros ran on without a clock, and a later
+unprepare would be unbalanced.
+
+This only brings back the NPL clocks. The macros' own handles to the
+MCLKs stay dead until they are probed again.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+index c3628f90f..c875bd168 100644
+--- a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
++++ b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+@@ -166,6 +166,12 @@ int q6dsp_clock_dev_probe(struct platform_device *pdev)
+ 		clk->dev = dev;
+ 		clk->q6dsp_clk_id = q6dsp_clks[i].q6dsp_clk_id;
+ 		clk->rate = q6dsp_clks[i].rate;
++		/*
++		 * Normally set from the consumer's clock specifier. After a DSP
++		 * restart, clocks still held by consumers are reparented and
++		 * prepared during registration, before any lookup.
++		 */
++		clk->attributes = LPASS_CLK_ATTRIBUTE_COUPLE_NO;
+ 		clk->hw.init = &init;
+ 
+ 		if (clk->rate)
+-- 
+2.53.0
+

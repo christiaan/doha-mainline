@@ -1,0 +1,882 @@
+From 6ca115720692a90e0e35df4ebd155f1391c15d70 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 12:09:21 +0000
+Subject: [PATCH 140/143] ASoC: qcom: lpass macros: survive a DSP restart
+
+The clocks of the LPASS macros come from the DSP. After a crash of the DSP
+they are gone, and reading or writing a register without them can hang the
+bus and the whole SoC. On the Moto G8 Plus (SM6125) that happened whenever
+something recorded while playback was open after an ADSP restart.
+
+q6afe now gets the clocks back, but the registers may have been reset, and
+until then nothing may touch them. The macros only restore their registers
+in runtime resume, which doesn't help: the SoundWire controller's clock
+keeps them active all the time.
+
+Add a notifier for this. q6afe announces that the clocks go before it lets
+them go, and that they are back once all of them are. On the first event
+the macros put their register map in cache-only mode, on the second they
+write it back and reset their SoundWire block as in probe. If a clock can't
+be restored the second event isn't sent: no SoundWire audio, but no hang.
+
+While the DSP is down, runtime resume fails with -EBUSY, the one error
+(with -EAGAIN) that runtime PM doesn't remember. It also checks that the
+clocks really are on, since pm_clk_resume() hides errors.
+
+Unbinding and probing the macros again instead would need device links that
+neither fw_devlink nor the clock framework makes here, and would go through
+remove paths of the SoundWire controller and the codec that are otherwise
+hardly used. Notifying is also what the vendor kernel does.
+
+The runtime PM callbacks of the three macros were the same, so they move to
+the common code. The WSA macro isn't converted: it can't be tested here.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/sound/qcom-lpass-restart.h        |  29 +++
+ sound/soc/codecs/lpass-macro-common.c     | 227 ++++++++++++++++++++++
+ sound/soc/codecs/lpass-macro-common.h     |  37 ++++
+ sound/soc/codecs/lpass-rx-macro.c         |  79 ++++----
+ sound/soc/codecs/lpass-tx-macro.c         |  83 ++++----
+ sound/soc/codecs/lpass-va-macro.c         |  52 ++---
+ sound/soc/qcom/Kconfig                    |   1 +
+ sound/soc/qcom/qdsp6/q6afe.c              |  17 +-
+ sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c |  11 +-
+ sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.h |   2 +-
+ 10 files changed, 407 insertions(+), 131 deletions(-)
+ create mode 100644 include/sound/qcom-lpass-restart.h
+
+diff --git a/include/sound/qcom-lpass-restart.h b/include/sound/qcom-lpass-restart.h
+new file mode 100644
+index 000000000..765b19618
+--- /dev/null
++++ b/include/sound/qcom-lpass-restart.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __SOUND_QCOM_LPASS_RESTART_H
++#define __SOUND_QCOM_LPASS_RESTART_H
++
++#include <linux/notifier.h>
++
++/*
++ * The DSP provides the clocks of the LPASS codec macros and of the SoundWire
++ * controllers behind them. Accessing their registers without those clocks can
++ * hang the bus, and with it the whole SoC.
++ */
++enum qcom_lpass_restart_event {
++	/* The clocks are gone or about to go: no register access any more */
++	QCOM_LPASS_DOWN,
++	/* The clocks are back, the register contents are probably lost */
++	QCOM_LPASS_UP,
++};
++
++/* Suppliers first, so that each block finds the ones it needs restored */
++#define QCOM_LPASS_PRIO_FSGEN		30
++#define QCOM_LPASS_PRIO_MACRO		20
++#define QCOM_LPASS_PRIO_CODEC		10
++#define QCOM_LPASS_PRIO_SOUNDWIRE	0
++
++int qcom_lpass_restart_register(struct notifier_block *nb);
++void qcom_lpass_restart_unregister(struct notifier_block *nb);
++void qcom_lpass_restart_notify(enum qcom_lpass_restart_event event);
++
++#endif
+diff --git a/sound/soc/codecs/lpass-macro-common.c b/sound/soc/codecs/lpass-macro-common.c
+index 7f3c43763..b5a85842f 100644
+--- a/sound/soc/codecs/lpass-macro-common.c
++++ b/sound/soc/codecs/lpass-macro-common.c
+@@ -2,19 +2,246 @@
+ // Copyright (c) 2022, The Linux Foundation. All rights reserved.
+ 
+ #include <linux/cleanup.h>
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
+ #include <linux/export.h>
+ #include <linux/module.h>
+ #include <linux/init.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_clock.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <sound/qcom-lpass-restart.h>
+ 
+ #include "lpass-macro-common.h"
+ 
+ static DEFINE_MUTEX(lpass_codec_mutex);
+ static enum lpass_codec_version lpass_codec_version;
+ 
++static DEFINE_MUTEX(lpass_restart_mutex);
++static BLOCKING_NOTIFIER_HEAD(lpass_restart_chain);
++static bool lpass_restart_down;
++
++/**
++ * qcom_lpass_restart_register() - get told when the LPASS clocks go and return
++ * @nb: notifier block, gets enum qcom_lpass_restart_event
++ *
++ * Return: 0, or -EPROBE_DEFER while the DSP is down: the caller would miss
++ * that its clocks are gone.
++ */
++int qcom_lpass_restart_register(struct notifier_block *nb)
++{
++	guard(mutex)(&lpass_restart_mutex);
++
++	if (lpass_restart_down)
++		return -EPROBE_DEFER;
++
++	return blocking_notifier_chain_register(&lpass_restart_chain, nb);
++}
++EXPORT_SYMBOL_GPL(qcom_lpass_restart_register);
++
++void qcom_lpass_restart_unregister(struct notifier_block *nb)
++{
++	blocking_notifier_chain_unregister(&lpass_restart_chain, nb);
++}
++EXPORT_SYMBOL_GPL(qcom_lpass_restart_unregister);
++
++/**
++ * qcom_lpass_restart_notify() - tell the LPASS blocks about their clocks
++ * @event: QCOM_LPASS_DOWN before the clocks go, QCOM_LPASS_UP once all clocks
++ *	   that were on are on again
++ *
++ * For the driver of the DSP service that provides the clocks. If the clocks
++ * can't be restored it must not send QCOM_LPASS_UP: the blocks then stay
++ * silent, which is better than a hang.
++ */
++void qcom_lpass_restart_notify(enum qcom_lpass_restart_event event)
++{
++	bool down = event == QCOM_LPASS_DOWN;
++
++	guard(mutex)(&lpass_restart_mutex);
++
++	if (down == lpass_restart_down)
++		return;
++
++	lpass_restart_down = down;
++	blocking_notifier_call_chain(&lpass_restart_chain, event, NULL);
++}
++EXPORT_SYMBOL_GPL(qcom_lpass_restart_notify);
++
++static void lpass_macro_up(struct lpass_macro_restart *r)
++{
++	int ret;
++
++	r->down = false;
++
++	/* Otherwise the next runtime resume restores the registers */
++	if (!r->on)
++		return;
++
++	regcache_cache_only(r->regmap, false);
++
++	/*
++	 * Twice, as it isn't known whether the restart reset the registers.
++	 * If it didn't, values written to the cache in the meantime must be
++	 * written even if they are the defaults. The first sync does that. If
++	 * it did, everything that isn't the default must be written.
++	 */
++	ret = regcache_sync(r->regmap);
++	if (!ret) {
++		regcache_mark_dirty(r->regmap);
++		ret = regcache_sync(r->regmap);
++	}
++	if (ret) {
++		dev_err(r->dev, "failed to restore registers: %d\n", ret);
++		return;
++	}
++
++	if (r->restored)
++		r->restored(r->dev);
++}
++
++static int lpass_macro_restart_notify(struct notifier_block *nb,
++				      unsigned long event, void *data)
++{
++	struct lpass_macro_restart *r = container_of(nb, struct lpass_macro_restart, nb);
++
++	guard(mutex)(&r->lock);
++
++	if (event == QCOM_LPASS_DOWN) {
++		r->down = true;
++		regcache_cache_only(r->regmap, true);
++	} else {
++		lpass_macro_up(r);
++	}
++
++	return NOTIFY_OK;
++}
++
++static void lpass_macro_restart_exit(void *data)
++{
++	struct lpass_macro_restart *r = data;
++
++	qcom_lpass_restart_unregister(&r->nb);
++}
++
++/**
++ * devm_lpass_macro_restart_init() - keep a macro's registers safe while the
++ *				     DSP restarts, and restore them after it
++ * @dev: the macro's device
++ * @r: restart state, with regmap, mclk, npl and restored set
++ * @priority: QCOM_LPASS_PRIO_*
++ *
++ * Call it before the macro is runtime resumed for the first time.
++ */
++int devm_lpass_macro_restart_init(struct device *dev,
++				  struct lpass_macro_restart *r, int priority)
++{
++	int ret;
++
++	ret = devm_mutex_init(dev, &r->lock);
++	if (ret)
++		return ret;
++
++	r->dev = dev;
++	r->nb.notifier_call = lpass_macro_restart_notify;
++	r->nb.priority = priority;
++
++	ret = qcom_lpass_restart_register(&r->nb);
++	if (ret)
++		return dev_err_probe(dev, ret, "DSP is down\n");
++
++	return devm_add_action_or_reset(dev, lpass_macro_restart_exit, r);
++}
++EXPORT_SYMBOL_GPL(devm_lpass_macro_restart_init);
++
++/**
++ * lpass_macro_regcache_sync() - write all cached values to a running macro
++ * @r: the macro's restart state
++ *
++ * Does nothing while the DSP is down: the registers are restored when it
++ * is back.
++ */
++int lpass_macro_regcache_sync(struct lpass_macro_restart *r)
++{
++	guard(mutex)(&r->lock);
++
++	if (r->down)
++		return 0;
++
++	regcache_mark_dirty(r->regmap);
++
++	return regcache_sync(r->regmap);
++}
++EXPORT_SYMBOL_GPL(lpass_macro_regcache_sync);
++
++int lpass_macro_runtime_suspend(struct lpass_macro_restart *r)
++{
++	int ret;
++
++	scoped_guard(mutex, &r->lock) {
++		regcache_cache_only(r->regmap, true);
++		r->on = false;
++	}
++
++	/* Not under the lock, which is also taken from clk prepare callbacks */
++	ret = pm_clk_suspend(r->dev);
++
++	guard(mutex)(&r->lock);
++
++	if (ret) {
++		r->on = true;
++		regcache_cache_only(r->regmap, r->down);
++		return ret;
++	}
++
++	regcache_mark_dirty(r->regmap);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(lpass_macro_runtime_suspend);
++
++int lpass_macro_runtime_resume(struct lpass_macro_restart *r)
++{
++	int ret, sret;
++
++	/* -EBUSY, unlike other errors, lets a later resume try again */
++	if (READ_ONCE(r->down))
++		return -EBUSY;
++
++	ret = pm_clk_resume(r->dev);
++
++	scoped_guard(mutex, &r->lock) {
++		/* pm_clk_resume() doesn't report clocks that failed */
++		if (!ret && (r->down || !__clk_is_enabled(r->mclk) ||
++			     (r->npl && !__clk_is_enabled(r->npl))))
++			ret = -EBUSY;
++
++		if (!ret) {
++			regcache_cache_only(r->regmap, false);
++			ret = regcache_sync(r->regmap);
++		}
++
++		if (!ret) {
++			r->on = true;
++			return 0;
++		}
++
++		regcache_cache_only(r->regmap, true);
++		regcache_mark_dirty(r->regmap);
++	}
++
++	sret = pm_clk_suspend(r->dev);
++	if (sret)
++		dev_err(r->dev, "failed to suspend clocks after a failed resume: %d\n",
++			sret);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(lpass_macro_runtime_resume);
++
+ struct lpass_macro *lpass_macro_pds_init(struct device *dev)
+ {
+ 	struct lpass_macro *l_pds;
+diff --git a/sound/soc/codecs/lpass-macro-common.h b/sound/soc/codecs/lpass-macro-common.h
+index 10ad68201..c10bb6694 100644
+--- a/sound/soc/codecs/lpass-macro-common.h
++++ b/sound/soc/codecs/lpass-macro-common.h
+@@ -6,6 +6,13 @@
+ #ifndef __LPASS_MACRO_COMMON_H__
+ #define __LPASS_MACRO_COMMON_H__
+ 
++#include <linux/mutex.h>
++#include <linux/notifier.h>
++
++struct clk;
++struct device;
++struct regmap;
++
+ /* NPL clock is expected */
+ #define LPASS_MACRO_FLAG_HAS_NPL_CLOCK		BIT(0)
+ /* The soundwire block should be internally reset at probe */
+@@ -37,6 +44,36 @@ struct lpass_macro {
+ 	struct device *dcodec_pd;
+ };
+ 
++/**
++ * struct lpass_macro_restart - state of a macro across DSP restarts
++ * @nb: gets the QCOM_LPASS_* events
++ * @lock: protects @on, @down and the switch of @regmap to and from cache-only
++ * @dev: the macro's device
++ * @regmap: the macro's registers
++ * @mclk: clock the registers need
++ * @npl: second such clock, may be NULL
++ * @restored: called with @lock held once the registers are restored, may be NULL
++ * @on: the macro is runtime active, with its clocks on
++ * @down: the DSP is down, the registers must not be touched
++ */
++struct lpass_macro_restart {
++	struct notifier_block nb;
++	struct mutex lock;
++	struct device *dev;
++	struct regmap *regmap;
++	struct clk *mclk;
++	struct clk *npl;
++	void (*restored)(struct device *dev);
++	bool on;
++	bool down;
++};
++
++int devm_lpass_macro_restart_init(struct device *dev,
++				  struct lpass_macro_restart *r, int priority);
++int lpass_macro_regcache_sync(struct lpass_macro_restart *r);
++int lpass_macro_runtime_suspend(struct lpass_macro_restart *r);
++int lpass_macro_runtime_resume(struct lpass_macro_restart *r);
++
+ struct lpass_macro *lpass_macro_pds_init(struct device *dev);
+ void lpass_macro_pds_exit(struct lpass_macro *pds);
+ void lpass_macro_set_codec_version(enum lpass_codec_version version);
+diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+index ab8a1c2b0..dc04c5f14 100644
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -9,6 +9,7 @@
+ #include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/clk.h>
++#include <sound/qcom-lpass-restart.h>
+ #include <sound/soc.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+@@ -638,6 +639,7 @@ enum {
+ 
+ struct rx_macro {
+ 	struct device *dev;
++	struct lpass_macro_restart restart;
+ 	int comp_enabled[RX_MACRO_COMP_MAX];
+ 	/* Main path clock users count */
+ 	int main_clk_users[INTERP_MAX];
+@@ -2048,8 +2050,7 @@ static int rx_macro_mclk_enable(struct rx_macro *rx, bool mclk_enable)
+ 			regmap_update_bits(regmap, CDC_RX_CLK_RST_CTRL_FS_CNT_CONTROL,
+ 					   CDC_RX_FS_MCLK_CNT_EN_MASK,
+ 					   CDC_RX_FS_MCLK_CNT_ENABLE);
+-			regcache_mark_dirty(regmap);
+-			ret = regcache_sync(regmap);
++			ret = lpass_macro_regcache_sync(&rx->restart);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -3766,6 +3767,28 @@ static const struct snd_soc_component_driver rx_macro_component_drv = {
+ 	.num_dapm_routes = ARRAY_SIZE(rx_audio_map),
+ };
+ 
++static void rx_macro_reset_swr(struct rx_macro *rx)
++{
++	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
++			   CDC_RX_SWR_RESET_MASK,
++			   CDC_RX_SWR_RESET);
++
++	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
++			   CDC_RX_SWR_CLK_EN_MASK, 1);
++
++	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
++			   CDC_RX_SWR_RESET_MASK, 0);
++}
++
++static void rx_macro_restored(struct device *dev)
++{
++	struct rx_macro *rx = dev_get_drvdata(dev);
++
++	/* The SoundWire driver is told after the macros and starts from there */
++	if (rx->rx_mclk_users)
++		rx_macro_reset_swr(rx);
++}
++
+ static int rx_macro_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -3880,6 +3903,15 @@ static int rx_macro_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	rx->restart.regmap = rx->regmap;
++	rx->restart.mclk = rx->mclk;
++	rx->restart.npl = rx->npl;
++	rx->restart.restored = rx_macro_restored;
++	ret = devm_lpass_macro_restart_init(dev, &rx->restart,
++					    QCOM_LPASS_PRIO_MACRO);
++	if (ret)
++		return ret;
++
+ 	ret = devm_pm_clk_create(dev);
+ 	if (ret)
+ 		return ret;
+@@ -3898,16 +3930,7 @@ static int rx_macro_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	/* reset swr block  */
+-	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
+-			   CDC_RX_SWR_RESET_MASK,
+-			   CDC_RX_SWR_RESET);
+-
+-	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
+-			   CDC_RX_SWR_CLK_EN_MASK, 1);
+-
+-	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
+-			   CDC_RX_SWR_RESET_MASK, 0);
++	rx_macro_reset_swr(rx);
+ 
+ 	ret = devm_snd_soc_register_component(dev, &rx_macro_component_drv,
+ 					      rx_macro_dai,
+@@ -3959,43 +3982,15 @@ MODULE_DEVICE_TABLE(of, rx_macro_dt_match);
+ static int rx_macro_runtime_suspend(struct device *dev)
+ {
+ 	struct rx_macro *rx = dev_get_drvdata(dev);
+-	int ret;
+-
+-	regcache_cache_only(rx->regmap, true);
+-
+-	ret = pm_clk_suspend(dev);
+-	if (ret) {
+-		regcache_cache_only(rx->regmap, false);
+-		return ret;
+-	}
+-
+-	regcache_mark_dirty(rx->regmap);
+ 
+-	return 0;
++	return lpass_macro_runtime_suspend(&rx->restart);
+ }
+ 
+ static int rx_macro_runtime_resume(struct device *dev)
+ {
+ 	struct rx_macro *rx = dev_get_drvdata(dev);
+-	int ret;
+-
+-	ret = pm_clk_resume(dev);
+-	if (ret) {
+-		regcache_cache_only(rx->regmap, true);
+-		regcache_mark_dirty(rx->regmap);
+-		return ret;
+-	}
+ 
+-	regcache_cache_only(rx->regmap, false);
+-	ret = regcache_sync(rx->regmap);
+-	if (ret) {
+-		regcache_cache_only(rx->regmap, true);
+-		regcache_mark_dirty(rx->regmap);
+-		pm_clk_suspend(dev);
+-		return ret;
+-	}
+-
+-	return 0;
++	return lpass_macro_runtime_resume(&rx->restart);
+ }
+ 
+ static const struct dev_pm_ops rx_macro_pm_ops = {
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index def7dcc20..e433c9abf 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -9,6 +9,7 @@
+ #include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
++#include <sound/qcom-lpass-restart.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+ #include <sound/tlv.h>
+@@ -266,6 +267,7 @@ struct tx_macro_data {
+ 
+ struct tx_macro {
+ 	struct device *dev;
++	struct lpass_macro_restart restart;
+ 	const struct tx_macro_data *data;
+ 	struct snd_soc_component *component;
+ 	struct hpf_work tx_hpf_work[NUM_DECIMATORS];
+@@ -627,8 +629,7 @@ static int tx_macro_mclk_enable(struct tx_macro *tx,
+ 			regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_FS_CNT_CONTROL,
+ 					   CDC_TX_FS_CNT_EN_MASK,
+ 					   CDC_TX_FS_CNT_ENABLE);
+-			regcache_mark_dirty(regmap);
+-			ret = regcache_sync(regmap);
++			ret = lpass_macro_regcache_sync(&tx->restart);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -2244,6 +2245,30 @@ static const struct snd_soc_component_driver tx_macro_component_drv = {
+ 	.num_dapm_routes = ARRAY_SIZE(tx_audio_map),
+ };
+ 
++static void tx_macro_reset_swr(struct tx_macro *tx)
++{
++	if (tx->data->flags & LPASS_MACRO_FLAG_RESET_SWR)
++		regmap_update_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
++				   CDC_TX_SWR_RESET_MASK, CDC_TX_SWR_RESET_ENABLE);
++
++	regmap_update_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
++			   CDC_TX_SWR_CLK_EN_MASK,
++			   CDC_TX_SWR_CLK_ENABLE);
++
++	if (tx->data->flags & LPASS_MACRO_FLAG_RESET_SWR)
++		regmap_update_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
++				   CDC_TX_SWR_RESET_MASK, 0x0);
++}
++
++static void tx_macro_restored(struct device *dev)
++{
++	struct tx_macro *tx = dev_get_drvdata(dev);
++
++	/* The SoundWire driver is told after the macros and starts from there */
++	if (tx->tx_mclk_users)
++		tx_macro_reset_swr(tx);
++}
++
+ static int tx_macro_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -2328,6 +2353,15 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err;
+ 
++	tx->restart.regmap = tx->regmap;
++	tx->restart.mclk = tx->mclk;
++	tx->restart.npl = tx->npl;
++	tx->restart.restored = tx_macro_restored;
++	ret = devm_lpass_macro_restart_init(dev, &tx->restart,
++					    QCOM_LPASS_PRIO_MACRO);
++	if (ret)
++		goto err;
++
+ 	ret = devm_pm_clk_create(dev);
+ 	if (ret)
+ 		goto err;
+@@ -2347,18 +2381,7 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 		goto err;
+ 
+ 
+-	/* reset soundwire block */
+-	if (tx->data->flags & LPASS_MACRO_FLAG_RESET_SWR)
+-		regmap_update_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
+-				   CDC_TX_SWR_RESET_MASK, CDC_TX_SWR_RESET_ENABLE);
+-
+-	regmap_update_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
+-			   CDC_TX_SWR_CLK_EN_MASK,
+-			   CDC_TX_SWR_CLK_ENABLE);
+-
+-	if (tx->data->flags & LPASS_MACRO_FLAG_RESET_SWR)
+-		regmap_update_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
+-				   CDC_TX_SWR_RESET_MASK, 0x0);
++	tx_macro_reset_swr(tx);
+ 
+ 	ret = devm_snd_soc_register_component(dev, &tx_macro_component_drv,
+ 					      tx_macro_dai,
+@@ -2395,43 +2418,15 @@ static void tx_macro_remove(struct platform_device *pdev)
+ static int tx_macro_runtime_suspend(struct device *dev)
+ {
+ 	struct tx_macro *tx = dev_get_drvdata(dev);
+-	int ret;
+-
+-	regcache_cache_only(tx->regmap, true);
+-
+-	ret = pm_clk_suspend(dev);
+-	if (ret) {
+-		regcache_cache_only(tx->regmap, false);
+-		return ret;
+-	}
+ 
+-	regcache_mark_dirty(tx->regmap);
+-
+-	return 0;
++	return lpass_macro_runtime_suspend(&tx->restart);
+ }
+ 
+ static int tx_macro_runtime_resume(struct device *dev)
+ {
+ 	struct tx_macro *tx = dev_get_drvdata(dev);
+-	int ret;
+-
+-	ret = pm_clk_resume(dev);
+-	if (ret) {
+-		regcache_cache_only(tx->regmap, true);
+-		regcache_mark_dirty(tx->regmap);
+-		return ret;
+-	}
+-
+-	regcache_cache_only(tx->regmap, false);
+-	ret = regcache_sync(tx->regmap);
+-	if (ret) {
+-		regcache_cache_only(tx->regmap, true);
+-		regcache_mark_dirty(tx->regmap);
+-		pm_clk_suspend(dev);
+-		return ret;
+-	}
+ 
+-	return 0;
++	return lpass_macro_runtime_resume(&tx->restart);
+ }
+ 
+ static const struct dev_pm_ops tx_macro_pm_ops = {
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+index 887c51b6a..a9d586a0d 100644
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -14,6 +14,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
++#include <sound/qcom-lpass-restart.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+ #include <sound/tlv.h>
+@@ -205,6 +206,7 @@ enum {
+ 
+ struct va_macro {
+ 	struct device *dev;
++	struct lpass_macro_restart restart;
+ 	unsigned long active_ch_mask[VA_MACRO_MAX_DAIS];
+ 	unsigned long active_ch_cnt[VA_MACRO_MAX_DAIS];
+ 	u16 dmic_clk_div;
+@@ -510,12 +512,9 @@ static int va_clk_rsc_fs_gen_request(struct va_macro *va, bool enable)
+ 
+ static int va_macro_mclk_enable(struct va_macro *va, bool mclk_enable)
+ {
+-	struct regmap *regmap = va->regmap;
+-
+ 	if (mclk_enable) {
+ 		va_clk_rsc_fs_gen_request(va, true);
+-		regcache_mark_dirty(regmap);
+-		regcache_sync_region(regmap, 0x0, VA_MAX_OFFSET);
++		return lpass_macro_regcache_sync(&va->restart);
+ 	} else {
+ 		va_clk_rsc_fs_gen_request(va, false);
+ 	}
+@@ -1633,6 +1632,14 @@ static int va_macro_probe(struct platform_device *pdev)
+ 			goto err;
+ 	}
+ 
++	va->restart.regmap = va->regmap;
++	va->restart.mclk = va->mclk;
++	va->restart.npl = va->npl;
++	ret = devm_lpass_macro_restart_init(dev, &va->restart,
++					    QCOM_LPASS_PRIO_FSGEN);
++	if (ret)
++		goto err;
++
+ 	ret = devm_pm_clk_create(dev);
+ 	if (ret)
+ 		goto err;
+@@ -1731,48 +1738,15 @@ static void va_macro_remove(struct platform_device *pdev)
+ static int va_macro_runtime_suspend(struct device *dev)
+ {
+ 	struct va_macro *va = dev_get_drvdata(dev);
+-	int ret;
+-
+-	regcache_cache_only(va->regmap, true);
+-
+-	ret = pm_clk_suspend(dev);
+-	if (ret) {
+-		regcache_cache_only(va->regmap, false);
+-		return ret;
+-	}
+-
+-	regcache_mark_dirty(va->regmap);
+ 
+-	return 0;
++	return lpass_macro_runtime_suspend(&va->restart);
+ }
+ 
+ static int va_macro_runtime_resume(struct device *dev)
+ {
+ 	struct va_macro *va = dev_get_drvdata(dev);
+-	int ret, sret;
+-
+-	ret = pm_clk_resume(dev);
+-	if (ret) {
+-		regcache_cache_only(va->regmap, true);
+-		regcache_mark_dirty(va->regmap);
+-		return ret;
+-	}
+-
+-	regcache_cache_only(va->regmap, false);
+ 
+-	ret = regcache_sync(va->regmap);
+-	if (ret) {
+-		regcache_cache_only(va->regmap, true);
+-		regcache_mark_dirty(va->regmap);
+-		sret = pm_clk_suspend(dev);
+-		if (sret)
+-			dev_err(va->dev,
+-				"failed to suspend clocks after regcache sync failure: %d\n",
+-				sret);
+-		return ret;
+-	}
+-
+-	return 0;
++	return lpass_macro_runtime_resume(&va->restart);
+ }
+ 
+ 
+diff --git a/sound/soc/qcom/Kconfig b/sound/soc/qcom/Kconfig
+index 4ec50df06..d243130db 100644
+--- a/sound/soc/qcom/Kconfig
++++ b/sound/soc/qcom/Kconfig
+@@ -89,6 +89,7 @@ config SND_SOC_QDSP6_CORE
+ 
+ config SND_SOC_QDSP6_AFE
+ 	tristate
++	select SND_SOC_LPASS_MACRO_COMMON
+ 	select SND_SOC_QDSP6_COMMON
+ 
+ config SND_SOC_QDSP6_AFE_DAI
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 9017a1ff9..dbccf4b01 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -16,6 +16,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/delay.h>
+ #include <linux/soc/qcom/apr.h>
++#include <sound/qcom-lpass-restart.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dai.h>
+ #include <sound/pcm.h>
+@@ -2089,6 +2090,13 @@ static void q6afe_clkctl_detach(struct q6afe *afe)
+ 	if (!afe->clkctl)
+ 		return;
+ 
++	/*
++	 * Keep the LPASS blocks from touching their registers before their
++	 * clocks go. This is also before the sound card is torn down (with
++	 * the DAIs, after this) and before the remoteproc driver resets the DSP.
++	 */
++	qcom_lpass_restart_notify(QCOM_LPASS_DOWN);
++
+ 	/* Fail new clock requests first, then mark what the DSP dropped */
+ 	scoped_guard(mutex, &q6afe_clkctl_lock)
+ 		afe->clkctl->afe = NULL;
+@@ -2120,8 +2128,13 @@ static int q6afe_probe(struct apr_device *adev)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (afe->clkctl)
+-		q6dsp_clock_dsp_up(&afe->clkctl->pdev->dev);
++	if (afe->clkctl) {
++		/* Without its clocks the LPASS must stay untouched: no audio then */
++		if (q6dsp_clock_dsp_up(&afe->clkctl->pdev->dev))
++			dev_err(dev, "No LPASS clocks, SoundWire audio stays off\n");
++		else
++			qcom_lpass_restart_notify(QCOM_LPASS_UP);
++	}
+ 
+ 	/* The clock controller's node is marked populated, so this skips it */
+ 	ret = devm_of_platform_populate(dev);
+diff --git a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+index 646b11df4..7010bb64b 100644
+--- a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
++++ b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+@@ -253,17 +253,19 @@ EXPORT_SYMBOL_GPL(q6dsp_clock_dsp_down);
+  *
+  * Request again, at their current rate, the clocks that were still prepared
+  * when the DSP stopped.
++ *
++ * Return: 0 if all of them are on again, or the first error.
+  */
+-void q6dsp_clock_dsp_up(struct device *dev)
++int q6dsp_clock_dsp_up(struct device *dev)
+ {
+ 	struct q6dsp_cc *cc;
+-	int i, ret;
++	int i, ret, err = 0;
+ 
+ 	guard(device)(dev);
+ 
+ 	cc = dev_get_drvdata(dev);
+ 	if (!cc)
+-		return;
++		return 0;
+ 
+ 	guard(mutex)(&cc->lock);
+ 
+@@ -277,10 +279,13 @@ void q6dsp_clock_dsp_up(struct device *dev)
+ 		if (ret) {
+ 			dev_err(dev, "Failed to restore %s: %d\n",
+ 				clk_hw_get_name(&clk->hw), ret);
++			err = err ?: ret;
+ 			continue;
+ 		}
+ 
+ 		clk->lost = false;
+ 	}
++
++	return err;
+ }
+ EXPORT_SYMBOL_GPL(q6dsp_clock_dsp_up);
+diff --git a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.h b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.h
+index e4655a0b7..353da2547 100644
+--- a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.h
++++ b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.h
+@@ -27,6 +27,6 @@ struct q6dsp_clk_desc {
+ 
+ int q6dsp_clock_dev_probe(struct platform_device *pdev);
+ void q6dsp_clock_dsp_down(struct device *dev);
+-void q6dsp_clock_dsp_up(struct device *dev);
++int q6dsp_clock_dsp_up(struct device *dev);
+ 
+ #endif  /* __Q6DSP_AUDIO_CLOCKS_H__ */
+-- 
+2.53.0
+

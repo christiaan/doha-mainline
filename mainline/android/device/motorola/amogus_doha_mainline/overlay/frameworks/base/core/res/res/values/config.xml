@@ -62,4 +62,17 @@
          pushes this value, so both must agree. This does not turn on
          mobile data. -->
     <integer name="config_default_cellular_usage_setting">2</integer>
+
+    <!-- The notch and the status bar around it, as in the LineageOS build's
+         dohaFrameworksOverlay, which the mainline product does not have.
+         Without these the time and the icons sit in the rounded corners. -->
+    <string name="config_mainBuiltInDisplayCutout" translatable="false">M -85,0 L -84,72.5 L 85,72.5 L 85,0 Z</string>
+    <dimen name="status_bar_height">80.0px</dimen>
+    <dimen name="status_bar_height_portrait">80.0px</dimen>
+
+    <!-- Emergency calls are blocked in these images (the radio service's
+         emergency call guard, #295), so don't show "Emergency calls only":
+         show "No service". Delete this line (or set false) once emergency
+         calls work. -->
+    <bool name="config_dohaNoEmergencyCallsOnlyText">true</bool>
 </resources>

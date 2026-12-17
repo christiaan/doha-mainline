@@ -4,7 +4,10 @@
 # docs/mainline/INTERCONNECT.md (boot 3), docs/mainline/BOOT4.md (boot 4),
 # docs/mainline/BOOT5.md (boot 5).
 #
-# Usage: mainline/build.sh [config|kernel|panels|initramfs|bootimg|all]
+# Usage: mainline/build.sh [config|kernel|camera|panels|initramfs|bootimg|all]
+#
+# camera rebuilds only the camera modules, for an image whose kernel came
+# from this KOUT: "kernel" would link a new kernel that they no longer match.
 #
 # NAME picks the image: $OUTDIR/$NAME.img, with its intermediate files in
 # $OUTDIR/$NAME/. The default is boot-mainline-7: boot 6 (boot 5 plus the
@@ -114,6 +117,28 @@ do_kernel() {
 	if grep -qx 'CONFIG_CHARGER_QCOM_PMI632=m' "$KOUT/.config"; then
 		run module "${MAKE[@]}" drivers/power/supply/qcom_pmi632_charger.ko
 	fi
+	if grep -qx 'CONFIG_QCOM_MOTOROLA_DOHA_CAMERA=m' "$KOUT/.config"; then
+		do_camera
+	fi
+}
+
+# The camera (#239) is modules only, pushed to the phone by hand and
+# loaded by mainline/camera/camera-phone.sh; no image has them. The kernel's
+# build ID goes with them, so that camera-host.sh can tell whether they fit:
+# the release string is the same for every build.
+do_camera() {
+	local m mods out=$KOUT/doha-camera-modules
+	mapfile -t mods < <(grep -v '^#' "$HERE/camera/modules.txt")
+	run camera-modules "${MAKE[@]}" "${mods[@]}"
+	grep -n -i 'warning' "$LOGDIR/camera-modules.log" || echo "no camera module warnings"
+	rm -rf "$out"
+	mkdir -p "$out"
+	for m in "${mods[@]}"; do
+		"$CLANG/bin/llvm-strip" --strip-debug -o "$out/${m##*/}" "$KOUT/$m"
+	done
+	"$CLANG/bin/llvm-readelf" -n "$KOUT/vmlinux" | sed -n 's/.*Build ID: //p' > "$out/kernel-build-id"
+	[ -s "$out/kernel-build-id" ] || { echo "FAILED: no build ID in $KOUT/vmlinux"; exit 1; }
+	echo "camera modules in $out"
 }
 
 # W=1 compile test of our own C files (panels, SM6125 interconnect,
@@ -230,6 +255,7 @@ mkimg() { # dir, cmdline, output
 case ${1:-all} in
 config) do_config ;;
 kernel) do_kernel ;;
+camera) do_camera ;;
 panels) do_panels ;;
 headers) run headers "${MAKE[@]}" headers ;;
 initramfs) do_initramfs ;;

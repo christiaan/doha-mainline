@@ -200,7 +200,7 @@ SurfaceFlinger (HWC3 AIDL client)
 | **Wi-Fi** | `android.hardware.wifi` AIDL (`hardware/interfaces/wifi`) with the generic wifi legacy HAL on **ath10k snoc** (WCN3990) + wpa_supplicant/hostapd from AOSP, via `nl80211` | ath10k_snoc node, `board-2.bin`, `wlan_msa_mem`; **needs modem remoteproc running** (STATUS) | medium once the modem boots | The `wifi.vendor.*` Qualcomm vendor HAL is dropped; ath10k's `cfg80211` is stock. Firmware `wlanmdsp`-style files come from the vendor partition |
 | **Bluetooth** | `android.hardware.bluetooth` AIDL default HAL using the HCI user channel (`/dev/hci0`) with the kernel `hci_qca` + serdev | serdev UART node with 4 supplies (done, `BLUETOOTH.md`) | low | WCN3950 firmware `cmnv12.bin`, `cmbtfw12.tlv` in `/vendor/firmware/qca`; the BD address has to be set from `ro.boot.btmacaddr` before use (unconfigured controller). The Qualcomm `btproperty`/`bt_adv` userspace is not needed |
 | **Power / thermal** | `PRODUCT_USES_PIXEL_POWER_HAL` is already used; keep it (it writes cpufreq/sysfs hints, not Qualcomm-specific; paths must be re-pointed). Thermal: `android.hardware.thermal` AIDL default HAL with `thermal_info_config` mapping mainline `thermal_zone*` | tsens + thermal zones (STATUS: ours, 15 zones read on hardware), cpufreq (STATUS: ours, scales; #232) | low-medium | Power HAL `power.stats` can start empty |
-| **Health / battery** | **Default health AIDL** (`android.hardware.health-service.example` style) reading `/sys/class/power_supply` | A `power_supply` for the battery. STATUS: the PMI632 charger driver exists (#153, patch 0055, voltage-based capacity), but there is **no QG (fuel gauge) driver**, so the health HAL gets only a voltage-estimated capacity | medium (blocked by kernel) | aospm used exactly this over the SMB2 driver. For early milestones set `ro.charger.disable_init_blank`, report a static battery via a `dummy` power_supply (kernel `test_power`), then replace |
+| **Health / battery** | **Default health AIDL** (`android.hardware.health-service.example` style) reading `/sys/class/power_supply` | A `power_supply` for the battery. The PMI632 driver (#153) is built into the Android kernel since #302, report only, with a capacity estimated from the voltage. **No QG (fuel gauge) driver**, so no current, charge counter or cycle count (`PMI632-CHARGER.md`) | medium (level: built, not run yet; charging: open) | aospm used exactly this over the SMB2 driver. For early milestones set `ro.charger.disable_init_blank`, report a static battery via a `dummy` power_supply (kernel `test_power`), then replace |
 | **Camera** | None (as the task says). Provide only `android.hardware.camera.provider` absent; remove camera features from the manifest and `PRODUCT_COPY_FILES` feature XML | none | trivial | Apps that need a camera will see none. STATUS puts CAMSS far away |
 | **Codecs** | Software `c2.android.*` only at first. Later Codec2 V4L2 (`android.hardware.media.c2` with `libcodec2_v4l2`, in `external/v4l2_codec2` if present, **guess**) on the **Venus** driver | Venus on SM6125: **missing** (STATUS) | low now, high later | Not needed for first usable phone; video playback runs in software |
 | **Vibrator** | AIDL vibrator HAL using forcefeedback input (like aospm's `vibrator-ff`) | AW8695 driver (STATUS: missing; `aw86927` is a different chip) | medium | Or `qcom,qpnp-vibrator-ldo` on PMI632 if the on-board LRA path is used instead |
@@ -214,6 +214,8 @@ SurfaceFlinger (HWC3 AIDL client)
 ### Modem, RIL, IMS
 
 **Status (#222):** the clean-room radio service (qcom-open-daemons `radio-hal-open`, pinned in `mainline/userspace/pins.txt`) runs in the product and the modem goes online (SMEM item 134, kernel patch 0072; `MODEM.md`, "Bringing the modem online (#222)"). Tested without SIM: emergency-only service state. **SIM session 2026-12-16 (image p1216d):** SIM, registration, outgoing and incoming call, SMS send and the hearing side of call audio work; the far side did not hear us (microphone bias missing, fixed since, not retested); answering, rejecting, receiving SMS, data (#229) and SIM re-insert are untested. Details: `MODEM.md`, "SIM session of 2026-12-16".
+
+**No "Emergency calls only" text while emergency calls are blocked (#295).** The radio service's emergency call guard refuses emergency calls, so Android must not offer them. Overlay `config_dohaNoEmergencyCallsOnlyText=true` (`mainline/android/device/motorola/amogus_doha_mainline/overlay/.../config.xml`) makes the carrier text say "No service" (the `lockscreen_carrier_default` string, so it is translated) instead of `emergency_calls_only`, in the status bar, lock screen and quick settings. Patches: `patches/frameworks/opt/telephony/0001` (ServiceStateTracker and CarrierDisplayNameResolver, which build the carrier name) and `patches/frameworks/base/0002` (the config bool, and SystemUI's `CarrierTextManager`, which also appends the string itself). Only the text changes: service state (`STATE_EMERGENCY_ONLY`), the emergency dialer button, number lists and call logic are untouched. Settings' "Service state" already says "Out of service". Not covered: the Phone app's hidden RadioInfo screens (`radioInfo_service_emergency`). **Switch off** when emergency calls work: remove the bool from the overlay (the patches then change nothing). Needs a build (patches are applied by `build.sh sync`); untested on the phone.
 
 - **Mainline path.** Remoteproc `qcom_q6v5_pas` boots MPSS from firmware in the
   vendor partition; `qrtr` and glink/smd connect it to Linux; IPA needs its
@@ -390,7 +392,7 @@ days, M ~ 1 week, L several weeks, XL months. Risk is for the step itself.
 | M3 | **SurfaceFlinger on drm_hwcomposer** | MDSS/DPU/DSI + panel driver, hwc3 drm service, minigbm, software GLES; boot animation on the panel | Display (STATUS step 2), both panel drivers | L | **high** (DPU property handling, vsync/present fences, UBWC off) |
 | M4 | Input: touch + buttons (**reached**, #176, section 15: owner tapped, swiped, pressed the keys on 2026-12-05) | FocalTech then Himax SPI drivers, gpio keys, pwrkey; enforce SELinux begins | Touch drivers (STATUS step 3; hand-off item 1) | M | medium |
 | M5 | GPU: Mesa freedreno GLES (**reached**, #180, section 16: SurfaceFlinger and HWUI on the A610) | Mesa meson build for Android, prebuilts, `ro.hardware.egl=mesa`; Vulkan optional | GPU node, SMMU, ZAP firmware, interconnect (STATUS step 4; hand-off items 2-3) | L | **high** (A610 gen1 untested in this tree; ZAP; interconnect) |
-| M6 | Charging and battery | Health HAL on a real battery | PMI632 charger driver exists (#153, patch 0055); QG fuel gauge driver missing (STATUS step 7; item 4) | L-XL (kernel) | high |
+| M6 | Charging and battery | Health HAL on a real battery | PMI632 driver reports the battery since #302 (not run yet); charging from Android is off and untested; QG fuel gauge driver missing (STATUS step 7; item 4) | L-XL (kernel) | high |
 | M7 | Connectivity: Bluetooth, Wi-Fi | hci_qca BT, ath10k Wi-Fi, wpa_supplicant, `rmtfs`/`tqftpserv`/`qrtr-ns`, modem firmware | Modem remoteproc, smp2p/glink (STATUS step 5; item 2) | L | high (Wi-Fi depends on modem boot) |
 | M8 | Audio (M8a **reached**, #189, section 20: framework playback to the speaker amp, framework capture path; mics, earpiece, headset in M8b) | AIDL audio HAL with tinyalsa, speaker, headset, then mic | ADSP + q6 + cs48l32/cs35l41 machine driver (STATUS step 6) | XL | **very high** (no machine driver; Motorola DSP firmware) |
 | M9 | Mobile data and SMS | Clean-room RIL (QMI NAS/WDS/UIM/WMS) from `~/qcom-open-daemons`, IPA/rmnet, `radio` AIDL | IPA, modem (M7) | XL | very high |
@@ -418,7 +420,9 @@ Ordering notes:
    audio path in mainline.
 4. **A610 graphics**: gen1 Mesa entry marked untested, ZAP firmware, missing
    interconnect, no Soong Mesa recipe (out-of-tree build to maintain).
-5. **Battery**: no SMB5/QG driver; no health data, charging behaviour unknown.
+5. **Battery**: level from the voltage only (#302), no QG driver. Mainline
+   doesn't charge, also with the cable in: the battery only goes down
+   (`PMI632-CHARGER.md`, "State after #302").
 6. **Hardware variants** (CLAUDE.md: the ROM must work for every G8 Plus): two
    touch panels, two fingerprint sensors, SIM variants; each milestone needs a
    statement about what was tested on which variant.
@@ -833,7 +837,7 @@ and the clock reads 1970 at boot. No PMIC/SDAM writes (owner decision);
 `post-fs-data` (DE storage, before unlock) and sets the clock to
 RTC + offset; the `doha_rtc` service saves every 30 s when the offset
 moved by more than 2 s (NITZ, NTP, user), and `on shutdown` saves once.
-Guards: nothing earlier than `ro.build.date.utc` is saved or restored; if
+Guards: nothing earlier than `ro.vendor.build.date.utc` is saved or restored; if
 the RTC count went backwards (PMIC lost power) the saved wall time is
 used instead of the offset. Mainline product only. Untested on hardware
 until the r201b run (needs a plain `fastboot boot`, which keeps /data).
@@ -937,7 +941,8 @@ suspends; `m2-172e` stayed on USB for the whole watch. Remove it once USB
 (and the rest) survive suspend (M11). Note also: thermal zones (tsens) and cpufreq exist in the kernel (patches
 0006-0009, read on hardware since boot 6), but there is no Android thermal
 HAL, no CPU idle states and no throttling tuned yet (#232), and the
-PMI632 charger driver is built, but charging is off by default (charge_control hands-off, #153, `PMI632-CHARGER.md`), so
+PMI632 driver only reports the battery (#302): mainline doesn't charge, also
+not with the cable in (`PMI632-CHARGER.md`, "State after #302"), so
 keep runs to the bring-up timer and charge in LineageOS between them.
 
 #### WIP (#195, 2026-12-13): first debug run, phone lost
@@ -1848,8 +1853,9 @@ may be a dwc3 bug: separate kernel ticket.
 
 ## 24. SELinux policy for enforcing (#231)
 
-The image still boots permissive (`androidboot.selinux=permissive`). The
-policy in `sepolicy/vendor` and `sepolicy/system_ext/private` was written
+The image boots permissive by default (`androidboot.selinux=permissive`);
+`SELINUX=enforcing` builds one that enforces, see "Building an enforcing
+image" below. The policy in `sepolicy/vendor` and `sepolicy/system_ext/private` was written
 from the denials of image p1217a and checked without the phone: it
 compiles with the tree's tools, passes the platform's neverallows (user
 variant) and `sepolicy_tests`, and allows the recorded denials except
@@ -1895,11 +1901,104 @@ Order of tests: (1) boot this build permissive with the timer, check
 `ps -AZ` (nothing of ours in `u:r:init:s0`), `ls -Z` and the avc lines;
 (2) `setenforce 1` at runtime, timer running, and use everything (undo:
 `setenforce 0` from root adb, or the timer); restart HALs one at a time;
-(3) only then `fastboot boot` an image without the permissive flag. (2)
+(3) only then `fastboot boot` an image built with `SELINUX=enforcing`. (2)
 doesn't cover what happens early in boot: labels of userdata, misc and
 metadata, the boot HAL, KeyMint, the allocator, SurfaceFlinger.
 
-### Test-only helpers (branch helpers-231, not yet in an image)
+### Building an enforcing image
+
+`SELINUX=enforcing mainline/android/build.sh sync`, then `build` with the
+same variables. `sync` writes the mode to `kernel.mk`, `BoardConfig.mk` puts it
+on the kernel command line, and the output name gets `-enforcing`. `build`
+refuses a tree that was synced in the other mode, and `container-build.sh`
+checks the command line in `boot.img`.
+
+An enforcing boot that hangs has one automatic way back: the bring-up timer.
+The hardware watchdog doesn't help, since `watchdogd` goes on feeding it while
+Android is stuck. (A crash of init or a kernel panic does reset the phone by
+itself.) So `SELINUX=enforcing` stops unless `ADB_KEY` is given and
+`CMDLINE_EXTRA` has both `androidboot.doha.timeout=<s>` and
+`androidboot.slot_suffix=_b` (elsewhere than on slot B `doha_return.sh`
+refuses to wipe). `SELINUX_NO_RETURN=1` skips this, for a release: **such an
+image can hang until someone holds the power key; never boot it
+unattended.**
+
+Why the timer works while enforcing:
+
+- It runs in `su`. We build the `userdebug` variant, whose policy has `su` as a
+  permissive domain (with `ro.debuggable=0`, which is something else).
+  `container-build.sh` reads the built policy: a keyed build must have a
+  permissive `su`, and no domain but `su` and Lineage's `backuptool` may be
+  permissive in any build. A `user` build has neither.
+- init itself is not permissive. The policy lets it start `su` services
+  and lets the vendor rc files read `ro.boot.doha.timeout` and
+  `debug.doha.*`, or init would drop those triggers. On p1219c, enforcing,
+  the timer ran and waited for its alarm.
+- The wipe and the reboot ran while enforcing on p1221a. Both go out
+  from `su`; the reboot is then init's work. If the phone is still up 180 s
+  after the deadline, `doha_timeout.sh` now resets it through
+  `/proc/sysrq-trigger`, without init.
+
+What is left: init not getting as far as `early-init`, without crashing.
+Then there is no timer and no watchdog either.
+
+### Phone runs of p1221a, enforcing (2026-12-17)
+
+Test unit (FocalTech), runs `p1221a-t600`, `p1221a-full` and `p1221a-full2`
+in `~/doha/mainline/logs/`.
+
+- **The way back works while enforcing.** Left alone, the timer wiped
+  userdata and rebooted to LineageOS through `doha_return.sh` (600 s and
+  1800 s). The sysrq fallback was never needed, so it is untested.
+- The first boot formatted `/data`; adb after 79 s. No crashes.
+- Passed: MTP, PTP and NCM and back, Wi-Fi scan, Bluetooth off and on, a
+  tone, vibration, sensors, the GNSS HAL starting, brightness, screen off
+  and on, `test-boot.sh restart` with `/data` kept.
+- One denial of ours: `doha_usb_bind` `write` on the gadget directory, once
+  per MTP or PTP switch. The bind worked: the shell opens `UDC` with
+  O_CREAT, and the kernel falls back to a plain open. Now a `dontaudit`,
+  built after p1221a.
+- Switch modes with `svc usb setFunctions`. Setting `vendor.usb.config` by
+  hand fails, and `none` stops adbd.
+- Not tested: suspend, SIM, calls, mobile data, a GNSS fix, OTA, camera (the
+  image has no camera device), and other hardware variants.
+
+### Desk audit (2026-12-17, branch enforcing-231)
+
+Our services, scripts and HALs, and the HALs we patch, were compared with the
+compiled policy by reading their source: files, devices, properties, sockets,
+capabilities and the user they run as. For AOSP's unpatched HALs the evidence
+is the recorded denials, replayed against the policy. Nothing ran on the
+phone.
+
+- **`doha_usb_bind` would have failed while enforcing, but not for the
+  reasons expected.** It may read `sys.usb.config` and run `/vendor/bin/sh`
+  (the platform allows both to every vendor domain). But it ran as root with
+  only group root, and the gadget's directories are 0770 shell, the ffs mounts
+  0770 mtp. Root passes those modes only with CAP_DAC_OVERRIDE, which its
+  domain doesn't have: no MTP, PTP or USB network (NCM). It now has the
+  groups `shell` and `mtp`, so the capability isn't needed.
+- `doha_rtc.sh` could read `ro.build.date.utc` as well; it now uses
+  `ro.vendor.build.date.utc`.
+- The USB gadget HAL looks for a power supply after each mode switch:
+  allowed, it finds nothing.
+- The radio HAL has what mobile data needs (the rtnetlink socket, its
+  message types, NET_ADMIN), and the audio HAL what calls need.
+- All denials in the logs of p1218a to p1220c that aren't from `shell` are now
+  allowed or silenced on purpose. Older logs leave only labels that have
+  changed since.
+- `dontaudit` rules that cover our domains hide nothing they need, so a clean
+  permissive run is good evidence for the paths it took.
+
+The policy passes the neverallows for `user` and `userdebug` and the
+`sepolicy_tests`; `host_init_verifier` accepts both rc files.
+
+Not covered by any run in the domains of today: the USB modes other than
+adb, setting the clock from a saved offset (p1220b only saved one), and,
+while enforcing, the first boot that formats `/data`, suspend, SIM, calls,
+mobile data, GNSS and an OTA update.
+
+### Test-only helpers
 
 Some helpers exist only to run tests on the phone. They are in a test
 package that only keyed builds (`ADB_KEY` given to `build.sh`, the output
@@ -1949,8 +2048,8 @@ Both scripts start with `#!/vendor/bin/sh` and the services have no
 `seclabel`: init puts them in their domain because of the script's file
 label (`file_contexts`). `host_init_verifier` accepts both rc files.
 
-The bring-up timer's chain in a keyed build (checked on paper; the phone
-test is still to do): `androidboot.doha.timeout=N` on the command line,
+The bring-up timer's chain in a keyed build (it armed on p1220b, permissive;
+`debug.doha.return` wiped and returned there too): `androidboot.doha.timeout=N` on the command line,
 which the kernel exports as `ro.boot.doha.timeout`; `/vendor` is mounted in
 first stage, so init has read `doha-test.rc` before `early-init`; `on
 early-init && property:ro.boot.doha.timeout=*` starts service `doha_timeout`
@@ -1958,8 +2057,153 @@ early-init && property:ro.boot.doha.timeout=*` starts service `doha_timeout`
 `/sys/class/rtc/rtc0/wakealarm`, waits on `/dev/rtc0`, and at the deadline
 runs `/vendor/bin/doha_return.sh doha-timeout`, which refuses on slot A,
 zeroes the first 64 MiB of userdata and sets `sys.powerctl`
-`reboot,doha-timeout`. An unkeyed build has none of these files, so the
+`reboot,doha-timeout`. If that doesn't take the phone down in 180 s, the timer
+resets it with sysrq. An unkeyed build has none of these files, so the
 command-line property does nothing there.
+
+## 25. Battery level (#302)
+
+The health HAL (`android.hardware.health-service.example`) needs no setup: it
+takes the first supply of type Battery, `pmi632-battery`. What it reports,
+what the driver may and may not write, and how to switch charging on:
+`PMI632-CHARGER.md`, "State after #302". Built 2026-12-17, not run yet.
+
+- SELinux: `genfs_contexts` labels the charger's `power_supply` folder
+  `sysfs_batteryinfo` and the wakeup sources of both supplies `sysfs_wakeup`.
+- The HAL wakes the phone every 10 minutes on battery and every minute with a
+  cable in, which it didn't do without a battery. Compare drain runs (#232)
+  only with runs that have the driver too.
+- Expected in Settings and `dumpsys battery`: plugged in, status "not
+  charging" (4), a level that drops under load, no current.
+- TEMPORARY: keyed test builds don't shut down at 0 %
+  (`overlay-temp-302-no-battery-shutdown`). `container-build.sh` fails a build
+  without `ADB_KEY` that has it.
+
+## 26. Mobile data: the switch in Settings (#229)
+
+Mobile data works (p1221a, 2026-12-17, IPv4 on LTE), but until now only after
+setting a property of the radio service by hand at every boot, because data
+costs money on some SIMs. Now the switch in Settings decides, and a freshly
+wiped image uses no mobile data until someone turns it on. Written at the
+desk; **not run on the phone yet**.
+
+Android's side (paths under `frameworks/opt/telephony/.../telephony/`):
+
+| What | Where | Our image |
+|---|---|---|
+| The switch, when never touched | `data/DataSettingsManager.java` `isUserDataEnabled`, and `DatabaseHelper.java` at the first boot: `ro.com.android.mobiledata` (unset: on) | `false` (vendor/lineage, repeated in `device.mk`) |
+| Before setup is finished (`device_provisioned=0`) | `isProvisioningDataEnabled`: `device_provisioning_mobile_data`, else `ro.com.android.prov_mobiledata` (unset: off); the switch is ignored | `false` in `device.mk`. LineageOS' setup wizard doesn't touch data |
+| A new SIM | `GlobalSettingsHelper.java`: one slot means **one switch for all SIMs**, so a new SIM inherits "on" | the radio service refuses it |
+| With the switch off | `data/DataNetworkController.java` `evaluateNetworkRequest` still allows emergency APNs, SUPL in an emergency call, restricted requests, types the carrier doesn't meter (IMS, XCAP, CBS, FOTA, ...), and MMS with "MMS messages" on | the radio service refuses all of them |
+
+`container-build.sh` checks both properties in the built image. Mobile data
+on the 4.14 builds after a wipe came from data before setup being on there
+(`DSMGR` logs `getDataEnabled during provisioning retVal=true`); the mainline
+logs show the property as `false`.
+
+The radio service (qcom-open-daemons `daemons/radio-hal`, README "Mobile
+data") makes a data call only if all of these hold:
+
+1. `persist.vendor.radio.open.data` is `1` (`device.mk`). To force data off,
+   also across reboots: `adb root`, then
+   `setprop persist.vendor.radio.open.data 0`. Unset or unreadable is off.
+   The old `vendor.radio.open.data` does nothing any more.
+2. Android reported the switch as on (`setUserDataEnabled`).
+3. It was turned on with this SIM in (a short hash of the ICCID in
+   `persist.vendor.radio.open.data_sim`). For a new SIM the service must see
+   the switch **on, off and on**, all with that SIM in. If it shows on, turn it
+   off and on. If it was off, also after a wipe, turning it on isn't enough:
+   turn it off and on once more. If it was already on when setup ended, that
+   on may have been reported too early to count: then it takes off, on, off,
+   on. A SIM allowed before needs nothing. Only
+   what Android reports after setup is finished counts
+   (`vendor.radio.open.setup_finished`, which `radio-hal-open.rc` copies from
+   system_server's `persist.sys.device_provisioned`: a platform neverallow
+   keeps vendor services from reading that one).
+
+   Why not off then on: Android reports that without anyone touching the switch
+   (next table), and the report doesn't say who changed it. Refusing too often
+   costs a tap, allowing too often costs money on some SIMs.
+
+   **Before sharing a bug report, remove the value of
+   `persist.vendor.radio.open.data_sim`** (it is in the `getprop` output). The
+   hash isn't a secret: ICCIDs have few unknown digits once the issuer is known,
+   so trying them all leaves a short list, and equal values show the same SIM.
+
+| Android reports the switch (`setUserDataEnabled`) | What it sends, one slot | Counts as a choice |
+|---|---|---|
+| Boot, phone process start: `onInitialize`, `onDataServiceBound`, then SIM_LOADED | the setting each time (before setup is finished: the provisioning value, off) | no |
+| SIM insert or swap, modem or radio service restart: SIM_LOADED | the setting, once | no |
+| Setup finished (`EVENT_PROVISIONED_CHANGED`) | off before, then the setting: **off, on** if an earlier SIM left it on | no |
+| `svc data enable` before setup is finished | on (the new setting), off at the next report (the provisioning value, e.g. at SIM_LOADED), on when setup ends: **on, off, on** | no: what comes before the end of setup is ignored |
+| More than one slot: one setting per SIM | the default or the old SIM's value until the subscription is known, then the new one: can be **off, on** | no |
+| Someone changes the switch (`setUserDataEnabled`) | the new value, once | at on, off, on |
+
+   The service forgets what it saw when the SIM is removed, replaced,
+   unreadable or loaded again, at a modem restart, and when the phone process or
+   the service itself restarts. It can't tell a person from `svc data`, an app
+   that may set the switch, or from `device_provisioned` and
+   `device_provisioning_mobile_data` being changed back and forth over adb
+   after setup was finished once. An earlier version of this section said that
+   Android never makes on, off, on by itself; before setup is finished it does
+   (table).
+
+   SELinux lets the service write only `data_sim`; the gate `data` it can read.
+4. The modem confirmed that it reports card events, and the card status was
+   read after that. If not (refused, timeout, smaller mask), data stays off and
+   the service asks again after 1, 2, 4, 8, 16 and then every 30 s, ten times,
+   and then every 10 minutes. A card status indication then starts the quick
+   retries again.
+
+The service reads the ICCID at every card status and again at the start of
+each data call; while a read is under way no network is started. If the
+ICCID can't be read, data goes off (also a call that is up) and the read is
+repeated at the same intervals, ten times, then at the next card status and once
+at each data call request that lacks only the ICCID. An allowed SIM comes back by itself. These waits don't wake the phone.
+
+It logs `setupDataCall refused: <reason>` (tag `radio-hal-open`) and answers
+with a failure Android retries, so the APN isn't marked as permanently failed
+any more.
+
+Consequences: no MMS while the switch is off, even if Settings allows it, and
+IMS (VoLTE) would need an exception. Still possible with the switch off: the
+modem's own LTE attach and signalling, which carry none of Android's
+traffic. The switch can be turned on without Settings by the quick settings
+tile, `svc data enable`, a LineageOS profile with a mobile data action, or
+enterprise enrolment. Roaming is on by default once the switch is on
+(`ro.com.android.dataroaming=true`).
+
+Phone checks, first without a SIM, on wiped userdata and before any
+`svc data` or `settings put`:
+
+1. `getprop` (as root) shows `ro.com.android.mobiledata` and
+   `ro.com.android.prov_mobiledata` `false`, `persist.vendor.radio.open.data`
+   `1`, `persist.vendor.radio.open.data_sim` empty.
+2. `settings get global mobile_data` is 0, `device_provisioning_mobile_data`
+   null, also after finishing the setup wizard.
+3. Labels: `getprop -Z persist.vendor.radio.open.data` and
+   `vendor.radio.open.setup_finished` are `vendor_radio_open_prop`,
+   `..._sim` is `vendor_radio_open_sim_prop`. `setup_finished` is empty before
+   setup is finished, `1` after it and after each later boot.
+4. Radio log: `SET_USER_DATA_ENABLED enabled=false` without an error;
+   `radio-hal-open`: `mobile data switch: off`. No denial for
+   `hal_radio_open`, and no `UIM Register Events:` warning.
+5. `svc data enable`, `disable`, `enable`: the log shows the switch on, off and
+   on, and never `mobile data switched on for this SIM`; `data_sim` stays empty
+   without a SIM. `svc data disable` again.
+
+Then with a SIM on which data is allowed, switch still off, setup finished,
+Wi-Fi off: for five minutes no `rmnet_data*` in `ip addr` and no
+`ni{MOBILE ... CONNECTED` in `dumpsys connectivity`. Switch on: address and
+ping within seconds (a new SIM: on, off, on, with setup finished:
+`setup_finished` is `1`), `data_sim` is 8 hex digits. Switch off: gone within 5 s.
+On, reboot: data comes back by itself. `setprop persist.vendor.radio.open.data
+0`: gone within 5 s, log says why, APN not "permanently failed"; `1`: back
+within about 15 s without touching the switch. Restart the radio service
+with data on: data comes back. Another SIM can be simulated with this one:
+switch on, `setprop persist.vendor.radio.open.data_sim 00000000`, restart the
+radio service: no data, the log asks to turn the switch off and on, and doing
+that (twice, if Android hasn't reported it on since) brings data back.
 
 ## Sources
 

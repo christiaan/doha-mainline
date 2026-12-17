@@ -1,0 +1,100 @@
+From eb18b74a0d82003968ea90fc0b7394f95a69f502 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 15:14:25 +0000
+Subject: [PATCH 150/151] ASoC: qdsp6: q6voice: don't wait for replies from a
+ DSP that is gone
+
+Ending a call after an ADSP crash sends several commands to three services,
+and each waited 300 ms for a reply that can't come. Wait on the service's
+queue in the packet router like the other q6 drivers, so that the wait ends
+with -ENODEV when the DSP goes down.
+
+Read the result under the session's lock after the wait: with a shared queue
+the waiter can be woken while the callback is still storing it. A reply that
+arrives just at the timeout now counts.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/qdsp6/q6voice-common.c | 28 +++++++++++++++++----------
+ sound/soc/qcom/qdsp6/q6voice-common.h |  2 --
+ 2 files changed, 18 insertions(+), 12 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6voice-common.c b/sound/soc/qcom/qdsp6/q6voice-common.c
+index e0a5e4eea..47c1719da 100644
+--- a/sound/soc/qcom/qdsp6/q6voice-common.c
++++ b/sound/soc/qcom/qdsp6/q6voice-common.c
+@@ -128,7 +128,6 @@ q6voice_session_create(enum q6voice_service_type type,
+ 
+ 	kref_init(&s->refcount);
+ 	spin_lock_init(&s->lock);
+-	init_waitqueue_head(&s->wait);
+ 
+ 	spin_lock_irqsave(&svc->lock, flags);
+ 	if (svc->sessions[path]) {
+@@ -194,7 +193,7 @@ static void q6voice_session_callback(struct q6voice_session *s,
+ 	s->expected_opcode = 0;
+ 	spin_unlock_irqrestore(&s->lock, flags);
+ 
+-	wake_up(&s->wait);
++	wake_up(&s->svc->adev->svc.wait);
+ }
+ 
+ int q6voice_common_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
+@@ -233,6 +232,8 @@ EXPORT_SYMBOL_GPL(q6voice_common_callback);
+ int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
+ {
+ 	unsigned long flags;
++	bool replied;
++	u32 result;
+ 	int ret;
+ 
+ 	hdr->hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+@@ -250,16 +251,23 @@ int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	ret = wait_event_timeout(s->wait, (s->expected_opcode == 0),
+-				 msecs_to_jiffies(TIMEOUT_MS));
+-	if (!ret) {
+-		s->expected_opcode = 0;
+-		return -ETIMEDOUT;
+-	}
++	ret = pkt_router_wait_event_timeout(&s->svc->adev->svc,
++					    (s->expected_opcode == 0),
++					    msecs_to_jiffies(TIMEOUT_MS));
++
++	/* The callback may still be storing the reply, or have just got it */
++	spin_lock_irqsave(&s->lock, flags);
++	replied = !s->expected_opcode;
++	s->expected_opcode = 0;
++	result = s->result;
++	spin_unlock_irqrestore(&s->lock, flags);
++
++	if (!replied)
++		return ret < 0 ? ret : -ETIMEDOUT;
+ 
+-	if (s->result > 0) {
++	if (result > 0) {
+ 		dev_err(s->dev, "command %#x failed with error %d\n",
+-			hdr->opcode, s->result);
++			hdr->opcode, result);
+ 		return -EIO;
+ 	}
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6voice-common.h b/sound/soc/qcom/qdsp6/q6voice-common.h
+index 48735a935..aeecb317d 100644
+--- a/sound/soc/qcom/qdsp6/q6voice-common.h
++++ b/sound/soc/qcom/qdsp6/q6voice-common.h
+@@ -22,8 +22,6 @@ struct q6voice_session {
+ 	u16 port;
+ 	u16 handle;
+ 
+-	wait_queue_head_t wait;
+-
+ 	/* Protect expected_opcode and result */
+ 	spinlock_t lock;
+ 	u32 expected_opcode;
+-- 
+2.53.0
+

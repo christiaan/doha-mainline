@@ -1,0 +1,95 @@
+From 961fce67a795e46f8afe574a615ab875344cc7ad Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 18:24:39 +0000
+Subject: [PATCH 152/161] media: qcom: camss: power CAMSS up before a VFE's own
+ domain
+
+vfe_get() switches the VFE's power domain on first and the device, with
+the domain that all of CAMSS is in, after it. That works where the clock
+driver makes the VFE GDSCs children of the top one. On SM6125 they have
+no parent, and the vendor kernel switches the top GDSC on first.
+
+Resume the device first and let go of it last, so the order is right
+without depending on the domain hierarchy.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/qcom/camss/camss-vfe.c | 27 +++++++++++--------
+ 1 file changed, 16 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index ad09593f5..964c3fa44 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -1085,22 +1085,26 @@ int vfe_get(struct vfe_device *vfe)
+ 	mutex_lock(&vfe->power_lock);
+ 
+ 	if (vfe->power_count == 0) {
+-		ret = vfe->res->hw_ops->pm_domain_on(vfe);
++		/*
++		 * This powers the domain that all of CAMSS is in, which the
++		 * VFE's own domain may need without being its child.
++		 */
++		ret = pm_runtime_resume_and_get(vfe->camss->dev);
+ 		if (ret < 0)
+-			goto error_pm_domain;
++			goto error_unlock;
+ 
+-		ret = pm_runtime_resume_and_get(vfe->camss->dev);
++		ret = vfe->res->hw_ops->pm_domain_on(vfe);
+ 		if (ret < 0)
+-			goto error_domain_off;
++			goto error_pm_runtime_get;
+ 
+ 		ret = vfe_set_clock_rates(vfe);
+ 		if (ret < 0)
+-			goto error_pm_runtime_get;
++			goto error_domain_off;
+ 
+ 		ret = camss_enable_clocks(vfe->nclocks, vfe->clock,
+ 					  vfe->camss->dev);
+ 		if (ret < 0)
+-			goto error_pm_runtime_get;
++			goto error_domain_off;
+ 
+ 		ret = vfe_reset(vfe);
+ 		if (ret < 0)
+@@ -1114,7 +1118,7 @@ int vfe_get(struct vfe_device *vfe)
+ 	} else {
+ 		ret = vfe_check_clock_rates(vfe);
+ 		if (ret < 0)
+-			goto error_pm_domain;
++			goto error_unlock;
+ 	}
+ 	vfe->power_count++;
+ 
+@@ -1125,12 +1129,13 @@ int vfe_get(struct vfe_device *vfe)
+ error_reset:
+ 	camss_disable_clocks(vfe->nclocks, vfe->clock);
+ 
+-error_pm_runtime_get:
+-	pm_runtime_put_sync(vfe->camss->dev);
+ error_domain_off:
+ 	vfe->res->hw_ops->pm_domain_off(vfe);
+ 
+-error_pm_domain:
++error_pm_runtime_get:
++	pm_runtime_put_sync(vfe->camss->dev);
++
++error_unlock:
+ 	mutex_unlock(&vfe->power_lock);
+ 
+ 	return ret;
+@@ -1153,8 +1158,8 @@ void vfe_put(struct vfe_device *vfe)
+ 			vfe->res->hw_ops->vfe_halt(vfe);
+ 		}
+ 		camss_disable_clocks(vfe->nclocks, vfe->clock);
+-		pm_runtime_put_sync(vfe->camss->dev);
+ 		vfe->res->hw_ops->pm_domain_off(vfe);
++		pm_runtime_put_sync(vfe->camss->dev);
+ 	}
+ 
+ 	vfe->power_count--;
+-- 
+2.53.0
+

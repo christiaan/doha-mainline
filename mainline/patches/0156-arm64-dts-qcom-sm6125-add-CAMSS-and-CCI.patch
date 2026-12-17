@@ -1,0 +1,267 @@
+From 99b97f6fc048dffe6b3d2048b11bbb8baaed3d36 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 18:24:40 +0000
+Subject: [PATCH 156/161] arm64: dts: qcom: sm6125: add CAMSS and CCI
+
+The camera receiver and its I2C controller, from the vendor device tree.
+Both are disabled: boards without a camera have no use for them.
+
+VDD_CX is voted to its nominal level while CAMSS is on. That covers the
+highest rates the driver uses (320 MHz CSIPHY, 480 MHz VFE).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 230 +++++++++++++++++++++++++++
+ 1 file changed, 230 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 9e3f49656..71da27285 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -703,6 +703,20 @@ data-pins {
+ 				};
+ 			};
+ 
++			cci0_default: cci0-default-state {
++				pins = "gpio37", "gpio38";
++				function = "cci_i2c";
++				drive-strength = <2>;
++				bias-pull-up;
++			};
++
++			cci1_default: cci1-default-state {
++				pins = "gpio39", "gpio40";
++				function = "cci_i2c";
++				drive-strength = <2>;
++				bias-pull-up;
++			};
++
+ 			qup_i2c0_default: qup-i2c0-default-state {
+ 				pins = "gpio0", "gpio1";
+ 				function = "qup00";
+@@ -2177,6 +2191,222 @@ videocc: clock-controller@5b00000 {
+ 			#power-domain-cells = <1>;
+ 		};
+ 
++		camss: camss@5c00020 {
++			compatible = "qcom,sm6125-camss";
++			reg = <0x0 0x05c00020 0x0 0x10>,
++			      <0x0 0x05c30000 0x0 0x400>,
++			      <0x0 0x05c30400 0x0 0x400>,
++			      <0x0 0x05c30800 0x0 0x400>,
++			      <0x0 0x05c30c00 0x0 0x400>,
++			      <0x0 0x01628000 0x0 0x1000>,
++			      <0x0 0x05c00120 0x0 0x4>,
++			      <0x0 0x01629000 0x0 0x1000>,
++			      <0x0 0x05c00124 0x0 0x4>,
++			      <0x0 0x0162a000 0x0 0x1000>,
++			      <0x0 0x05c00128 0x0 0x4>,
++			      <0x0 0x05c31000 0x0 0xc00>,
++			      <0x0 0x05c10000 0x0 0x4000>,
++			      <0x0 0x05c14000 0x0 0x4000>;
++			reg-names = "csi_clk_mux",
++				    "csid0",
++				    "csid1",
++				    "csid2",
++				    "csid3",
++				    "csiphy0",
++				    "csiphy0_clk_mux",
++				    "csiphy1",
++				    "csiphy1_clk_mux",
++				    "csiphy2",
++				    "csiphy2_clk_mux",
++				    "ispif",
++				    "vfe0",
++				    "vfe1";
++
++			clocks = <&gcc GCC_CAMERA_AHB_CLK>,
++				 <&gcc GCC_CAMSS_CPHY_CSID0_CLK>,
++				 <&gcc GCC_CAMSS_CPHY_CSID1_CLK>,
++				 <&gcc GCC_CAMSS_CPHY_CSID2_CLK>,
++				 <&gcc GCC_CAMSS_CPHY_CSID3_CLK>,
++				 <&gcc GCC_CAMSS_CSI0_AHB_CLK>,
++				 <&gcc GCC_CAMSS_CSI0_CLK>,
++				 <&gcc GCC_CAMSS_CSI0PIX_CLK>,
++				 <&gcc GCC_CAMSS_CSI0RDI_CLK>,
++				 <&gcc GCC_CAMSS_CSI1_AHB_CLK>,
++				 <&gcc GCC_CAMSS_CSI1_CLK>,
++				 <&gcc GCC_CAMSS_CSI1PIX_CLK>,
++				 <&gcc GCC_CAMSS_CSI1RDI_CLK>,
++				 <&gcc GCC_CAMSS_CSI2_AHB_CLK>,
++				 <&gcc GCC_CAMSS_CSI2_CLK>,
++				 <&gcc GCC_CAMSS_CSI2PIX_CLK>,
++				 <&gcc GCC_CAMSS_CSI2RDI_CLK>,
++				 <&gcc GCC_CAMSS_CSI3_AHB_CLK>,
++				 <&gcc GCC_CAMSS_CSI3_CLK>,
++				 <&gcc GCC_CAMSS_CSI3PIX_CLK>,
++				 <&gcc GCC_CAMSS_CSI3RDI_CLK>,
++				 <&gcc GCC_CAMSS_CSIPHY0_CLK>,
++				 <&gcc GCC_CAMSS_CSI0PHYTIMER_CLK>,
++				 <&gcc GCC_CAMSS_CSIPHY1_CLK>,
++				 <&gcc GCC_CAMSS_CSI1PHYTIMER_CLK>,
++				 <&gcc GCC_CAMSS_CSIPHY2_CLK>,
++				 <&gcc GCC_CAMSS_CSI2PHYTIMER_CLK>,
++				 <&gcc GCC_AHB2PHY_CSI_CLK>,
++				 <&gcc GCC_CAMSS_CSI_VFE0_CLK>,
++				 <&gcc GCC_CAMSS_CSI_VFE1_CLK>,
++				 <&gcc GCC_CAMSS_ISPIF_AHB_CLK>,
++				 <&gcc GCC_CAMSS_THROTTLE_RT_AXI_CLK>,
++				 <&gcc GCC_CAMSS_TOP_AHB_CLK>,
++				 <&gcc GCC_CAMSS_VFE0_AHB_CLK>,
++				 <&gcc GCC_CAMSS_VFE0_CLK>,
++				 <&gcc GCC_CAMSS_VFE0_STREAM_CLK>,
++				 <&gcc GCC_CAMSS_VFE1_AHB_CLK>,
++				 <&gcc GCC_CAMSS_VFE1_CLK>,
++				 <&gcc GCC_CAMSS_VFE1_STREAM_CLK>,
++				 <&gcc GCC_CAMSS_VFE_VBIF_AHB_CLK>,
++				 <&gcc GCC_CAMSS_VFE_VBIF_AXI_CLK>;
++			clock-names = "ahb",
++				      "cphy_csid0",
++				      "cphy_csid1",
++				      "cphy_csid2",
++				      "cphy_csid3",
++				      "csi0_ahb",
++				      "csi0",
++				      "csi0_pix",
++				      "csi0_rdi",
++				      "csi1_ahb",
++				      "csi1",
++				      "csi1_pix",
++				      "csi1_rdi",
++				      "csi2_ahb",
++				      "csi2",
++				      "csi2_pix",
++				      "csi2_rdi",
++				      "csi3_ahb",
++				      "csi3",
++				      "csi3_pix",
++				      "csi3_rdi",
++				      "csiphy0",
++				      "csiphy0_timer",
++				      "csiphy1",
++				      "csiphy1_timer",
++				      "csiphy2",
++				      "csiphy2_timer",
++				      "csiphy_ahb2crif",
++				      "csi_vfe0",
++				      "csi_vfe1",
++				      "ispif_ahb",
++				      "throttle_axi",
++				      "top_ahb",
++				      "vfe0_ahb",
++				      "vfe0",
++				      "vfe0_stream",
++				      "vfe1_ahb",
++				      "vfe1",
++				      "vfe1_stream",
++				      "vfe_ahb",
++				      "vfe_axi";
++
++			interrupts = <GIC_SPI 208 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 209 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 210 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 211 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 72 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 73 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 74 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 212 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 214 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 215 IRQ_TYPE_EDGE_RISING>;
++			interrupt-names = "csid0",
++					  "csid1",
++					  "csid2",
++					  "csid3",
++					  "csiphy0",
++					  "csiphy1",
++					  "csiphy2",
++					  "ispif",
++					  "vfe0",
++					  "vfe1";
++
++			interconnects = <&bimc MASTER_AMPSS_M0 RPM_ACTIVE_TAG
++					 &config_noc SLAVE_CAMERA_CFG RPM_ACTIVE_TAG>,
++					<&mmrt_virt MASTER_VFE0 RPM_ALWAYS_TAG
++					 &bimc SLAVE_EBI_CH0 RPM_ALWAYS_TAG>;
++			interconnect-names = "ahb",
++					     "vfe-mem";
++
++			iommus = <&apps_smmu 0x420 0x0>,
++				 <&apps_smmu 0x421 0x2>;
++
++			power-domains = <&rpmpd RPMPD_VDDCX>,
++					<&gcc CAMSS_VFE0_GDSC>,
++					<&gcc CAMSS_VFE1_GDSC>,
++					<&gcc CAMSS_TOP_GDSC>;
++			power-domain-names = "cx",
++					     "vfe0",
++					     "vfe1",
++					     "top";
++			required-opps = <&rpmpd_opp_nom>;
++
++			status = "disabled";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++				};
++
++				port@1 {
++					reg = <1>;
++				};
++
++				port@2 {
++					reg = <2>;
++				};
++			};
++		};
++
++		cci: cci@5c0c000 {
++			compatible = "qcom,sm6125-cci", "qcom,msm8996-cci";
++			reg = <0x0 0x05c0c000 0x0 0x1000>;
++			interrupts = <GIC_SPI 207 IRQ_TYPE_EDGE_RISING>;
++
++			clocks = <&gcc GCC_CAMSS_TOP_AHB_CLK>,
++				 <&gcc GCC_CAMSS_CCI_AHB_CLK>,
++				 <&gcc GCC_CAMSS_CCI_CLK>,
++				 <&gcc GCC_CAMERA_AHB_CLK>;
++			clock-names = "camss_top_ahb",
++				      "cci_ahb",
++				      "cci",
++				      "camss_ahb";
++			assigned-clocks = <&gcc GCC_CAMSS_CCI_CLK>;
++			assigned-clock-rates = <37500000>;
++
++			power-domains = <&gcc CAMSS_TOP_GDSC>;
++
++			pinctrl-0 = <&cci0_default>, <&cci1_default>;
++			pinctrl-names = "default";
++
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			status = "disabled";
++
++			cci_i2c0: i2c-bus@0 {
++				reg = <0>;
++				clock-frequency = <400000>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++			};
++
++			cci_i2c1: i2c-bus@1 {
++				reg = <1>;
++				clock-frequency = <400000>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++			};
++		};
++
+ 		mdss: display-subsystem@5e00000 {
+ 			compatible = "qcom,sm6125-mdss";
+ 			reg = <0x0 0x05e00000 0x0 0x1000>;
+-- 
+2.53.0
+

@@ -1,0 +1,61 @@
+From 5f811463c71436f6a9439aa8f6063689b76a3c60 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 18:13:41 +0000
+Subject: [PATCH 151/161] media: qcom: camss: set up the ISPIF and PHY clock
+ mux on SDM660 again
+
+SDM660's resources name an ISPIF and a clock mux register for each
+CSIPHY, but the probe code only handles them for a list of versions that
+CAMSS_660 is not on. Without the ISPIF there is no path from a CSID to a
+VFE, and without the mux write a PHY only reaches the CSID that the reset
+value selects.
+
+Ask the resource tables instead of a version list. Only the 8x16, 8x39,
+8x53, 8x96 and 660 resources have an ispif_res or a second CSIPHY
+register, so nothing changes for the other platforms. SM6125 is the same
+generation and needs both too.
+
+Not tested on SDM660.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+---
+ drivers/media/platform/qcom/camss/camss-csiphy.c | 5 +----
+ drivers/media/platform/qcom/camss/camss.c        | 5 +----
+ 2 files changed, 2 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy.c b/drivers/media/platform/qcom/camss/camss-csiphy.c
+index cdb803843..8772e81fa 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.c
+@@ -693,10 +693,7 @@ int msm_csiphy_subdev_init_legacy(struct camss *camss,
+ 	if (IS_ERR(csiphy->base))
+ 		return PTR_ERR(csiphy->base);
+ 
+-	if (camss->res->version == CAMSS_8x16 ||
+-	    camss->res->version == CAMSS_8x39 ||
+-	    camss->res->version == CAMSS_8x53 ||
+-	    camss->res->version == CAMSS_8x96) {
++	if (res->reg[1]) {
+ 		csiphy->base_clk_mux =
+ 			devm_platform_ioremap_resource_byname(pdev, res->reg[1]);
+ 		if (IS_ERR(csiphy->base_clk_mux))
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index f8e5cf9f3..cacf93059 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5443,10 +5443,7 @@ static int camss_probe(struct platform_device *pdev)
+ 	if (!camss->csid)
+ 		return -ENOMEM;
+ 
+-	if (camss->res->version == CAMSS_8x16 ||
+-	    camss->res->version == CAMSS_8x39 ||
+-	    camss->res->version == CAMSS_8x53 ||
+-	    camss->res->version == CAMSS_8x96) {
++	if (camss->res->ispif_res) {
+ 		camss->ispif = devm_kzalloc_objs(dev, *camss->ispif, 1);
+ 		if (!camss->ispif)
+ 			return -ENOMEM;
+-- 
+2.53.0
+

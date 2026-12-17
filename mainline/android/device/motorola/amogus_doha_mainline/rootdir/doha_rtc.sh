@@ -14,7 +14,8 @@
 # bound: if the RTC count went backwards the PMIC lost power since the
 # save, the offset is useless, and the clock is set to the saved wall time
 # (about when the phone was last on). Nothing earlier than the build date
-# (ro.build.date.utc) is ever saved or restored. A missing, empty or
+# (ro.vendor.build.date.utc: a vendor property, so a vendor domain may
+# always read it, #231) is ever saved or restored. A missing, empty or
 # garbled file counts as "no saved offset".
 #
 # Races: writes go to a unique temp file, are synced, then mv'd over the
@@ -25,7 +26,7 @@
 F=${DOHA_RTC_FILE:-/data/vendor/doha/rtc_offset}
 DIR=${F%/*}
 RTC=${DOHA_RTC_SYSFS:-/sys/class/rtc/rtc0/since_epoch}
-MIN=${DOHA_RTC_MIN:-$(getprop ro.build.date.utc)}
+MIN=${DOHA_RTC_MIN:-$(getprop ro.vendor.build.date.utc)}
 [ -n "$MIN" ] || MIN=0
 
 rtc() { read r < "$RTC" 2> /dev/null && echo "$r"; }

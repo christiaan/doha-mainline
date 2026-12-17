@@ -22,7 +22,8 @@ allow doha_rtc vendor_data_file:dir search;
 allow doha_rtc kmsg_device:chr_file w_file_perms;
 
 ### doha_usb_bind: binds the gadget for MTP and PTP once their FunctionFS
-### endpoints exist (#254), and reports it.
+### endpoints exist (#254), and reports it. It gets into the gadget's and
+### the ffs directories by its groups (init.doha.rc), not by dac_override.
 type doha_usb_bind, domain;
 type doha_usb_bind_exec, exec_type, vendor_file_type, file_type;
 init_daemon_domain(doha_usb_bind)
@@ -32,6 +33,10 @@ allow doha_usb_bind vendor_toolbox_exec:file rx_file_perms;
 allow doha_usb_bind configfs:dir r_dir_perms;
 allow doha_usb_bind configfs:lnk_file r_file_perms;
 allow doha_usb_bind configfs:file rw_file_perms;
+# the shell opens the UDC with O_CREAT, so the kernel checks for a write to g1
+# before it finds the existing file, then opens it without creating (p1221a)
+dontaudit doha_usb_bind configfs:dir { write add_name };
+dontaudit doha_usb_bind configfs:file create;
 # looks for ep3 in /dev/usb-ffs/{mtp,ptp}
 allow doha_usb_bind functionfs:dir search;
 allow doha_usb_bind functionfs:file getattr;

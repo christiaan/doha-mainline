@@ -697,3 +697,24 @@ What the sources show, and what they do not.
   (`EPOLLWAKEUP`) so a covered or uncovered sensor wakes the phone from
   suspend; that has not been tested either.
 
+### ADSP crash at every suspend (#256, 2026-12-17)
+
+With hexagonrpcd running, every suspend attempt crashed the audio DSP:
+
+```
+PDM: service 'sensor_process' crash: 'EX:sensor_process:0x1:frpc_dsp:0xd2:PC=0xb2035ff4'
+```
+
+- **Cause.** hexagonrpcd always has one FastRPC call waiting in the DSP. The
+  freezer interrupts it, and the driver then sent the call a second time. The
+  same crash is in p1215b's log, at all four suspends; nobody noticed.
+- **Without suspend:** `kill -STOP $(pidof hexagonrpcd); sleep 1; kill -CONT
+  $(pidof hexagonrpcd)` crashed it 5 of 5 times on p1221c.
+- **Fix.** Kernel patches 0129-0135: the fix merged upstream as
+  `28b1f55cba43` with its follow-up `d2aa638ce218`, their prerequisites, and
+  one patch of ours (0135) for a known regression: upstream frees buffers the
+  DSP may still use when it restarts. Ours leaks them instead, once per DSP
+  restart; drop it when upstream has its own fix.
+- **Result.** p1221d: ten times STOP/CONT without a crash, with USB in.
+- What a DSP restart does to sound, and how that froze the phone: AUDIO.md,
+  "After an ADSP restart".

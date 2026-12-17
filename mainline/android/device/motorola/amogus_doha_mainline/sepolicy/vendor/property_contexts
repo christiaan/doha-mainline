@@ -9,6 +9,9 @@ vendor.doha.efs_ro    u:object_r:vendor_doha_modem_prop:s0 exact string
 vendor.doha.ro.    u:object_r:vendor_doha_ro_prop:s0
 vendor.doha.usb.bound    u:object_r:vendor_doha_usb_prop:s0 exact string
 vendor.doha.sensors.registry    u:object_r:vendor_doha_sensors_prop:s0 exact string
+persist.vendor.radio.open.    u:object_r:vendor_radio_open_prop:s0
+persist.vendor.radio.open.data_sim    u:object_r:vendor_radio_open_sim_prop:s0 exact string
+vendor.radio.open.setup_finished    u:object_r:vendor_radio_open_prop:s0 exact string
 vendor.wlan.    u:object_r:vendor_wlan_version_prop:s0
 vendor.minigbm.    u:object_r:vendor_graphics_prop:s0
 vendor.mesa.    u:object_r:vendor_graphics_prop:s0

@@ -1,6 +1,10 @@
 > This file is the #221 camera and video research (written before the
 > Venus work). Its Venus section (7) predates #223's hardware result; see
-> `VIDEO.md` for what was built and tested.
+> `VIDEO.md` for what was built and tested. The camera part is being built
+> since #239: section 3.5 has what exists and corrects section 3, section
+> 3.6 is how to try it on the phone, section 3.7 has the first run (the
+> front camera gives good RAW frames at 30 fps), and section 3.8 the fixes
+> after a review.
 
 # Mainline camera and video (M12): what it would take (#221)
 
@@ -169,6 +173,206 @@ did SDM660, Fairphone folks did SM6350 (https://lwn.net/Articles/1043258/).
 
 ### 3.4 Variant note
 CAMSS is silicon, identical across variants. Sensor fit is what can vary.
+
+### 3.5 What was built, and what section 3 had wrong (#239, 2026-12-17)
+
+Kernel patches 0151-0167. It works on the phone (sections 3.7 and 3.8). Labels:
+**source** (compared line by line with the vendor kernel), **guess**.
+
+The claim of 3.2 holds (source): the CSIPHY lane settings, the CSID, ISPIF
+and VFE register offsets, the lane numbering and the VBIF settings of
+SM6125 are those of SDM660. The claim that "mainline already supports" it
+does not: in 7.4-rc5 the SDM660 code path can't stream, because
+`camss_probe()` doesn't allocate the ISPIF for `CAMSS_660` and the CSIPHY
+clock mux isn't mapped. Patch 0151 fixes both.
+
+What differs from SDM660 (source):
+
+| | SDM660 | SM6125 |
+|---|---|---|
+| Registers | 0xca00000, CSIPHY 0xc824000 | 0x5c00000, CSIPHY 0x1628000 |
+| Interrupts | CSID 296-299, CSIPHY 78-80, ISPIF 309, VFE 314/315 | 208-211, 72-74, 212, 214/215 |
+| CCI | SPI 295 | SPI 207, GPIO 37-40 |
+| Clocks | MMCC, 42 | GCC, 41; the CSIPHYs have a clock of their own besides the timer |
+| Power domains | the VFE GDSCs are children of the top one | no parent in `gcc-sm6125`: the driver must switch the top one on first (0152) and it must be listed |
+| VDD_CX | no vote | needed: nominal for 320 MHz CSIPHY and 480 MHz VFE (`required-opps`, domain `cx`) |
+| VFE QoS / danger-safe | 0xaaa5aaa5... / 0xcccc1111 | 0xfff8fff8 / 0xcccc0011 |
+| IOMMU | MMSS SMMU, four streams | apps SMMU, 0x420 and 0x421 mask 0x2 |
+| Bus votes | none | VFE to DDR, CPU to camera registers |
+| CSI supply | | L18A, shared with the DSI PHY |
+
+So 3.3 item 2 was wrong about the PHYs (SDM660 has them outside the block
+too), item 4 about SDM660 having no `iommus`, and item 5 about the
+interconnect not mattering. Item 6: downstream's lanes 0, 2, 3, 4 are
+mainline's `data-lanes = <0 1 2 3>`; slot 1 is the clock lane.
+
+The pieces:
+
+- `qcom,sm6125-camss` and `qcom,sm6125-cci`, with bindings.
+- `s5k2x5.c`: chip ID check (0x2185), the power sequence of #127, one mode
+  (2880x2160 RAW10 GRBG, 30 fps), exposure, analogue gain, vertical blanking,
+  test pattern. Its tables are in `s5k2x5-regs.h`, patch 0158, which is
+  **private like `camera-raw.md` and not in this repository**, so the driver
+  doesn't build from this copy. The one write to the sensor's OTP control range is
+  left out.
+- The front camera in doha's device tree, nodes disabled.
+- `motorola-doha-camera.ko`, which enables them. An enabled node without a
+  driver would hold back the interconnect's `sync_state` for good
+  (`INTERCONNECT.md`), and an enabled one with a bad driver could hang
+  every boot. No image ships the modules.
+
+Guesses from before the first run (section 3.7 has the answers):
+
+1. **Link frequency 750 MHz**, from the PLL settings. The PLL formula of the
+   related S5KJN1 gives twice that, which a D-PHY can't do; the stock
+   software names a pixel clock that fits neither. It only sets the settle
+   time here: the clock rates listed are fixed to what the vendor kernel
+   uses. With 750 MHz the settle count is 17, downstream used 14. If
+   frames don't come or have CRC errors, try other values in the device tree
+   and driver together.
+2. The stream IDs reach the right context (SMMU faults otherwise).
+3. Nothing else needs a clock or a vote that we don't know about.
+4. The test pattern register 0x0600 (it works on the S5KJN1).
+5. Gain code 0x20 is 1x.
+
+### 3.6 Trying it on the phone
+
+Boot an Android test image built from the same kernel output folder as the
+modules. `push` compares the running kernel's build ID with the one
+`mainline/build.sh` stored next to the modules and refuses others
+(`FORCE=1` overrides). After a change in a module, run
+`ANDROID=1 KOUT=... mainline/build.sh camera`: it leaves the kernel alone, so
+the modules keep matching the image. Then, from `mainline/camera/`:
+
+```
+./camera-host.sh push
+./camera-host.sh load       # nothing touches the hardware yet
+./camera-host.sh state      # clocks and domains before
+./camera-host.sh cci        # enables the CCI, reads the chip ID
+./camera-host.sh camss      # probes CAMSS, no register access yet
+./camera-host.sh setup      # media graph
+./camera-host.sh capture 5  # powers CAMSS and streams
+./camera-host.sh pull /tmp/cam
+./camera-host.sh tpg 0      # CSID0's test generator, needs no sensor
+```
+
+Each step ends with `ok:` or `FAILED:` and writes its name to the kernel
+log first, so pstore shows how far a hang got. Load order:
+`mainline/camera/modules.txt`.
+
+Where a hang is most likely, worst first:
+
+1. `cci`: the CCI's version register is the first access to the camera
+   block (0x5c0c000). It hangs if the top GDSC or an AHB clock is off.
+2. `capture`: starting the stream (not opening the node) powers the CSIPHY,
+   CSID, ISPIF and VFE in turn and resets each. A missing reset interrupt gives a timeout
+   message, not a hang.
+3. Starting the stream: an SMMU fault is logged, the frames stay empty.
+4. `rmmod` of `i2c-qcom-cci` before patch 0166: it wrote a register with the
+   clocks and power domain off. With it the unload works (section 3.8).
+   Unloading the sensor driver or CAMSS wasn't tried, so reboot instead.
+   `motorola-doha-camera` can't be unloaded.
+
+`media-ctl` and `v4l2-ctl` are static arm64 builds of v4l-utils 1.30.1, in
+`~/doha/mainline/camera-tools/` (`build.sh` there rebuilds them). `raw10.py`
+prints a histogram and writes a debayered PNG for each frame; it was checked
+against the lit-room frame of #127.
+
+### 3.7 First run: it works (#239, 2026-12-17)
+
+Image `p1221l-enforcing-adbkey`, test unit (XT2019-1), two boots, no hang.
+Logs and frames: `~/doha/mainline/logs/p1221l/` (not
+published). All of this is **observed**.
+
+| Step | Result |
+|---|---|
+| `cci` | chip ID 0x2185 at the first try |
+| `camss`, `setup` | `/dev/media0` with the sensor |
+| `capture`, first try | `Failed to power up pipeline: -22`, no frames: see below |
+| `capture 5`, with patch 0162 | 5 frames, 38880000 bytes, 29.98 fps, no SMMU fault |
+| Dim room, default settings | median 70, black level 64, noise between frames 1.7 (standard deviation) |
+| Blanking 8610, exposure 10760, gain 512 | a clear, sharp picture, partly overexposed (17% saturated), 12.5 fps as calculated (8610 + 2160 lines) |
+| 60 frames | 29.98 fps; the last one has sequence number 59, so none was dropped |
+| 10 times start and stop, 10 frames each | all complete, about 30 fps, no kernel message; CAMSS is suspended and its GDSCs are off afterwards |
+| Sound and Wi-Fi afterwards | work: the amplifier's voltage sense shows a quiet 1 kHz tone (also while the camera streams) and nothing when a silent one is played; Wi-Fi off, on and scan |
+
+**The fix** (patch 0162): `csid_set_power()` first powers the VFE with the
+CSID's own number. There are four CSIDs and two VFEs, and for CSID2 that
+returned -EINVAL. The same goes for SDM660 upstream. The trace events `clk`
+and `rpm` showed it: the CSIPHY came up, and then nothing of the CSID.
+
+The guesses of section 3.5:
+
+1. **Link frequency 750 MHz: good enough.** A PN9 test pattern frame has
+   no wrong bit in 6.2 million pixels (each must follow from the one
+   before it), so the settle count of 17 is fine. The real frequency is not
+   measured.
+2. Stream IDs: right, no SMMU fault.
+3. No clock or vote is missing for this path. Not tried: the PIX line, the
+   other PHYs, CSID3, and suspend with a stream running (VFE1, CSID0 and
+   CSID1: section 3.8).
+4. Test pattern register 0x0600: works. 2 gives colour bars, 3 fading
+   bars, 4 PN9. 1 (solid colour) gives black, as the colours aren't set.
+   The bars' colours confirm the GRBG order.
+5. Gain code 0x20 is 1x, the gain is code / 32: from 32 to 64 to 128 the
+   signal above black goes 17.5, 34.8, 69.4. Exposure is linear as well.
+
+The first frame of a stream can be brighter than the rest, seen with the
+long exposure; software should skip it.
+
+Not tested: other units, other doha variants.
+
+Next: the ultra-wide camera's half of the shared PHY switch (it needs a real
+mux instead of a pin state), libcamera's software ISP (step C3 in section 8),
+and loading the modules at boot once the camera is used by something.
+
+### 3.8 Fixes after the review (#239, 2026-12-17)
+
+Image `p1221l-enforcing-adbkey` again, with new modules, one boot of 12
+minutes, no hang, no oops, no SMMU fault. Logs:
+`~/doha/mainline/logs/p1221l-fix/`.
+
+| Patch | What was wrong (source) | Test (observed) |
+|---|---|---|
+| 0164 | `ispif_reset()` switches both VFE domains on and off, but `camss-vfe.c` kept one link pointer without a count: with a VFE already on, its last user passed NULL to `device_link_del()`. Always with CSID0/1, with CSID2 when another line of the VFE streams | see below; the old modules were not run in this state |
+| 0165 | 0162 also let a CSID without a VFE succeed on SoCs where it is part of one | builds; CSID2 still works. Other SoCs not tested |
+| 0166 | `cci_remove()` halted the CCI without resuming it | `rmmod i2c_qcom_cci` with the CCI suspended and the top GDSC off: returns 0, no timeout, clocks and GDSC off afterwards |
+| 0167 | comment only: what system sleep does to a stream | not tested |
+
+**Second user of a VFE** (0164). A second, unlinked line (`msm_vfe0_video1`
+or `msm_vfe1_video0`) streams without getting a frame while the front
+camera starts and stops. Opening the node isn't enough: CAMSS powers up at
+STREAMON. Five rounds for each of the two nodes, each in three orders: the
+second stream starts first and stops last, starts later and stops last,
+starts first and stops first. All 30 captures were complete. As long as
+the second stream ran, the domain of its VFE stayed on, and after each
+round both VFE domains were off. Each stop of the
+second stream logs `VFE sof timeout` and `VFE reg update timeout`, as no
+frame ever comes. One of the 30 captures had a gap of about a second (22.6
+instead of 30 fps), in an order where the other line of the same VFE was
+stopped meanwhile. The length fits those two timeouts; the cause wasn't
+looked into.
+
+**CSID test generator.** CSIDs of this generation have one that needs no
+sensor or PHY. `camera-host.sh tpg CSID [VFE]` takes five 1920x1080 RAW10
+frames of it. CSID0 to VFE0, CSID1 to VFE0 and CSID1 to VFE1 each gave five
+identical frames in which every byte of a line is one more than the one
+before it, as pattern 1 should. So for the rear and the depth camera
+everything behind the PHY works; CSIPHY0, CSIPHY1 and the sensors are
+untested.
+
+**Front camera.** 5 and 60 frames and 10 starts and stops of 10 frames, all
+complete. Streams to `/dev/null` ran at 29.96-29.99 fps. Some written to
+`/data` missed a frame: in the 5 frame run the gap (67 ms) came when the four
+buffers were used up, probably because `v4l2-ctl` was still writing. The
+sequence number doesn't show that: CAMSS only counts frames it delivers. So
+judge the frame rate with `--stream-to=/dev/null`.
+
+**Suspend while streaming.** Not tested: the test image stays awake on USB.
+From the code: the sensor is powered off in suspend and is in standby
+afterwards, so a stream gives no more frames until userspace stops and starts
+it. imx355 and ov08x40 do the same, and the driver keeps it that way
+(0167).
 
 ## 4. Existing groundwork (observed)
 #127: RAW10 from the S5K2X5 on 4.14 without Qualcomm libs

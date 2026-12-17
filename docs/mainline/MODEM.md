@@ -438,7 +438,8 @@ ear and eye were the instrument for the call and SMS lines.
 
 - answering an incoming call, rejecting one, hanging up on this phone;
 - receiving an SMS, and sending to a non-existing number;
-- mobile data (#229), alarm and keys (#256);
+- alarm and keys (#256). Mobile data works since p1221a (#229); when it is
+  allowed: ANDROID-USERSPACE.md, section 26;
 - putting the SIM back after removing it (#251);
 - registration with another SIM (the earlier LTE drop after about 16 s),
   and after 15 minutes or airplane mode on and off;

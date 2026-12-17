@@ -8,13 +8,88 @@ with corrections listed in that section. Mainline tree: `~/android/doha-mainline
 (branch `lts`, 4.14). Paths below without a prefix are relative to the tree
 named in the heading.
 
-## State after #153 (2026-12-05): phase 0 and 1 done, charging test pending
+## State after #302 (2026-12-17): Android gets a battery level, report only
+
+Built, not run on the phone yet.
+
+**Mainline doesn't charge today**, not in Android and not in the test init
+unless it is told to. In every mainline boot so far the charge enable bit
+(`0x1042`) was 0, at 68-70 % as well as when full, so it isn't "because the
+battery was full"; what clears it isn't known. Nothing in mainline sets it.
+Even if it were 1, the PMIC's charger watchdog would end the charging about 2
+minutes after LineageOS's last pet. With the cable in, USB carries the system
+up to 500 mA; anything above that comes out of the battery and isn't put
+back. So the level only goes down, and it can run empty with the cable in
+after many hours of use. It can't overcharge. Rebooting into LineageOS
+charges again; that stays the routine until charging is switched on here.
+
+**What the Android kernel does now.** `config-android.fragment` builds the
+driver in (`CONFIG_CHARGER_QCOM_PMI632=y`); the test init's kernel keeps the
+module, whose before/after dumps need it. Patch 0144 makes it report only:
+without `qcom_pmi632_charger.allow_control=1`
+
+- `charge_control` and the writable limits (`constant_charge_current`,
+  `constant_charge_voltage`) refuse every write with "Operation not
+  permitted", for root too;
+- the driver has two functions that write a charger register,
+  `pmi632_update()` and `pmi632_wdog_pet()`, and both refuse as well;
+- the state stays `hands-off`, so the monitor never starts, and suspend
+  (no hooks), shutdown and unbind have nothing to switch off.
+
+Reading the ADC writes the ADC's own registers (0x3100), a measurement. The
+type-C and VBUS drivers are separate and as before (see "Hardware check").
+The probe line ends in `hands-off, report only`.
+
+**The level** (patch 0145) is an estimate from the voltage under load, so it
+reads low while the phone works hard and jumps when the load changes. Around
+3.8 V, 60 mV is about 20 points. Android switches off at once at 0 % when the
+battery isn't charging, so 0 is reported only after two reads below 3.2 V
+(the stock cut-off), 50 s or more apart with none above it in between. A
+voltage that can't be read, or is outside 2.5-4.7 V, keeps the last level, or
+gives 1 % if there was none yet. If the ADC fails for good, the level
+freezes; the kernel log says so. `current_now`, the charge counter and the
+cycle count need the fuel gauge (QG), which has no driver.
+
+**Temporary:** keyed test builds never shut down for an empty battery
+(`config_shutdownIfNoPower` false, in the device folder
+`overlay-temp-302-no-battery-shutdown`, added by `device-test.mk`). Remove
+both once the level has been compared with LineageOS's. Until then a test
+phone that runs empty goes down hard.
+
+**To switch charging on** (attended only; not tested in Android):
+
+1. Build with `qcom_pmi632_charger.allow_control=1` added to `CMDLINE_EXTRA`
+   (both `mainline/build.sh` and `mainline/android/build.sh` take it). The
+   parameter is read-only at run time. Test init: `chg_test()` passes it when
+   it loads the module, so the `doha.chgon` images work as before.
+2. Battery below 4.3 V (LineageOS fills it to 4.4 V; "on" is refused above
+   4.3 V), 2 to 58 C.
+3. As root: `echo on > /sys/class/power_supply/pmi632-charger/charge_control`,
+   then read it back. `echo off` stops it and also suspends the USB input.
+
+Nothing does step 3 by itself, after a boot or after a fault. Open before it
+can be left on: in suspend the monitor sleeps, so the watchdog isn't petted
+and charging stops after about 2 minutes while `charge_control` still says
+"on" (whether it restarts after resume is untested). Termination and recharge
+at 4.2 V have never been run. The limit stays 4.2 V (owner, 2026-12-17),
+about 85 % on this scale.
+
+To leave the driver out of a boot: `initcall_blacklist=pmi632_chg_driver_init`.
+
+## State after #153 (2026-12-06): phase 0 and 1 done, 10 min charging run passed
 
 Ticket #153 prepared phase 0 (type-C) and phase 1 (charger driver,
 charging off by default) and a voltage-only battery estimate (phase 2,
-rough). **Charging on mainline has not been switched on yet**: the owner
-holds that test until he is at the phone. The test plan is at the end of
-this section.
+rough). **The driver can charge, in a kernel-only test boot; mainline
+Android doesn't** (see above): the third attended run (2026-12-06,
+`boot-chgon-153c-ATTENDED.img`) charged for the full 10 minutes at
+4.2 V / 500 mA, flat temperatures, and switched off cleanly. The first
+two runs stopped after about 80 s because nothing petted the PMIC's
+charger watchdog; patch 0066 fixes that. Details: "First attended run"
+and "Runs 2 and 3" at the end of this section. After a review, 0066 was
+reworked (2026-12-13, "Review fixes to patch 0066"): the pet now comes
+only after all checks pass with charging enabled; that version still
+needs an attended run (`boot-chgon-153d-ATTENDED.img`).
 
 ### What changed
 
@@ -32,9 +107,9 @@ Kernel patches (`mainline/patches/`):
 `REGULATOR_QCOM_USB_VBUS`, `QCOM_SPMI_ADC5` built in; the charger is a
 module (`=m`) on purpose: the test init loads it after a register dump,
 so dumps before and after prove its probe writes nothing. Nothing else
-loads modules yet, so normal test-init runs and mainline Android run
-without the charger driver (the charger then stays on the bootloader's
-setup, as in every mainline boot so far).
+loads modules, so normal test-init runs go without the charger driver
+(the charger then stays on the bootloader's setup). Mainline Android has it
+built in since #302, report only (section above).
 
 Why our own driver and not `qcom_smbx`: upstream `qcom_smbx` is SMB2
 only; Casey Connolly's SMB5 series (2025-06, v1, pm8150b/pm7250b) was
@@ -79,6 +154,7 @@ PMI632 table and safety layer into `qcom_smbx`.
   profile: wrong under load or while charging, a few percent off at
   rest).
 - `charge_control` attribute on `pmi632-charger`, default `hands-off`.
+  Since patch 0144 it takes writes only with `allow_control=1`.
   `echo on` switches charging on under the driver's limits, `echo off`
   switches it off (it stays off until the next `on`). Reading shows the
   mode and, if paused or switched off, why.
@@ -104,7 +180,14 @@ PMI632 table and safety layer into `qcom_smbx`.
   clamped to these and to the zone, and act only while `on`.
 - Monitor every 5 s while `on`: zones as above (0-60 C, stricter than
   stock below 0 C and with no 4.4 V), 2 C hysteresis at the pause
-  edges, pause above 80 C charger temperature (resume below 70 C).
+  edges, pause above 80 C charger temperature (resume below 70 C;
+  the charger temperature is skipped only while VBUS is clearly gone:
+  plugin status 0 and USBIN read below 2.5 V; a failed read counts as
+  present, and a pause for it stays until a reading below 70 C with VBUS
+  back). When all checks pass and charging is enabled (read back), the
+  monitor pets the PMIC charger watchdog (patch 0066); while paused,
+  switched off or after a fault it doesn't, so the watchdog's bite
+  stops charging if the driver stops running.
   **Latching faults** (charging off, mode `off`, needs a new `on`):
   battery temperature unreadable or implausible, battery missing, battery
   voltage above float + 0.1 V, the float voltage register found above
@@ -183,17 +266,15 @@ reboot.
   Capacity estimate 96 % at 4.338 V (LineageOS: 99-100 %; the estimate
   is from a table, see above).
 - **What LineageOS and the bootloader leave** (battery full): charging
-  **disabled** (`0x1042` = 0, state 7 `DISABLE_CHARGE`; Motorola's
-  driver stops charging when full), float 4.4 V (`0x1070` = 0x50), fast
+  **disabled** (`0x1042` = 0, state 7 `DISABLE_CHARGE`), float 4.4 V (`0x1070` = 0x50), fast
   charge 2.0 A (`0x1061` = 0x28), USB 2.0 500 mA mode
   (`0x1366` = 0x02, `ICL_MAX_STATUS` 500 mA; `0x1370` = 1.5 A unused),
   input not suspended, APSD result SDP, HVDCP detection on but not
   autonomous (`0x1362` = 0x0c), hardware JEITA on (`0x1090` = 0x1b),
   safety timer on (`0x10a0` = 0x03) at 768 min (`0x10a2` = 0x02). The
-  enable bit is why a mainline boot doesn't charge: it is what
-  LineageOS left, not a mainline default. Whether it is also 0 when
-  LineageOS is rebooted at a lower battery level isn't known yet; the
-  attended test logs it first (dump A).
+  enable bit is why a mainline boot doesn't charge: mainline finds it
+  that way. The later runs found it 0 at 68-70 % too, so a full battery
+  isn't the reason; what clears it isn't known.
 - A fourth run after the review fixes (`chg153d`) gave the same
   result: B vs A2 differs only in `0x12ea`.
 - The dumps cover the charger and type-C blocks only: every ADC reading
@@ -205,8 +286,9 @@ reboot.
 
 ### Attended charging test (owner present)
 
-Not run yet: hold until the owner is at the phone. Test unit
-`<test-unit>` only, never `<himax-unit>`.
+The recipe for an attended run (used for the runs of 2026-12-06 below; the
+current driver version still needs one). Only with the owner at the phone.
+Test unit `<test-unit>` only, never `<himax-unit>`.
 
 **Before**
 
@@ -297,6 +379,153 @@ compared with A), and reboots to LineageOS by itself.
   ending near full (should stop at 4.2 V, FULL/TERMINATE or taper
   holding); only then input above 500 mA (HC mode) and, once the stock
   step logic is ported, 4.4 V in the 15-45 C zone.
+
+### First attended run (2026-12-06)
+
+Test unit `<test-unit>`, LineageOS at 68 %, 23.3 C, the PC's USB port,
+image `boot-chgon-153-ATTENDED.img` (`doha.chgon=10`). Logs:
+`~/doha/mainline/logs/hw/chgon153-acm.txt` (ACM, until the unplug) and
+`chgon153-ramoops.txt` (whole run, from LineageOS pstore).
+
+What happened (times after `charge_control on`):
+
+| Time | State | USB in | Battery | `st1` | Notes |
+|------|-------|--------|---------|-------|-------|
+| +10..+51 s | Charging/Fast | 4.73 V, 500 mA | 4.119 to 4.128 V, 23.7-23.9 C | `03` (FULLON) | as designed; input exactly at the 500 mA limit |
+| +61 s | Not charging | 5.01 V, 500 mA | 4.130 V | `46` (PAUSE) | `icl=00`, `path=13`, `usb_rt=18`: some input event |
+| +71 s | Charging/Fast | 4.73 V, 500 mA | 4.132 V | `03` | resumed by itself |
+| +81..+223 s | Not charging | 4.93 V, ~125 mA | 4.022 down to 4.009 V | `47` (DISABLE) | `chg_en=01` all along, `st7=00` (no JEITA flag), driver state `on`, no driver message |
+| +233 s | Discharging | cable pulled | 3.96 V | | charger temperature read **377.4 C** |
+
+- **Charging works under our limits**: float 4.2 V and 500 mA in the
+  registers (`fv=3c`, `fcc=0a`), input current held at 500 mA,
+  temperatures flat (+0.2 C on the battery). Nothing got warm.
+- **Open: why the PMIC went to DISABLE.** `st1` low bits 7 = DISABLE_CHARGE
+  in the downstream enum (`smb5-reg.h`: 0 inhibit, 1 trickle, 2 pre, 3
+  full-on, 4 taper, 5 terminate, 6 pause, 7 disable), with bit 6 set from
+  the first event on (not named in the 4.14 header). The enable command
+  was still 1, the battery was far from 4.2 V and no temperature limit
+  was flagged. Candidate: the input sagging to 4.73 V at 500 mA (PC port
+  and cable) set off AICL/input collapse handling at +61 s, and the
+  charger then latched off. Not confirmed. Next run should log the
+  interrupt latched/real-time registers (0x1010-0x101f, 0x1310-0x131f)
+  and 0x1006-0x100d on every line, and try a stronger 5 V source still
+  limited to 500 mA. Downstream `qpnp-smb5`/`smb5-lib` should be read
+  for what LineageOS does after such an event (e.g. toggling the enable
+  command or rerunning AICL).
+- **The reboot on unplug was the init's own stop, not a crash.** With
+  VBUS gone the charger temperature read 377.4 C (the reading is invalid
+  without input power), which tripped the init's 70 C charger limit: it
+  wrote `off` ("registers confirm it (chg_en=00, usb_il=01)"), took dump
+  C and rebooted to LineageOS as designed. Fix before the next run: the
+  init (and the driver's 80 C pause) must ignore the charger temperature
+  while USB input is absent, or treat an impossible value as "no
+  reading" without counting it as a stop. The owner's abort procedure
+  ("the init keeps running on battery") was wrong for this build.
+- **Dump C vs A**: the driver's own registers changed as expected
+  (0x1061, 0x1070, 0x1340, 0x1342, 0x1370; 0x1042 back to 0). The other
+  differences are in status blocks (0x1009/0x100b, 0x10e4/0x10e6,
+  0x1107-0x1110, 0x12e2-0x12ef, 0x150a, 0x15e2-0x15eb); not yet checked
+  one by one.
+- **Afterwards**: LineageOS charges again by itself (`dumpsys battery`
+  status 2, USB powered), without replugging.
+
+### Runs 2 and 3 (2026-12-06): the charger watchdog
+
+**Run 2** (`boot-chgon-153b-ATTENDED.img`, log `chgon153b-acm.txt`):
+the init no longer stops on the charger temperature without VBUS, and the
+driver's `regs` line adds the pause command, status 3-6, the CHGR, DCDC
+and USB interrupt registers, `CHGR_CFG2` and the termination thresholds.
+It stopped at **+81 s again**, this time without the +61 s blip: `st1`
+`03` to `47`, `chg_en=01`, `pause=00`, no interrupt latched, `cfg2=2c`.
+The same delay in both runs pointed to a timer, not to the charge current.
+(The termination thresholds are about -100/+50 mA, if PMI632's ADC
+scale is 5 A full range: `iterm` `fd65`/`0146`, `term_cfg=0a`. They
+didn't fire.)
+
+**Cause: the charger watchdog.** Downstream `qpnp-smb5` turns on the
+MISC-block watchdog (`WD_CFG` 0x1651, `SNARL_BARK_BITE_WD_CFG` 0x1653
+with `BITE_WDOG_DISABLE_CHARGING_CFG_BIT`) and pets it
+(`BARK_BITE_WDOG_PET` 0x1643) from its bark interrupt. On doha the
+values left behind are `wd_cfg=62` (bark interrupt on, timer on at
+plugin) and `wd_bb=8c` (bite disables charging, bark field 3, i.e.
+128 s by downstream's `ilog2(bark/16)` formula). The timer runs from
+LineageOS's last pet before the reboot, so the bite landed about 120 s
+into the mainline kernel, about 80 s after `charge_control on`. `st1`
+bit 6 is `CC_SOFT_TERMINATE_BIT` in downstream `smb-reg.h` (SMB2); with
+the watchdog explained it isn't needed as a cause.
+
+**Fix (patch 0066):** the driver pets the watchdog from its 5 s monitor
+while charging is on. The watchdog stays a safety net: if the driver
+stops running, the PMIC stops charging by itself within the bite time.
+The driver's own 80 C charger pause now also skips the reading while
+USB is unplugged. (Run 3 tested the first version, which petted at the
+start of every check; see "Review fixes to patch 0066" for the current
+one.)
+
+**Run 3** (`boot-chgon-153c-ATTENDED.img`, logs `chgon153c-acm.txt`,
+`chgon153c-ramoops.txt`): LineageOS at about 70 %, 25.4 C. Charging/Fast
+the whole 10 minutes, `st1=03`, input 500 mA at 4.73 V, battery
+4.141 to 4.181 V, battery 25.5 to 25.3 C, charger 24.0-24.2 C. No
+"watchdog pet failed". At the end: "charging off (time up): write ok,
+registers confirm it (chg_en=00, usb_il=01)", dump C with 27 changed
+registers, reboot; LineageOS then charged again (status 2).
+
+Battery gain was small (LineageOS 70 % before and after): with the
+screen and CPUs on, most of the 500 mA goes to the system.
+
+Next, per the plan above: a 30 min run; a run ending near full (does it
+stop at 4.2 V with taper/terminate?); then input above 500 mA. The
+driver should also log or handle the watchdog bark interrupt, and the
+27 changed registers of dump C still need checking one by one.
+
+### Review fixes to patch 0066 (2026-12-13)
+
+A review of the run-3 version found two safety blockers and some
+smaller points; patch 0066 was redone as one commit:
+
+- **Pet only when charging is really on.** The first version petted at
+  the top of `pmi632_check()`, before the battery, voltage and
+  temperature checks, so a check that then paused or faulted had still
+  reset the watchdog. Now `pmi632_wdog_pet()` runs at the end of
+  `pmi632_check()`, only after every check passed and `pmi632_apply()`
+  enabled charging (each write read back), and refuses (WARN) unless
+  `control == CTRL_ON` and not paused. Paused, off, faulted, unbound or
+  hung: no pet, and the bite stops charging.
+- **Charger temperature gate on VBUS, not on "online".** The first
+  version checked the 80 C pause only when `USBIN_PLUGIN_RT_STS` was
+  set, so a charger that was plugged in but not reported online skipped
+  it. `pmi632_vbus_maybe_present()` now skips it only when the plugin
+  status reads 0 **and** USBIN reads below 2.5 V; any failed read counts
+  as present. 2.5 V: a removed source reads near 0 V, while a connected
+  one sagging under load stays well above it (the buck can't run below
+  about 3.6 V). `chg_hot` is kept while VBUS is absent (cleared only by
+  a reading below 70 C, or a new `on`).
+- **No pet after a disable.** `pmi632_check()` runs from the monitor
+  work and once from `on` (`pmi632_control_on()`), both with
+  `chg->lock` held and `control == CTRL_ON`. "Off", faults and
+  `pmi632_stop()` (unbind and shutdown) set another state under that
+  lock, so a pet can't follow them; `pmi632_stop()` also does
+  `cancel_delayed_work_sync()`. "Off" keeps the non-sync cancel (a
+  sync cancel under the lock would deadlock with the monitor; after the
+  unlock it would cancel a following `on`'s monitor), which is safe
+  because of the state check.
+- `regs`: the extra registers have names (`CHGR_STATUS_3`..`6`,
+  `CHGR_INT_*`, `CHGR_CFG2`, `CHGR_ITERM_*`, `CHGR_TERM_CFG`,
+  `DCDC_INT_*`, `USBIN_INT_LATCHED_STS`, `CHGR_CHARGING_PAUSE_CMD`); a
+  `static_assert` checks the line fits in a page.
+- Test init (`chgon_test()`): the 70 C charger stop is skipped only when
+  the USB voltage was read and is below 2.5 V (`CHGON_VBUS_ABSENT_UV`,
+  was: skipped below 4 V or when the read failed); a failed voltage
+  read stops the test.
+
+To retest on hardware (`boot-chgon-153d-ATTENDED.img`, same recipe and
+run steps as above with `NAME=boot-chgon-153d-ATTENDED`): charging
+holds for the full 10 minutes (the pet still lands every 5 s), no
+`watchdog pet failed` and no WARN in the log, and the end of the run
+switches off cleanly. Not yet covered: a pause longer than the bite
+time followed by a resume (does `on` again charge after a bite?), and
+unplug/replug during a run.
 
 ## Summary
 

@@ -1,0 +1,41 @@
+From acb8219587230d909cfc37444bef0e0612a7655d Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 12:09:21 +0000
+Subject: [PATCH 139/143] ASoC: codecs: wcd-common: don't loop on a failed
+ interrupt status read
+
+wcd_interrupt_callback() loops until all three status registers read 0, but
+ignores read errors. If the SoundWire bus goes away in the loop, the values
+of the last good read stay and it never ends. The SoundWire controller's
+interrupt thread then spins, and disable_irq() on it never returns.
+
+Leave the loop when a read fails.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/codecs/wcd-common.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/sound/soc/codecs/wcd-common.c b/sound/soc/codecs/wcd-common.c
+index 9016e9745..dd085583e 100644
+--- a/sound/soc/codecs/wcd-common.c
++++ b/sound/soc/codecs/wcd-common.c
+@@ -130,9 +130,11 @@ int wcd_interrupt_callback(struct sdw_slave *slave, struct irq_domain *slave_irq
+ 
+ 	do {
+ 		handle_nested_irq(irq_find_mapping(slave_irq, 0));
+-		regmap_read(regmap, wcd_intr_status0, &sts1);
+-		regmap_read(regmap, wcd_intr_status1, &sts2);
+-		regmap_read(regmap, wcd_intr_status2, &sts3);
++		/* A failed read leaves the old status: don't loop on it forever */
++		if (regmap_read(regmap, wcd_intr_status0, &sts1) ||
++		    regmap_read(regmap, wcd_intr_status1, &sts2) ||
++		    regmap_read(regmap, wcd_intr_status2, &sts3))
++			break;
+ 
+ 	} while (sts1 || sts2 || sts3);
+ 
+-- 
+2.53.0
+

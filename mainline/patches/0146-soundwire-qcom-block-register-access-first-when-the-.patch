@@ -1,0 +1,124 @@
+From 470517b6df000f9266fb4722cbaad39a417016db Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 14:26:27 +0000
+Subject: [PATCH 146/147] soundwire: qcom: block register access first when the
+ DSP goes
+
+When the ADSP crashes, the LPASS clocks are gone by the time the LPASS
+blocks hear of it. The notifier chain runs suppliers first, which is the
+order needed to restore them, but it left the SoundWire controllers, the
+blocks furthest from the DSP, to the end: they were still accessing their
+registers while the macros waited for their mutexes and the codec driver
+slept for its reset. Such an access can hang the SoC.
+
+Give the controller a second notifier that is called before all others and
+only sets the flag that stops the accesses. The rest of the work has to
+wait for a running interrupt handler, so doing all of it first would keep
+the macros unprotected meanwhile instead. It stays where it is, as does
+the whole order on the way up.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soundwire/qcom.c           | 42 +++++++++++++++++++++++++++---
+ include/sound/qcom-lpass-restart.h |  5 ++++
+ 2 files changed, 44 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 1faf3dfd3..8409c2c77 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -195,6 +195,8 @@ struct qcom_swrm_ctrl {
+ 	u32 max_reg;
+ 	const unsigned int *reg_layout;
+ 	void __iomem *mmio;
++	/* Called before the other LPASS blocks, @lpass_nb after them */
++	struct notifier_block lpass_block_nb;
+ 	struct notifier_block lpass_nb;
+ 	/* Makes @down exclusive with MMIO accesses */
+ 	spinlock_t mmio_lock;
+@@ -1640,9 +1642,16 @@ static int swrm_reg_show(struct seq_file *s_file, void *data)
+ DEFINE_SHOW_ATTRIBUTE(swrm_reg);
+ #endif
+ 
++static int qcom_swrm_lpass_block(struct notifier_block *nb,
++				 unsigned long event, void *data);
+ static int qcom_swrm_lpass_notify(struct notifier_block *nb,
+ 				  unsigned long event, void *data);
+ 
++static void qcom_swrm_lpass_unregister(void *nb)
++{
++	qcom_lpass_restart_unregister(nb);
++}
++
+ static int qcom_swrm_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1789,6 +1798,17 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 
+ 	/* Behind SLIMbus, the registers are not in the LPASS */
+ 	if (ctrl->mmio) {
++		ctrl->lpass_block_nb.notifier_call = qcom_swrm_lpass_block;
++		ctrl->lpass_block_nb.priority = QCOM_LPASS_PRIO_BLOCK_ACCESS;
++		ret = qcom_lpass_restart_register(&ctrl->lpass_block_nb);
++		if (ret)
++			goto err_master_add;
++
++		ret = devm_add_action_or_reset(dev, qcom_swrm_lpass_unregister,
++					       &ctrl->lpass_block_nb);
++		if (ret)
++			goto err_master_add;
++
+ 		ctrl->lpass_nb.notifier_call = qcom_swrm_lpass_notify;
+ 		ctrl->lpass_nb.priority = QCOM_LPASS_PRIO_SOUNDWIRE;
+ 		ret = qcom_lpass_restart_register(&ctrl->lpass_nb);
+@@ -1971,11 +1991,27 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
+-static void qcom_swrm_lpass_down(struct qcom_swrm_ctrl *ctrl)
++/*
++ * The DSP may have crashed, with the clocks gone already, so stop the register
++ * accesses before the other LPASS blocks take their time. What has to wait
++ * follows in qcom_swrm_lpass_down().
++ */
++static int qcom_swrm_lpass_block(struct notifier_block *nb,
++				 unsigned long event, void *data)
+ {
+-	scoped_guard(spinlock_irqsave, &ctrl->mmio_lock)
+-		ctrl->down = true;
++	struct qcom_swrm_ctrl *ctrl = container_of(nb, struct qcom_swrm_ctrl,
++						   lpass_block_nb);
+ 
++	if (event == QCOM_LPASS_DOWN) {
++		scoped_guard(spinlock_irqsave, &ctrl->mmio_lock)
++			ctrl->down = true;
++	}
++
++	return NOTIFY_OK;
++}
++
++static void qcom_swrm_lpass_down(struct qcom_swrm_ctrl *ctrl)
++{
+ 	/* Also waits for a running handler, which can't hang any more */
+ 	disable_irq(ctrl->irq);
+ 
+diff --git a/include/sound/qcom-lpass-restart.h b/include/sound/qcom-lpass-restart.h
+index 765b19618..401573fd0 100644
+--- a/include/sound/qcom-lpass-restart.h
++++ b/include/sound/qcom-lpass-restart.h
+@@ -16,6 +16,11 @@ enum qcom_lpass_restart_event {
+ 	QCOM_LPASS_UP,
+ };
+ 
++/*
++ * For blocks with a notifier of their own, called before all others, that only
++ * stops their register access. It must not wait: the clocks may be gone already.
++ */
++#define QCOM_LPASS_PRIO_BLOCK_ACCESS	40
+ /* Suppliers first, so that each block finds the ones it needs restored */
+ #define QCOM_LPASS_PRIO_FSGEN		30
+ #define QCOM_LPASS_PRIO_MACRO		20
+-- 
+2.53.0
+

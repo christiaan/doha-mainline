@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- TEMPORARY, first boots with a battery only (#302): the level is an
+         estimate from the voltage and charging is off, so a wrong 0 % would
+         switch the phone off even with the cable in. With this, Android never
+         shuts down for an empty battery. Delete this overlay folder and its
+         line in device-test.mk once the level has been compared with
+         LineageOS's. -->
+    <bool name="config_shutdownIfNoPower">false</bool>
+</resources>

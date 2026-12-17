@@ -37,6 +37,14 @@
 # builds (vendor/extra): the output gets an -adbkey suffix and the build
 # number starts with adbkey.; never publish such a build.
 #
+# SELINUX=enforcing (for sync and build; default permissive) makes an image
+# that enforces SELinux from the start (#231): androidboot.selinux on the
+# kernel command line, and -enforcing in the output name. A boot that hangs
+# must come back by itself, so this needs the test helpers and their timer:
+# ADB_KEY, and androidboot.slot_suffix=_b androidboot.doha.timeout=<s> in
+# CMDLINE_EXTRA. SELINUX_NO_RETURN=1 skips that check, for an image whose
+# user can hold the power key (a release); never for an unattended phone.
+#
 # Nothing here flashes anything. Long output goes to $LOGDIR.
 set -euo pipefail
 
@@ -54,6 +62,14 @@ CCACHE=${CCACHE:-$HOME/android/ccache/doha}
 OUTDIR=${OUTDIR:-$HOME/doha/mainline/android}
 LOGDIR=${LOGDIR:-$OUTDIR/logs}
 NAME=${NAME:-m0-$(date +%Y%m%d-%H%M)}
+SELINUX=${SELINUX:-permissive}
+case $SELINUX in
+permissive) ;;
+enforcing)
+	NAME=${NAME%-adbkey}
+	case $NAME in *-enforcing) ;; *) NAME=$NAME-enforcing ;; esac ;;
+*) echo "android/build.sh: SELINUX must be permissive or enforcing" >&2; exit 1 ;;
+esac
 # Builds with a trusted adb key are marked like doha-lineage's (#64, #95)
 [ -z "${ADB_KEY:-}" ] || case $NAME in *-adbkey) ;; *) NAME=$NAME-adbkey ;; esac
 # Same default as mainline/build.sh: appended to cmdline-doha.txt.
@@ -132,7 +148,20 @@ apply_patches() {
 	} | sort -u)
 }
 
+# An enforcing boot that hangs returns to LineageOS only through the timer
+# of the test helpers, which wipes userdata on slot _b and reboots (#231).
+check_return() {
+	[ "$SELINUX" = enforcing ] && [ "${SELINUX_NO_RETURN:-}" != 1 ] || return 0
+	[ -n "${ADB_KEY:-}" ] ||
+		die "SELINUX=enforcing without ADB_KEY: no bring-up timer, a hung boot never returns (SELINUX_NO_RETURN=1 to build it anyway)"
+	[[ " $CMDLINE_EXTRA " =~ " androidboot.doha.timeout="[1-9][0-9]*" " ]] ||
+		die "SELINUX=enforcing needs androidboot.doha.timeout=<seconds> in CMDLINE_EXTRA (SELINUX_NO_RETURN=1 to build without)"
+	[[ " $CMDLINE_EXTRA " == *" androidboot.slot_suffix=_b "* ]] ||
+		die "SELINUX=enforcing needs androidboot.slot_suffix=_b in CMDLINE_EXTRA: doha_return.sh wipes userdata only there (SELINUX_NO_RETURN=1 to build without)"
+}
+
 do_sync() {
+	check_return
 	[ -d "$TREE/.repo" ] || die "no source tree at $TREE (run: $0 tree)"
 	check_idle
 	local img=$KOUT/arch/arm64/boot/Image.gz
@@ -159,6 +188,7 @@ do_sync() {
 	# Kernel: $(cat "$KOUT/include/config/kernel.release") from $KOUT
 	# Image.gz sha256 $(sha256sum < "$img" | cut -d' ' -f1)
 	BOARD_KERNEL_CMDLINE := $cmdline
+	DOHA_SELINUX := $SELINUX
 	EOF
 
 	# Mesa freedreno (M5, #180): prebuilts built by mesa/build-mesa.sh
@@ -291,6 +321,7 @@ do_sync() {
 }
 
 do_build() {
+	check_return
 	[ -d "$TREE/device/motorola/$DEVICE" ] || die "device tree not in $TREE (run: $0 sync)"
 	check_idle
 	[ ! -e "$OUTDIR/$NAME" ] || die "$OUTDIR/$NAME exists; pick another NAME"
@@ -300,6 +331,12 @@ do_build() {
 	else
 		case $NAME in *-adbkey) die "NAME ends in -adbkey but the tree has no adb key" ;; esac
 	fi
+	# SELINUX is set up by sync too. A tree from before #231 has no line.
+	local synced
+	synced=$(sed -n 's/^DOHA_SELINUX := //p' "$TREE/device/motorola/$DEVICE-kernel/kernel.mk") ||
+		die "no kernel.mk in the tree: run sync first"
+	[ "${synced:-permissive}" = "$SELINUX" ] ||
+		die "the tree was synced with SELINUX=${synced:-permissive}, not $SELINUX: run sync again"
 	local bn=
 	case $NAME in *-adbkey) bn=adbkey.$(date +%s) ;; esac
 	docker rm "$CONTAINER" >/dev/null 2>&1 || true
@@ -307,7 +344,8 @@ do_build() {
 	local log=$LOGDIR/$NAME-android.log
 	echo "building in container $CONTAINER, log $log"
 	if ! docker run --rm --name "$CONTAINER" --user "$(id -u):$(id -g)" \
-		-e CCACHE_DIR=/ccache -e HOME=/tmp -e DEVICE="$DEVICE" \
+		-e CCACHE_DIR=/ccache -e HOME=/tmp -e DEVICE="$DEVICE" -e DOHA_SELINUX="$SELINUX" \
+		-e DOHA_NO_RETURN="${SELINUX_NO_RETURN:-}" \
 		${bn:+-e BUILD_NUMBER="$bn"} \
 		-v "$TREE":/src \
 		-v "$CCACHE":/ccache \

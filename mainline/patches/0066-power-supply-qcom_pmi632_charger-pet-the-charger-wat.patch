@@ -1,0 +1,250 @@
+From 7932f58014c131a4e849dafeabae937272aad6ab Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 6 Dec 2026 14:05:36 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: pet the charger watchdog
+
+The bootloader leaves the PMI632 charger watchdog on with "bite
+disables charging" (downstream qpnp-smb5: 64 s bark, 8 s bite). Nothing
+petted it, so charging stopped about 80 s after it was switched on, in
+two attended runs on doha (#153).
+
+Pet it from pmi632_check() only after every check passed and
+pmi632_apply() enabled charging (read back), so the watchdog stays a
+safety net: while paused, after a fault or "off", or if the driver
+stops running, nothing pets it and the PMIC stops charging by itself.
+Every pmi632_check() caller holds the lock and sees CTRL_ON, and all
+disables change that state under the same lock, so no pet can follow
+a disable.
+
+Also skip the charger temperature only while VBUS is clearly gone
+(plugin status clear and USBIN below 2.5 V; a failed read counts as
+present): it read 377 C right after an unplug. Gating on "online" would
+have skipped the 80 C pause for a charger that is plugged in but not
+detected. And add the watchdog, termination, pause and interrupt
+status registers, with names, to the regs test attribute.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 116 ++++++++++++++++++++-
+ 1 file changed, 112 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 80bb2eba2..8fd9a9b1a 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -49,14 +49,28 @@
+ #define  CHGR_STATE_MASK		GENMASK(2, 0)
+ #define CHGR_STATUS_2			0x007
+ #define  CHGR_STATUS_2_BAT_OV		BIT(1)
++#define CHGR_STATUS_3			0x008
++#define CHGR_STATUS_4			0x009
++#define CHGR_STATUS_5			0x00b
++#define CHGR_STATUS_6			0x00c
+ #define CHGR_STATUS_7			0x00d
+ #define  CHGR_BAT_TEMP_HOT_SOFT		BIT(5)
+ #define  CHGR_BAT_TEMP_COLD_SOFT	BIT(4)
+ #define  CHGR_BAT_TEMP_TOO_HOT		BIT(3)
+ #define  CHGR_BAT_TEMP_TOO_COLD		BIT(2)
++#define CHGR_INT_RT_STS			0x010
++#define CHGR_INT_LATCHED_STS		0x018
++#define CHGR_CFG2			0x051	/* enable source/polarity */
+ #define CHGR_CHARGING_ENABLE_CMD	0x042
+ #define  CHGR_CHARGING_ENABLE_BIT	BIT(0)
++#define CHGR_CHARGING_PAUSE_CMD		0x043
+ #define CHGR_FAST_CHARGE_CURRENT_CFG	0x061
++/* ADC termination thresholds, MSB/LSB each */
++#define CHGR_ITERM_HI_MSB		0x067
++#define CHGR_ITERM_HI_LSB		0x068
++#define CHGR_ITERM_LO_MSB		0x069
++#define CHGR_ITERM_LO_LSB		0x06a
++#define CHGR_TERM_CFG			0x06c
+ #define CHGR_FLOAT_VOLTAGE_CFG		0x070
+ #define CHGR_JEITA_EN_CFG		0x090
+ #define CHGR_SAFETY_TIMER_EN_CFG	0x0a0
+@@ -65,6 +79,8 @@
+ #define DCDC_ICL_MAX_STATUS		0x106
+ #define DCDC_ICL_STATUS			0x107
+ #define DCDC_POWER_PATH_STATUS		0x10b
++#define DCDC_INT_RT_STS			0x110
++#define DCDC_INT_LATCHED_STS		0x118
+ 
+ #define BATIF_INT_RT_STS		0x210
+ #define  BATIF_BAT_TERMINAL_MISSING	BIT(5)
+@@ -73,6 +89,7 @@
+ #define USBIN_APSD_RESULT		0x308
+ #define USBIN_INT_RT_STS		0x310
+ #define  USBIN_PLUGIN_RT_STS		BIT(4)
++#define USBIN_INT_LATCHED_STS		0x318
+ #define USBIN_CMD_IL			0x340
+ #define  USBIN_SUSPEND_BIT		BIT(0)
+ #define USBIN_CMD_ICL_OVERRIDE		0x342
+@@ -125,11 +142,35 @@ enum {
+ /* Charger (SMB) temperature limit, stock qcom,charger-temp-max 80 C */
+ #define CHG_TEMP_MAX		800
+ #define CHG_TEMP_RESUME		700
++/*
++ * USBIN below this, with the plugin status also clear, counts as no VBUS
++ * (for the charger temperature only). A removed source reads near 0 V
++ * within a tick; a source that is still connected but sagging under load
++ * stays well above it (the buck can't run from USBIN below about 3.6 V
++ * anyway), so it can't make the charger temperature check skip.
++ */
++#define VBUS_ABSENT_UV		2500000
+ /* Battery voltage above the float voltage that counts as a fault */
+ #define VBAT_OV_MARGIN_UV	100000
+ 
+ #define MONITOR_PERIOD		msecs_to_jiffies(5000)
+ 
++/*
++ * The charger watchdog in the MISC block. The bootloader/LineageOS leave
++ * it on with "bite disables charging" (downstream qpnp-smb5: 64 s bark,
++ * 8 s bite), so charging stopped about 80 s after we switched it on
++ * (#153, 2026-12-06). It is kept as a safety net: pmi632_check() pets it
++ * only after all its checks passed and pmi632_apply() enabled charging
++ * (read back), so every MONITOR_PERIOD while charging is on. While
++ * paused, after a fault or "off", or if this driver stops running, nothing
++ * pets it and the PMIC stops charging by itself at the bite.
++ */
++#define MISC_WDOG_PET		0x643
++#define  MISC_WDOG_PET_BIT	BIT(0)
++#define MISC_INT_RT_STS		0x610
++#define MISC_WD_CFG		0x651
++#define MISC_SNARL_BARK_BITE_CFG	0x653
++
+ /*
+  * doha's qcom,mmi-temp-zones (trinket-doha-common-overlay.dtsi):
+  * <0 4200 776 0> <10 4200 1940 776> <15 0 1940 1940> <45 4200 3000 2500>
+@@ -254,6 +295,23 @@ static int pmi632_usb_online(struct pmi632_chg *chg)
+ 	return !!(rt & USBIN_PLUGIN_RT_STS);
+ }
+ 
++/*
++ * False only if VBUS is clearly gone: the plugin status reads 0 and USBIN
++ * reads below VBUS_ABSENT_UV. A failed read counts as present, and so does
++ * a plugged-in charger that isn't "online" (type not detected, input
++ * suspended by us) as long as its voltage is there.
++ */
++static bool pmi632_vbus_maybe_present(struct pmi632_chg *chg)
++{
++	int uv;
++
++	if (pmi632_usb_online(chg) != 0)
++		return true;
++	if (pmi632_iio(chg->usbin_v, &uv))
++		return true;
++	return uv >= VBUS_ABSENT_UV;
++}
++
+ static int pmi632_status(struct pmi632_chg *chg)
+ {
+ 	unsigned int st;
+@@ -390,6 +448,26 @@ static int pmi632_apply(struct pmi632_chg *chg, const struct pmi632_zone *z)
+ 	return ret;
+ }
+ 
++/*
++ * Called with chg->lock held, only from pmi632_check() right after
++ * pmi632_apply() succeeded. All callers of pmi632_check() hold the lock
++ * and see CTRL_ON, and "off", faults and pmi632_stop() switch control away
++ * under the same lock, so no pet can follow a disable. A failed pet is
++ * only logged: the bite then stops charging, the safe direction.
++ */
++static void pmi632_wdog_pet(struct pmi632_chg *chg)
++{
++	int ret;
++
++	lockdep_assert_held(&chg->lock);
++	if (WARN_ON_ONCE(chg->control != CTRL_ON || chg->paused))
++		return;
++	ret = regmap_write(chg->regmap, chg->base + MISC_WDOG_PET,
++			   MISC_WDOG_PET_BIT);
++	if (ret)
++		dev_warn_ratelimited(chg->dev, "watchdog pet failed (%d)\n", ret);
++}
++
+ /*
+  * Called with chg->lock held, control == CTRL_ON. Returns true if the state
+  * changed (for power_supply_changed()).
+@@ -438,9 +516,15 @@ static bool pmi632_check(struct pmi632_chg *chg)
+ 	/*
+ 	 * Charger temperature: pause above 80 C, resume below 70 C. If it
+ 	 * can't be read, keep the last decision (the charger also has its
+-	 * own thermal regulation).
++	 * own thermal regulation). Without VBUS the reading is meaningless
++	 * (377 C was seen right after an unplug) and nothing can charge,
++	 * so it is skipped only while VBUS is clearly gone
++	 * (pmi632_vbus_maybe_present()). chg_hot is then kept as it was: a
++	 * charger paused for its temperature stays paused until a reading
++	 * below 70 C with VBUS back. (A bogus hot reading at the unplug
++	 * thus only shows as the pause reason while unplugged.)
+ 	 */
+-	if (!pmi632_iio(chg->chg_temp, &ctemp)) {
++	if (pmi632_vbus_maybe_present(chg) && !pmi632_iio(chg->chg_temp, &ctemp)) {
+ 		ctemp /= 100;
+ 		if (ctemp >= CHG_TEMP_MAX)
+ 			chg->chg_hot = true;
+@@ -482,6 +566,8 @@ static bool pmi632_check(struct pmi632_chg *chg)
+ 	chg->applied = true;
+ 	chg->paused = false;
+ 	chg->reason[0] = 0;
++	/* All checks passed and charging is enabled (read back): pet */
++	pmi632_wdog_pet(chg);
+ 	if (was_paused)
+ 		dev_info(chg->dev, "charging resumed at %d.%d C\n", temp / 10,
+ 			 abs(temp % 10));
+@@ -594,7 +680,8 @@ static ssize_t charge_control_store(struct device *dev,
+ 		/*
+ 		 * No cancel_delayed_work_sync() after the unlock: an "on" in
+ 		 * between would lose its monitor. The monitor takes the lock
+-		 * and ends itself once control isn't CTRL_ON.
++		 * and ends itself once control isn't CTRL_ON, so it can't
++		 * pet the watchdog after this either (pmi632_wdog_pet()).
+ 		 */
+ 		mutex_lock(&chg->lock);
+ 		ret = pmi632_charge_off(chg);
+@@ -625,13 +712,32 @@ static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
+ 			 char *buf)
+ {
+ 	static const struct {
+-		const char *name;
++		char name[12];
+ 		u16 off;
+ 	} r[] = {
+ 		{ "chg_en", CHGR_CHARGING_ENABLE_CMD },
++		{ "pause", CHGR_CHARGING_PAUSE_CMD },
++		{ "misc_rt", MISC_INT_RT_STS },
++		{ "wd_cfg", MISC_WD_CFG },
++		{ "wd_bb", MISC_SNARL_BARK_BITE_CFG },
+ 		{ "st1", CHGR_STATUS_1 },
+ 		{ "st2", CHGR_STATUS_2 },
++		{ "st3", CHGR_STATUS_3 },
++		{ "st4", CHGR_STATUS_4 },
++		{ "st5", CHGR_STATUS_5 },
++		{ "st6", CHGR_STATUS_6 },
+ 		{ "st7", CHGR_STATUS_7 },
++		{ "chgr_rt", CHGR_INT_RT_STS },
++		{ "chgr_lat", CHGR_INT_LATCHED_STS },
++		{ "cfg2", CHGR_CFG2 },
++		{ "iterm_hi", CHGR_ITERM_HI_MSB },
++		{ "iterm_hi2", CHGR_ITERM_HI_LSB },
++		{ "iterm_lo", CHGR_ITERM_LO_MSB },
++		{ "iterm_lo2", CHGR_ITERM_LO_LSB },
++		{ "term_cfg", CHGR_TERM_CFG },
++		{ "dcdc_rt", DCDC_INT_RT_STS },
++		{ "dcdc_lat", DCDC_INT_LATCHED_STS },
++		{ "usb_lat", USBIN_INT_LATCHED_STS },
+ 		{ "fcc", CHGR_FAST_CHARGE_CURRENT_CFG },
+ 		{ "fv", CHGR_FLOAT_VOLTAGE_CFG },
+ 		{ "jeita", CHGR_JEITA_EN_CFG },
+@@ -650,6 +756,8 @@ static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
+ 		{ "icl_opt", USBIN_ICL_OPTIONS },
+ 		{ "icl_cfg", USBIN_CURRENT_LIMIT_CFG },
+ 	};
++	/* Each entry prints at most name + "=xx " (4) */
++	static_assert(ARRAY_SIZE(r) * (sizeof(r[0].name) + 4) < PAGE_SIZE);
+ 	struct pmi632_chg *chg = power_supply_get_drvdata(to_power_supply(dev));
+ 	unsigned int v;
+ 	ssize_t n = 0;
+-- 
+2.53.0
+

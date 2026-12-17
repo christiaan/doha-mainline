@@ -1,0 +1,31 @@
+From 99afbb77b87e6ba7d3d46e5892118a0cce273859 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 19:04:17 +0000
+Subject: [PATCH 163/163] media: i2c: s5k2x5: the test pattern register works
+
+The comment said that the register was only known from related sensors.
+On the Moto G8 Plus it gives the colour bars in the order that the GRBG
+Bayer order calls for, and the PN9 pattern without a bit error in a
+frame. The solid colour is black.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/s5k2x5.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/s5k2x5.c b/drivers/media/i2c/s5k2x5.c
+index a3b6ac588..6626be035 100644
+--- a/drivers/media/i2c/s5k2x5.c
++++ b/drivers/media/i2c/s5k2x5.c
+@@ -60,7 +60,7 @@
+ #define S5K2X5_REG_VTS			CCI_REG16(0x0340)
+ #define S5K2X5_VTS_MAX			0xffff
+ 
+-/* The CCS register; not seen in use on this sensor, only on its relatives */
++/* The CCS register. The solid colour is black, its colours are not set */
+ #define S5K2X5_REG_TEST_PATTERN		CCI_REG16(0x0600)
+ 
+ #define S5K2X5_WIDTH			2880
+-- 
+2.53.0
+

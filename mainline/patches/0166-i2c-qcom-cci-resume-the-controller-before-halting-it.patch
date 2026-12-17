@@ -1,0 +1,53 @@
+From 590b4f72682ee33cd1b6f975b51c83314d5a6422 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 19:12:22 +0000
+Subject: [PATCH 166/167] i2c: qcom-cci: resume the controller before halting
+ it in remove
+
+cci_remove() halts each master, which writes a register and waits for an
+interrupt. The controller suspends a second after its last transfer, so
+normally its clocks and power domain are off by then, and the write can
+hang the bus.
+
+Resume it first. Suspend it at the end, as the device-managed runtime PM
+cleanup only marks the device as suspended and would leave the clocks on.
+If resuming fails, only delete the adapters.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/i2c/busses/i2c-qcom-cci.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-qcom-cci.c b/drivers/i2c/busses/i2c-qcom-cci.c
+index 476526b09..0318381b8 100644
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -814,14 +814,23 @@ static int cci_probe(struct platform_device *pdev)
+ static void cci_remove(struct platform_device *pdev)
+ {
+ 	struct cci *cci = platform_get_drvdata(pdev);
+-	int i;
++	int ret, i;
++
++	/* Halting writes registers, which needs the clocks and power domain */
++	ret = pm_runtime_resume_and_get(cci->dev);
++	if (ret < 0)
++		dev_err(cci->dev, "failed to resume: %d\n", ret);
+ 
+ 	for (i = 0; i < cci->data->num_masters; i++) {
+ 		if (cci->master[i].cci) {
+ 			i2c_del_adapter(&cci->master[i].adap);
+-			cci_halt(cci, i);
++			if (ret >= 0)
++				cci_halt(cci, i);
+ 		}
+ 	}
++
++	if (ret >= 0)
++		pm_runtime_put_sync_suspend(cci->dev);
+ }
+ 
+ static const struct cci_data cci_v1_data = {
+-- 
+2.53.0
+

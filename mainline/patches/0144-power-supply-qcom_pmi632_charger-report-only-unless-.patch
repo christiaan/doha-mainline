@@ -1,0 +1,138 @@
+From 916fc20f064e92310c54b20001bada8a0c9878b0 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 13:37:01 +0000
+Subject: [PATCH 144/145] power: supply: qcom_pmi632_charger: report only
+ unless allowed
+
+Android needs the battery supply in every boot, so the driver gets built
+in there. Any process that may write sysfs could then switch charging on,
+and charging from Android hasn't been tested: the watchdog isn't petted in
+suspend, for one. So make control of the charger an explicit choice at
+boot, qcom_pmi632_charger.allow_control=1.
+
+Without it charge_control and the writable limits return -EPERM. Probe and
+the property reads never wrote a charger register, but that is easy to
+break later, so the two functions that do write one check the parameter
+as well.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/Kconfig               |  7 +++--
+ drivers/power/supply/qcom_pmi632_charger.c | 32 ++++++++++++++++++----
+ 2 files changed, 31 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 14e4634d0..611d0d437 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1191,9 +1191,10 @@ config CHARGER_QCOM_PMI632
+ 	  charger in the Qualcomm PMI632 PMIC (SMB5 family), with a
+ 	  voltage-based battery estimate. It reports the charger and battery
+ 	  state from read-only registers and leaves the charger as the
+-	  bootloader set it up until charging is switched on through the
+-	  charge_control attribute; it then charges with conservative limits
+-	  and software temperature zones.
++	  bootloader set it up. With qcom_pmi632_charger.allow_control=1,
++	  charging can be switched on through the charge_control attribute;
++	  it then charges with conservative limits and software temperature
++	  zones. Without it the driver only reports.
+ 
+ config FUEL_GAUGE_MM8013
+ 	tristate "Mitsumi MM8013 fuel gauge driver"
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 8fd9a9b1a..ed5e05656 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -5,6 +5,9 @@
+  * estimate. Written for the Motorola Moto G8 Plus (doha).
+  *
+  * Safety model:
++ *  - Report only by default: unless the module parameter allow_control is
++ *    set at boot (or module load), requests to control the charger are
++ *    refused and the two functions that write its registers do nothing.
+  *  - Probe and every property read only read registers. Until user space
+  *    asks for it, the driver writes nothing and the charger keeps whatever
+  *    the bootloader programmed ("hands-off").
+@@ -214,6 +217,17 @@ enum pmi632_control {
+ 	CTRL_OFF,	/* charging disabled by us */
+ };
+ 
++/*
++ * Report only unless set (qcom_pmi632_charger.allow_control=1 on the kernel
++ * command line). Read-only in sysfs, so it can't be changed at run time. It
++ * is checked where user space asks, for a clear error, and again in the only
++ * two functions that write a charger register: pmi632_update() and
++ * pmi632_wdog_pet().
++ */
++static bool allow_control;
++module_param(allow_control, bool, 0444);
++MODULE_PARM_DESC(allow_control, "Accept charge control from user space (default: no, report only)");
++
+ struct pmi632_chg {
+ 	struct device *dev;
+ 	struct regmap *regmap;
+@@ -245,6 +259,8 @@ static int pmi632_read(struct pmi632_chg *chg, u16 off, unsigned int *val)
+ 
+ static int pmi632_update(struct pmi632_chg *chg, u16 off, u8 mask, u8 val)
+ {
++	if (!allow_control)
++		return -EPERM;
+ 	return regmap_update_bits(chg->regmap, chg->base + off, mask, val);
+ }
+ 
+@@ -460,7 +476,7 @@ static void pmi632_wdog_pet(struct pmi632_chg *chg)
+ 	int ret;
+ 
+ 	lockdep_assert_held(&chg->lock);
+-	if (WARN_ON_ONCE(chg->control != CTRL_ON || chg->paused))
++	if (WARN_ON_ONCE(!allow_control || chg->control != CTRL_ON || chg->paused))
+ 		return;
+ 	ret = regmap_write(chg->regmap, chg->base + MISC_WDOG_PET,
+ 			   MISC_WDOG_PET_BIT);
+@@ -671,6 +687,8 @@ static ssize_t charge_control_store(struct device *dev,
+ 	struct pmi632_chg *chg = power_supply_get_drvdata(to_power_supply(dev));
+ 	int ret = 0;
+ 
++	if (!allow_control)
++		return -EPERM;
+ 	if (sysfs_streq(buf, "on")) {
+ 		mutex_lock(&chg->lock);
+ 		if (chg->control != CTRL_ON)
+@@ -874,6 +892,8 @@ static int pmi632_chg_set(struct power_supply *psy,
+ {
+ 	struct pmi632_chg *chg = power_supply_get_drvdata(psy);
+ 
++	if (!allow_control)
++		return -EPERM;
+ 	mutex_lock(&chg->lock);
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+@@ -895,8 +915,9 @@ static int pmi632_chg_set(struct power_supply *psy,
+ static int pmi632_chg_writeable(struct power_supply *psy,
+ 				enum power_supply_property psp)
+ {
+-	return psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT ||
+-	       psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE;
++	return allow_control &&
++	       (psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT ||
++		psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE);
+ }
+ 
+ static const struct power_supply_desc pmi632_chg_desc = {
+@@ -1101,10 +1122,11 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 		ret = pmi632_read(chg, CHGR_STATUS_1, &st1);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "registers unreadable\n");
+-	dev_info(dev, "type %#x/%#x, bootloader state: enable %u, float %u uV, fast charge %u uA, state %u; hands-off\n",
++	dev_info(dev, "type %#x/%#x, bootloader state: enable %u, float %u uV, fast charge %u uA, state %u; hands-off%s\n",
+ 		 type, subtype, (unsigned int)(en & CHGR_CHARGING_ENABLE_BIT),
+ 		 FV_MIN_UV + fv * FV_STEP_UV, fcc * FCC_STEP_UA,
+-		 (unsigned int)(st1 & CHGR_STATE_MASK));
++		 (unsigned int)(st1 & CHGR_STATE_MASK),
++		 allow_control ? "" : ", report only");
+ 
+ 	cfg.drv_data = chg;
+ 	cfg.fwnode = dev_fwnode(dev);
+-- 
+2.53.0
+

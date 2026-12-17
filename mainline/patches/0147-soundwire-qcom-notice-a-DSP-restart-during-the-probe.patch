@@ -1,0 +1,138 @@
+From 7486a310a73a01e485d96394baf6626cdf405526 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 14:26:44 +0000
+Subject: [PATCH 147/147] soundwire: qcom: notice a DSP restart during the
+ probe
+
+The controller registered for the DSP's restarts at the end of its probe,
+after up to half a second of register accesses and waiting. A crash in that
+time left those accesses unprotected, and if the DSP was already back by
+then, the driver never learned that its controller had lost all state. If
+it registered just before runtime PM was enabled, the notifier failed to
+resume the device for the reset.
+
+Register the notifier that only stops the accesses before the first one.
+Its flag stays set until the second notifier clears it, so at the end of
+the probe it also tells about a restart that came and went. The probe then
+is deferred, and runs again once the DSP's driver has bound. Errors on the
+way there are deferred too, as the registers read as 0 in the meantime.
+
+Register the second notifier after runtime PM is enabled, with the device
+held active, because waiting for a restart in progress can take longer than
+the autosuspend delay.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soundwire/qcom.c | 66 ++++++++++++++++++++++++++++------------
+ 1 file changed, 46 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 8409c2c77..3c7058df0 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1715,6 +1715,24 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 		goto err_init;
+ 	}
+ 
++	/*
++	 * From here on the registers are accessed. If the DSP goes during the
++	 * probe, this only stops the accesses, and the probe fails at its end.
++	 * Behind SLIMbus, the registers are not in the LPASS.
++	 */
++	if (ctrl->mmio) {
++		ctrl->lpass_block_nb.notifier_call = qcom_swrm_lpass_block;
++		ctrl->lpass_block_nb.priority = QCOM_LPASS_PRIO_BLOCK_ACCESS;
++		ret = qcom_lpass_restart_register(&ctrl->lpass_block_nb);
++		if (ret)
++			return ret;
++
++		ret = devm_add_action_or_reset(dev, qcom_swrm_lpass_unregister,
++					       &ctrl->lpass_block_nb);
++		if (ret)
++			return ret;
++	}
++
+ 	clk_prepare_enable(ctrl->hclk);
+ 
+ 	ctrl->dev = dev;
+@@ -1796,26 +1814,6 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_master_add;
+ 
+-	/* Behind SLIMbus, the registers are not in the LPASS */
+-	if (ctrl->mmio) {
+-		ctrl->lpass_block_nb.notifier_call = qcom_swrm_lpass_block;
+-		ctrl->lpass_block_nb.priority = QCOM_LPASS_PRIO_BLOCK_ACCESS;
+-		ret = qcom_lpass_restart_register(&ctrl->lpass_block_nb);
+-		if (ret)
+-			goto err_master_add;
+-
+-		ret = devm_add_action_or_reset(dev, qcom_swrm_lpass_unregister,
+-					       &ctrl->lpass_block_nb);
+-		if (ret)
+-			goto err_master_add;
+-
+-		ctrl->lpass_nb.notifier_call = qcom_swrm_lpass_notify;
+-		ctrl->lpass_nb.priority = QCOM_LPASS_PRIO_SOUNDWIRE;
+-		ret = qcom_lpass_restart_register(&ctrl->lpass_nb);
+-		if (ret)
+-			goto err_master_add;
+-	}
+-
+ 	dev_dbg(dev, "Qualcomm Soundwire controller v%x.%x.%x registered\n",
+ 		(ctrl->version >> 24) & 0xff, (ctrl->version >> 16) & 0xff,
+ 		ctrl->version & 0xffff);
+@@ -1823,9 +1821,28 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 	pm_runtime_set_autosuspend_delay(dev, 3000);
+ 	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_mark_last_busy(dev);
++	pm_runtime_get_noresume(dev);
+ 	pm_runtime_set_active(dev);
+ 	pm_runtime_enable(dev);
+ 
++	/* After runtime PM is on, which the notifier needs */
++	if (ctrl->mmio) {
++		ctrl->lpass_nb.notifier_call = qcom_swrm_lpass_notify;
++		ctrl->lpass_nb.priority = QCOM_LPASS_PRIO_SOUNDWIRE;
++		ret = qcom_lpass_restart_register(&ctrl->lpass_nb);
++		if (ret)
++			goto err_pm;
++
++		/* The DSP went before that. It may be back, but nobody reset us */
++		if (READ_ONCE(ctrl->down)) {
++			qcom_lpass_restart_unregister(&ctrl->lpass_nb);
++			ret = -EPROBE_DEFER;
++			goto err_pm;
++		}
++	}
++
++	pm_runtime_put_autosuspend(dev);
++
+ #ifdef CONFIG_DEBUG_FS
+ 	ctrl->debugfs = debugfs_create_dir("qualcomm-sdw", ctrl->bus.debugfs);
+ 	debugfs_create_file("qualcomm-registers", 0400, ctrl->debugfs, ctrl,
+@@ -1834,11 +1851,20 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 
+ 	return 0;
+ 
++err_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_set_suspended(dev);
++	pm_runtime_put_noidle(dev);
++	pm_runtime_dont_use_autosuspend(dev);
+ err_master_add:
+ 	sdw_bus_master_delete(&ctrl->bus);
+ err_clk:
+ 	clk_disable_unprepare(ctrl->hclk);
+ err_init:
++	/* Whatever failed, it may be because the registers read as 0 */
++	if (READ_ONCE(ctrl->down))
++		ret = -EPROBE_DEFER;
++
+ 	return ret;
+ }
+ 
+-- 
+2.53.0
+

@@ -44,11 +44,14 @@ include $(KERNEL_PATH)/kernel.mk
 # looks for fstab.doha and init.doha.rc by it. boot_devices: first-stage
 # init only creates /dev/block/by-name/ for this device; on mainline the
 # eMMC is /sys/devices/platform/soc@0/4744000.mmc (the 4.14 kernel used
-# soc/4744000.sdhci). Permissive until M4 (bring-up rule in the doc).
+# soc/4744000.sdhci). kernel.mk also sets DOHA_SELINUX from build.sh's
+# SELINUX (#231). init only honours "permissive"; anything else, also an
+# empty value, means enforcing.
+DOHA_SELINUX ?= permissive
 BOARD_KERNEL_CMDLINE += \
     androidboot.hardware=doha \
     androidboot.boot_devices=soc@0/4744000.mmc \
-    androidboot.selinux=permissive
+    androidboot.selinux=$(DOHA_SELINUX)
 # Kernel firmware loads (request_firmware, no user helper) also look in
 # /vendor/firmware, where Android keeps firmware; touch (device.mk) first.
 BOARD_KERNEL_CMDLINE += \
@@ -157,8 +160,8 @@ WIFI_HAL_INTERFACE_COMBINATIONS := {{{STA}, 1}, {{AP}, 1}}, {{{STA}, 1}, {{P2P},
 DEVICE_MANIFEST_FILE := $(DEVICE_PATH)/manifest.xml
 
 # SELinux (#231): our services, devices and labels on top of the platform
-# policy and the generic system/sepolicy/vendor domains. Still permissive by
-# BOARD_KERNEL_CMDLINE above until the policy has run enforcing.
+# policy and the generic system/sepolicy/vendor domains. Permissive or
+# enforcing by BOARD_KERNEL_CMDLINE above (build.sh: SELINUX=enforcing).
 BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/vendor
 SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/system_ext/private
 

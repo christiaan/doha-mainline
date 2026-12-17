@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Keeps the status bar's content out of the rounded corners; the
+         value of the LineageOS build's dohaSystemUIOverlay. -->
+    <dimen name="rounded_corner_content_padding">14dp</dimen>
+</resources>

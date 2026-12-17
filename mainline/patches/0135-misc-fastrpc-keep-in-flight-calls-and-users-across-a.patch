@@ -1,0 +1,75 @@
+From cbf080c62b4240e9f49a6ccfc6e6719883111f64 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 11:00:18 +0000
+Subject: [PATCH 7/8] misc: fastrpc: keep in-flight calls and users across a
+ channel removal
+
+"misc: fastrpc: drop the DSP-response reference on channel removal" and
+"misc: fastrpc: fix context leak and hang on signal-interrupted invoke"
+free the buffers of calls in flight as soon as the channel is removed.
+That's before the remote processor is powered off, so a crashed ADSP may
+still access them: on a Glymur CRD it then came back with a NoC error and
+stayed offline. The buffers also belong to the compute-cb devices, which
+fastrpc_rpmsg_remove() destroys right after, so a later free uses a
+freed device. The old leak of those contexts hid both.
+
+Go back to leaking them, and also keep each fastrpc_user, as its mmaps
+and maps have the same problem when no call is in flight. The cost is
+what the open files had mapped, once per ADSP restart.
+
+The proper fixes are on the list but not merged (December 2026), and
+depend on changes queued for 7.5. Drop this commit when they are in:
+"misc: fastrpc: Keep compute-cb devices across channel removal" and
+"misc: fastrpc: Drop in-flight contexts only after the DSP has shut down".
+
+Link: https://lore.kernel.org/all/20261213144138.99522-1-shengchao.guo@oss.qualcomm.com/
+Link: https://lore.kernel.org/all/20261216-b4-fastrpc-ssr-defer-v1-0-f8c02fdbc0e1@oss.qualcomm.com/
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/misc/fastrpc.c | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 1ccb74573..2bdf7271f 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -2638,24 +2638,29 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
+ 				  cctx->vmperms, cctx->vmcount);
+ }
+ 
++/*
++ * The channel goes away before the DSP is stopped, and the compute-cb devices
++ * go away with it. Neither the buffers the DSP may still use nor anything else
++ * allocated against a compute-cb device can be freed after this point, so keep
++ * the DSP-response reference of the calls in flight and a reference on the
++ * user. This leaks what each open file had mapped, once per DSP restart.
++ */
+ static void fastrpc_notify_users(struct fastrpc_user *user)
+ {
+ 	struct fastrpc_invoke_ctx *ctx;
+ 
++	/* Already being freed if this fails; it is waiting for cctx->lock */
++	if (!kref_get_unless_zero(&user->refcount))
++		return;
++
+ 	spin_lock(&user->lock);
+ 	list_for_each_entry(ctx, &user->pending, node) {
+ 		ctx->retval = -EPIPE;
+ 		complete(&ctx->work);
+-		fastrpc_context_schedule_put_work(ctx);
+ 	}
+-	/*
+-	 * Invoker ref for a parked context is released by fastrpc_user_free()
+-	 * or fastrpc_device_release(); this only drops the worker ref.
+-	 */
+ 	list_for_each_entry(ctx, &user->interrupted, node) {
+ 		ctx->retval = -EPIPE;
+ 		complete(&ctx->work);
+-		fastrpc_context_schedule_put_work(ctx);
+ 	}
+ 	spin_unlock(&user->lock);
+ }
+-- 
+2.53.0
+

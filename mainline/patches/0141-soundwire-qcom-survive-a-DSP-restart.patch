@@ -1,0 +1,300 @@
+From d57e17b2f1dd57d4c7e2a43a8392f0e4927a08c2 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 12:09:21 +0000
+Subject: [PATCH 141/143] soundwire: qcom: survive a DSP restart
+
+The controllers in the LPASS run on a clock that depends on the DSP, see
+"ASoC: qcom: lpass macros: survive a DSP restart". After an ADSP restart a
+register read of the unclocked controller returned 0 when the LPASS was
+idle, and never returned while a playback stream was open.
+
+When the DSP goes down, block all MMIO accesses (under a spinlock, so none
+is under way when the clocks go), keep the interrupt off and mark the
+devices as unattached. Writes to devices then pretend to succeed, so that
+open streams can be shut down in the usual order.
+
+When the clocks are back, reset and set up the controller in full and
+enumerate the devices again. Runtime resume already did this for devices
+that need it after a clock stop, so share the code. Also read the active
+register bank after such a reset, as probe does: if an odd number of bank
+switches came before it, the driver's idea of it is wrong.
+
+A resume without the clock now fails instead of going on without it.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soundwire/Kconfig |   1 +
+ drivers/soundwire/qcom.c  | 158 +++++++++++++++++++++++++++++++++-----
+ 2 files changed, 140 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/soundwire/Kconfig b/drivers/soundwire/Kconfig
+index 196a7daaa..b4b6538c4 100644
+--- a/drivers/soundwire/Kconfig
++++ b/drivers/soundwire/Kconfig
+@@ -51,6 +51,7 @@ config SOUNDWIRE_QCOM
+ 	tristate "Qualcomm SoundWire Master driver"
+ 	imply SLIMBUS
+ 	depends on SND_SOC
++	select SND_SOC_LPASS_MACRO_COMMON
+ 	help
+ 	  SoundWire Qualcomm Master driver.
+ 	  If you have an Qualcomm platform which has a SoundWire Master then
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index a4cb62897..1faf3dfd3 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -19,6 +19,7 @@
+ #include <linux/soundwire/sdw.h>
+ #include <linux/soundwire/sdw_registers.h>
+ #include <sound/pcm_params.h>
++#include <sound/qcom-lpass-restart.h>
+ #include <sound/soc.h>
+ #include "bus.h"
+ 
+@@ -194,6 +195,13 @@ struct qcom_swrm_ctrl {
+ 	u32 max_reg;
+ 	const unsigned int *reg_layout;
+ 	void __iomem *mmio;
++	struct notifier_block lpass_nb;
++	/* Makes @down exclusive with MMIO accesses */
++	spinlock_t mmio_lock;
++	/* The DSP is down: no clocks, an MMIO access could hang the SoC */
++	bool down;
++	/* The controller lost its state and needs a full reset */
++	bool reset_needed;
+ 	struct reset_control *audio_cgcr;
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *debugfs;
+@@ -425,6 +433,13 @@ static int qcom_swrm_ahb_reg_write(struct qcom_swrm_ctrl *ctrl,
+ static int qcom_swrm_cpu_reg_read(struct qcom_swrm_ctrl *ctrl, int reg,
+ 				  u32 *val)
+ {
++	guard(spinlock_irqsave)(&ctrl->mmio_lock);
++
++	if (ctrl->down) {
++		*val = 0;
++		return SDW_CMD_FAIL;
++	}
++
+ 	*val = readl(ctrl->mmio + reg);
+ 	return SDW_CMD_OK;
+ }
+@@ -432,7 +447,11 @@ static int qcom_swrm_cpu_reg_read(struct qcom_swrm_ctrl *ctrl, int reg,
+ static int qcom_swrm_cpu_reg_write(struct qcom_swrm_ctrl *ctrl, int reg,
+ 				   int val)
+ {
+-	writel(val, ctrl->mmio + reg);
++	guard(spinlock_irqsave)(&ctrl->mmio_lock);
++
++	if (!ctrl->down)
++		writel(val, ctrl->mmio + reg);
++
+ 	return SDW_CMD_OK;
+ }
+ 
+@@ -1033,6 +1052,14 @@ static enum sdw_command_response qcom_swrm_xfer_msg(struct sdw_bus *bus,
+ 	struct qcom_swrm_ctrl *ctrl = to_qcom_sdw(bus);
+ 	int ret, i, len;
+ 
++	/*
++	 * Let writes pass, so that streams can be shut down in the usual
++	 * order. The devices are enumerated and set up again when the DSP is
++	 * back.
++	 */
++	if (READ_ONCE(ctrl->down))
++		return msg->flags == SDW_MSG_FLAG_READ ? SDW_CMD_IGNORED : SDW_CMD_OK;
++
+ 	if (msg->page) {
+ 		if (ctrl->page1_cache[msg->dev_num] != msg->addr_page1) {
+ 			ret = qcom_swrm_cmd_fifo_wr_cmd(ctrl, msg->addr_page1,
+@@ -1613,6 +1640,9 @@ static int swrm_reg_show(struct seq_file *s_file, void *data)
+ DEFINE_SHOW_ATTRIBUTE(swrm_reg);
+ #endif
+ 
++static int qcom_swrm_lpass_notify(struct notifier_block *nb,
++				  unsigned long event, void *data);
++
+ static int qcom_swrm_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1627,6 +1657,7 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 	if (!ctrl)
+ 		return -ENOMEM;
+ 
++	spin_lock_init(&ctrl->mmio_lock);
+ 	memset(ctrl->page1_cache, 0xff, sizeof(ctrl->page1_cache));
+ 	memset(ctrl->page2_cache, 0xff, sizeof(ctrl->page2_cache));
+ 
+@@ -1756,6 +1787,15 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_master_add;
+ 
++	/* Behind SLIMbus, the registers are not in the LPASS */
++	if (ctrl->mmio) {
++		ctrl->lpass_nb.notifier_call = qcom_swrm_lpass_notify;
++		ctrl->lpass_nb.priority = QCOM_LPASS_PRIO_SOUNDWIRE;
++		ret = qcom_lpass_restart_register(&ctrl->lpass_nb);
++		if (ret)
++			goto err_master_add;
++	}
++
+ 	dev_dbg(dev, "Qualcomm Soundwire controller v%x.%x.%x registered\n",
+ 		(ctrl->version >> 24) & 0xff, (ctrl->version >> 16) & 0xff,
+ 		ctrl->version & 0xffff);
+@@ -1786,39 +1826,67 @@ static void qcom_swrm_remove(struct platform_device *pdev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(&pdev->dev);
+ 
++	if (ctrl->mmio)
++		qcom_lpass_restart_unregister(&ctrl->lpass_nb);
+ 	sdw_bus_master_delete(&ctrl->bus);
+ 	clk_disable_unprepare(ctrl->hclk);
+ }
+ 
++static void qcom_swrm_reset(struct qcom_swrm_ctrl *ctrl)
++{
++	struct sdw_bus_params *params = &ctrl->bus.params;
++	u32 val;
++
++	ctrl->reset_needed = false;
++
++	reinit_completion(&ctrl->enumeration);
++	ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
++	usleep_range(100, 105);
++
++	qcom_swrm_init(ctrl);
++
++	/* The reset also went back to the first register bank */
++	ctrl->reg_read(ctrl, SWRM_MCP_STATUS, &val);
++	scoped_guard(mutex, &ctrl->bus.bus_lock) {
++		params->curr_bank = val & SWRM_MCP_STATUS_BANK_NUM_MASK;
++		params->next_bank = !params->curr_bank;
++	}
++
++	usleep_range(100, 105);
++	if (!swrm_wait_for_frame_gen_enabled(ctrl))
++		dev_err(ctrl->dev, "link failed to connect\n");
++
++	/* wait for hw enumeration to complete */
++	if (!wait_for_completion_timeout(&ctrl->enumeration,
++					 msecs_to_jiffies(TIMEOUT_MS)))
++		dev_warn(ctrl->dev, "no device enumerated after the reset\n");
++	qcom_swrm_get_device_status(ctrl);
++	sdw_handle_slave_status(&ctrl->bus, ctrl->status);
++}
++
+ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	/* -EBUSY, unlike other errors, lets a later resume try again */
++	if (READ_ONCE(ctrl->down))
++		return -EBUSY;
++
+ 	if (ctrl->wake_irq > 0) {
+ 		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
+ 			disable_irq_nosync(ctrl->wake_irq);
+ 	}
+ 
+-	clk_prepare_enable(ctrl->hclk);
+-	enable_irq(ctrl->irq);
+-
+-	if (ctrl->clock_stop_not_supported) {
+-		reinit_completion(&ctrl->enumeration);
+-		ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
+-		usleep_range(100, 105);
+-
+-		qcom_swrm_init(ctrl);
++	/* Without the clock the first register access could hang */
++	ret = clk_prepare_enable(ctrl->hclk);
++	if (ret)
++		return ret;
+ 
+-		usleep_range(100, 105);
+-		if (!swrm_wait_for_frame_gen_enabled(ctrl))
+-			dev_err(ctrl->dev, "link failed to connect\n");
++	enable_irq(ctrl->irq);
+ 
+-		/* wait for hw enumeration to complete */
+-		wait_for_completion_timeout(&ctrl->enumeration,
+-					    msecs_to_jiffies(TIMEOUT_MS));
+-		qcom_swrm_get_device_status(ctrl);
+-		sdw_handle_slave_status(&ctrl->bus, ctrl->status);
++	if (ctrl->clock_stop_not_supported || ctrl->reset_needed) {
++		qcom_swrm_reset(ctrl);
+ 	} else {
+ 		reset_control_reset(ctrl->audio_cgcr);
+ 
+@@ -1865,7 +1933,9 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ 	int ret;
+ 
+ 	swrm_wait_for_wr_fifo_done(ctrl);
+-	if (!ctrl->clock_stop_not_supported) {
++	/* After a DSP stop there is no bus to prepare until it has been reset */
++	if (!ctrl->clock_stop_not_supported && !READ_ONCE(ctrl->down) &&
++	    !READ_ONCE(ctrl->reset_needed)) {
+ 		/* Mask bus clash interrupt */
+ 		ctrl->intr_mask &= ~SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET;
+ 		if (ctrl->version < SWRM_VERSION_2_0_0)
+@@ -1901,6 +1971,56 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
++static void qcom_swrm_lpass_down(struct qcom_swrm_ctrl *ctrl)
++{
++	scoped_guard(spinlock_irqsave, &ctrl->mmio_lock)
++		ctrl->down = true;
++
++	/* Also waits for a running handler, which can't hang any more */
++	disable_irq(ctrl->irq);
++
++	/* So that the devices are initialized again once they are back */
++	sdw_clear_slave_status(&ctrl->bus, SDW_UNATTACH_REQUEST_MASTER_RESET);
++}
++
++static void qcom_swrm_lpass_up(struct qcom_swrm_ctrl *ctrl)
++{
++	struct device *dev = ctrl->dev;
++	int ret;
++
++	scoped_guard(spinlock_irqsave, &ctrl->mmio_lock) {
++		ctrl->reset_needed = true;
++		ctrl->down = false;
++	}
++	enable_irq(ctrl->irq);
++
++	/* Resets the controller if it was suspended, does nothing if it wasn't */
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0) {
++		dev_err(dev, "failed to resume after a DSP restart: %d\n", ret);
++		return;
++	}
++
++	if (ctrl->reset_needed)
++		qcom_swrm_reset(ctrl);
++
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++}
++
++static int qcom_swrm_lpass_notify(struct notifier_block *nb,
++				  unsigned long event, void *data)
++{
++	struct qcom_swrm_ctrl *ctrl = container_of(nb, struct qcom_swrm_ctrl, lpass_nb);
++
++	if (event == QCOM_LPASS_DOWN)
++		qcom_swrm_lpass_down(ctrl);
++	else
++		qcom_swrm_lpass_up(ctrl);
++
++	return NOTIFY_OK;
++}
++
+ static const struct dev_pm_ops swrm_dev_pm_ops = {
+ 	SET_RUNTIME_PM_OPS(swrm_runtime_suspend, swrm_runtime_resume, NULL)
+ };
+-- 
+2.53.0
+

@@ -14,7 +14,8 @@
 # polling "sleep" would still have most of its (monotonic) time left and
 # miss that window.
 #
-# Before rebooting it runs doha_return.sh, which wipes userdata (#215).
+# Before rebooting it runs doha_return.sh, which wipes userdata (#215). If
+# the phone is still up 180 s later, it resets it with sysrq (#231).
 #
 # Stopped by debug.doha.timeout_stop=1: init disarms the alarm and stops
 # the service (init.doha.rc).
@@ -39,9 +40,18 @@ while :; do
         hold
         echo 0 > $RTC 2> /dev/null
         # Wipe userdata first so LineageOS boots (#215), then reboot.
-        sh /vendor/bin/doha_return.sh doha-timeout ||
-            setprop sys.powerctl reboot,doha-timeout-noreturn
-        exit 0
+        {
+            sh /vendor/bin/doha_return.sh doha-timeout ||
+                setprop sys.powerctl reboot,doha-timeout-noreturn
+        } &
+        # Both need a working init. If it is stuck, or refuses the reboot
+        # (#231: the first enforcing boots), the hardware watchdog doesn't
+        # help, since watchdogd goes on feeding it. So reset the phone
+        # through the kernel. A normal shutdown kills this script first.
+        sleep 180
+        echo "doha_timeout: no reboot 180 s after the deadline, resetting" > /dev/kmsg
+        echo b > /proc/sysrq-trigger
+        exit 1
     fi
     release
     # Wait for the alarm interrupt; fall back to polling if the RTC alarm

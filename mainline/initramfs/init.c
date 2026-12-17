@@ -2850,6 +2850,15 @@ static void chg_iio(void)
 #define CHGON_PSY_B	"/sys/class/power_supply/pmi632-battery/"
 #define CHGON_MAX_MIN	30
 #define CHGON_BAT_TEMP_MAX	400	/* decidegrees C */
+/*
+ * USB counts as unplugged (charger temperature not checked) only when its
+ * voltage was read and is below 2.5 V. A removed source reads near 0 V; a
+ * connected one sagging under load stays far above (the PMI632 buck can't
+ * run from USBIN below about 3.6 V, so it isn't charging there anyway),
+ * so a sagging source can't skip the temperature stop. Same threshold as
+ * the driver's VBUS_ABSENT_UV.
+ */
+#define CHGON_VBUS_ABSENT_UV	2500000
 #define CHGON_BAT_TEMP_MIN	50	/* decidegrees C: the test is at room temperature */
 #define CHGON_TEMP_DIFF		30	/* driver vs direct ADC reading, decidegrees */
 #define CHGON_CHG_TEMP_MAX	700	/* decidegrees C */
@@ -2964,7 +2973,7 @@ static void chgon_test(int minutes)
 	while (chgon_now() < end) {
 		long bt, btv, vb, ct_c, ui, uv, fv, fcc, cap, adc_mdeg = 0;
 		const char *stop = NULL;
-		int okb = 1, okc = 1, oka;
+		int okb = 1, okc = 1, okv = 1, oka, vbus_absent;
 
 		sleep(10);
 		bt = chgon_num(CHGON_PSY_B "temp", &okb);
@@ -2972,7 +2981,7 @@ static void chgon_test(int minutes)
 		cap = chgon_num(CHGON_PSY_B "capacity", &okb);
 		ct_c = chgon_num(CHGON_PSY_C "temp", &okc);
 		ui = chgon_num(CHGON_PSY_C "current_now", &okc);
-		uv = chgon_num(CHGON_PSY_C "voltage_now", &okc);
+		uv = chgon_num(CHGON_PSY_C "voltage_now", &okv);
 		fv = chgon_num(CHGON_PSY_C "constant_charge_voltage", &okc);
 		fcc = chgon_num(CHGON_PSY_C "constant_charge_current", &okc);
 		oka = chgon_adc_bat_temp(&adc_mdeg);
@@ -2990,7 +2999,9 @@ static void chgon_test(int minutes)
 		if (slurp(CHGON_PSY_C "regs") > 0)
 			note(big);
 
-		if (!okb || !okc || !oka)
+		/* a failed VBUS read counts as present */
+		vbus_absent = okv && uv < CHGON_VBUS_ABSENT_UV;
+		if (!okb || !okc || !okv || !oka)
 			stop = "a reading failed";
 		else if (strcmp(ctrl, "on"))
 			stop = "the driver is not plainly on (paused or off)";
@@ -3001,7 +3012,12 @@ static void chgon_test(int minutes)
 		else if (bt - adc_mdeg / 100 > CHGON_TEMP_DIFF ||
 			 adc_mdeg / 100 - bt > CHGON_TEMP_DIFF)
 			stop = "driver and ADC battery temperatures disagree";
-		else if (ct_c >= CHGON_CHG_TEMP_MAX)
+		/*
+		 * Without USB input the charger temperature reads nonsense
+		 * (377 C right after the unplug on 2026-12-06) and nothing
+		 * charges, so it is skipped only while VBUS is clearly gone.
+		 */
+		else if (!vbus_absent && ct_c >= CHGON_CHG_TEMP_MAX)
 			stop = "charger at 70 C";
 		else if (vb >= CHGON_VBAT_MAX)
 			stop = "battery at 4.25 V";
@@ -3039,7 +3055,7 @@ static unsigned long chg_test(unsigned long since)
 	chg_dump(chg_a2);
 	chg_print("A2", chg_a2, chg_a);
 	fd = open(CHG_MODULE, O_RDONLY | O_CLOEXEC);
-	ret = fd < 0 ? -errno : syscall(__NR_finit_module, fd, "", 0);
+	ret = fd < 0 ? -errno : syscall(__NR_finit_module, fd, "allow_control=1", 0);
 	if (fd >= 0)
 		close(fd);
 	snprintf(l, sizeof(l), "chg: finit_module(%s) = %d", CHG_MODULE, ret);

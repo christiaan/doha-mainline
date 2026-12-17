@@ -1,0 +1,42 @@
+From 1ea51251c19e22b154bc04fa4b72287cff67ae8a Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 19:02:44 +0000
+Subject: [PATCH 162/163] media: qcom: camss: let a CSID without a VFE of its
+ own power up
+
+csid_set_power() first powers the VFE with the CSID's number, as the CSIDs
+from SDM845 on are part of one. SDM660 and SM6125 have four CSIDs and two
+VFEs, and vfe_parent_dev_ops_get() returns -EINVAL for CSID2 and CSID3, so
+a pipeline through them can't start:
+
+  qcom-camss 5c00020.camss: Failed to power up pipeline: -22
+
+The CSIDs of these SoCs are outside the VFEs and don't need one, so
+succeed when there is none. vfe_parent_dev_ops_put() already ignores
+that case.
+
+Tested on the Motorola Moto G8 Plus (SM6125): the front camera on CSIPHY2
+and CSID2 streams 2880x2160 RAW10 at 30 fps.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/qcom/camss/camss.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index a4886f256..6c2920d1c 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -4873,7 +4873,8 @@ static int camss_read_version(struct camss *camss)
+ 
+ static int vfe_parent_dev_ops_get(struct camss *camss, int id)
+ {
+-	int ret = -EINVAL;
++	/* Up to SDM660 there are more CSIDs than VFEs: no VFE to power then */
++	int ret = 0;
+ 
+ 	if (id < camss->res->vfe_num) {
+ 		struct vfe_device *vfe = &camss->vfe[id];
+-- 
+2.53.0
+

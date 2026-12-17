@@ -280,3 +280,15 @@ CONFIG_WATCHDOG_SYSFS=y
 CONFIG_WATCHDOG_PRETIMEOUT_GOV=y
 CONFIG_WATCHDOG_PRETIMEOUT_GOV_PANIC=y
 CONFIG_WATCHDOG_PRETIMEOUT_DEFAULT_GOV_PANIC=y
+
+# Front camera (#239, docs/mainline/CAMERA.md). All modules, also the ones
+# defconfig has as modules, and the image ships none of them: a first run of
+# untested camera code can hang the SoC and must not be able to stop a boot.
+# motorola-doha-camera.ko enables the device tree nodes.
+CONFIG_V4L2_CCI=m
+CONFIG_V4L2_CCI_I2C=m
+CONFIG_I2C_QCOM_CCI=m
+CONFIG_VIDEO_QCOM_CAMSS=m
+# CONFIG_VIDEO_S5K2X5 is left out of this public copy: the driver (patch
+# 0159) needs s5k2x5-regs.h (patch 0158), which is not published.
+CONFIG_QCOM_MOTOROLA_DOHA_CAMERA=m

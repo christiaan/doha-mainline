@@ -1,0 +1,36 @@
+From 6dbfa3ebed8708bd1b843b670b8d85d948f691b4 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 18:24:39 +0000
+Subject: [PATCH 155/161] dt-bindings: i2c: qcom-cci: add SM6125
+
+A CCI v2 like MSM8996's, with the same four clocks, which are all in GCC.
+The front camera of the Moto G8 Plus is behind it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Documentation/devicetree/bindings/i2c/qcom,i2c-cci.yaml | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/i2c/qcom,i2c-cci.yaml b/Documentation/devicetree/bindings/i2c/qcom,i2c-cci.yaml
+index 1e8def25e..45c5e7350 100644
+--- a/Documentation/devicetree/bindings/i2c/qcom,i2c-cci.yaml
++++ b/Documentation/devicetree/bindings/i2c/qcom,i2c-cci.yaml
+@@ -37,6 +37,7 @@ properties:
+               - qcom,sdm670-cci
+               - qcom,sdm845-cci
+               - qcom,shikra-cci
++              - qcom,sm6125-cci
+               - qcom,sm6150-cci
+               - qcom,sm6350-cci
+               - qcom,sm8250-cci
+@@ -160,6 +161,7 @@ allOf:
+                 enum:
+                   - qcom,msm8916-cci
+                   - qcom,msm8953-cci
++                  - qcom,sm6125-cci
+ 
+             - const: qcom,msm8996-cci
+     then:
+-- 
+2.53.0
+

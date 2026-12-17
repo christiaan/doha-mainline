@@ -309,3 +309,10 @@ CONFIG_NF_CT_NETLINK=y
 CONFIG_NF_NAT=y
 CONFIG_NF_SOCKET_IPV4=y
 CONFIG_NF_SOCKET_IPV6=y
+
+# The battery for the health HAL (#302). Built in, not =m as for the test
+# init: the image ships no modules, and a battery that appears after the HAL
+# started gets no periodic updates. It only reports; switching charging on
+# also needs qcom_pmi632_charger.allow_control=1 on the command line
+# (docs/mainline/PMI632-CHARGER.md).
+CONFIG_CHARGER_QCOM_PMI632=y

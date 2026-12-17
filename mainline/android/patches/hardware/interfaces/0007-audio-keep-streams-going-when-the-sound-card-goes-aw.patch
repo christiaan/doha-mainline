@@ -1,0 +1,375 @@
+audio: keep streams going when the sound card goes away (doha_android#256)
+
+The sound card disappears when the ADSP crashes and comes back 3 to 10 s
+later, at first without a route to the speaker. A stream that started in
+that window failed to open its PCM ("start failed: -19") and went to the
+ERROR state. By the AIDL contract a stream never leaves that state, it can
+only be closed, and AudioFlinger doesn't do that: every later sound was
+silent until the HAL was killed, while the apps saw success. An alarm would
+have been silent.
+
+Going to standby with an error instead doesn't help: the start command has
+no such reply, and AudioFlinger would retry without a pause. So a missing
+device is no error for the stream now. It goes on at its normal pace, drops
+the output or records silence, and tries to open the PCM again after 250 ms,
+500 ms and then every second. For outputs the I/O thread does that, so the
+worker that answers AudioFlinger doesn't wait for it.
+
+The same for a stream that is running when the card goes: it kept its dead
+PCM until standby, so it stayed silent for as long as something played or
+recorded. It also kept the card away: the kernel waits for all files of the
+old card to be closed before it builds the new one. Close the PCM on the
+first error.
+
+A PCM that can never be opened (a wrong format) now gives silence too, with a
+warning in the log, where it was an error before.
+
+Applies after 0006.
+
+--- a/audio/aidl/default/alsa/StreamAlsaBase.cpp
++++ b/audio/aidl/default/alsa/StreamAlsaBase.cpp
+@@ -104,24 +104,24 @@
+     return ndk::ScopedAStatus::ok();
+ }
+ 
++alsa::DeviceProxy StreamAlsaBase::openDeviceProxy(const alsa::DeviceProfile& device) {
++    auto* const config = const_cast<struct pcm_config*>(&mConfig.value());
++    if (device.isExternal) {
++        // Always ask alsa configure as required since the configuration should be supported
++        // by the connected device. That is guaranteed by `setAudioPortConfig` and
++        // `setAudioPatch`.
++        return alsa::openProxyForExternalDevice(device, config, true /*require_exact_match*/);
++    }
++    return alsa::openProxyForAttachedDevice(device, config, mBufferSizeFrames);
++}
++
+ ::android::status_t StreamAlsaBase::openDeviceProxies(std::vector<alsa::DeviceProxy>* proxies) {
+     for (const auto& device : getDeviceProfiles()) {
+         if ((device.direction == PCM_OUT && mIsInput) ||
+             (device.direction == PCM_IN && !mIsInput)) {
+             continue;
+         }
+-        alsa::DeviceProxy proxy;
+-        if (device.isExternal) {
+-            // Always ask alsa configure as required since the configuration should be supported
+-            // by the connected device. That is guaranteed by `setAudioPortConfig` and
+-            // `setAudioPatch`.
+-            proxy = alsa::openProxyForExternalDevice(
+-                    device, const_cast<struct pcm_config*>(&mConfig.value()),
+-                    true /*require_exact_match*/);
+-        } else {
+-            proxy = alsa::openProxyForAttachedDevice(
+-                    device, const_cast<struct pcm_config*>(&mConfig.value()), mBufferSizeFrames);
+-        }
++        alsa::DeviceProxy proxy = openDeviceProxy(device);
+         if (proxy.get() == nullptr) {
+             return ::android::NO_INIT;
+         }
+--- a/audio/aidl/default/alsa/StreamAlsaMonoPipe.cpp
++++ b/audio/aidl/default/alsa/StreamAlsaMonoPipe.cpp
+@@ -18,8 +18,9 @@
+ #include <Log.h>
+ 
+ #include <audio_utils/clock.h>
+-#include <chrono>
++#include <error/expected_utils.h>
+ #include <media/AidlConversionCppNdk.h>
++#include <utils/SystemClock.h>
+ 
+ #include "core-impl/StreamAlsaMonoPipe.h"
+ 
+@@ -76,13 +77,25 @@
+     decltype(mAlsaDeviceProxies) alsaDeviceProxies;
+     decltype(mSources) sources;
+     decltype(mSinks) sinks;
+-    if (::android::status_t status = openDeviceProxies(&alsaDeviceProxies);
+-        status != ::android::OK) {
+-        return status;
++    std::vector<alsa::DeviceProfile> profiles;
++    for (const auto& device : getDeviceProfiles()) {
++        if (device.direction != (mIsInput ? PCM_IN : PCM_OUT)) continue;
++        profiles.push_back(device);
++        // May be a null proxy, see the class comment.
++        alsaDeviceProxies.push_back(openDeviceProxy(device));
++        LOG_IF(WARNING, alsaDeviceProxies.back().get() == nullptr)
++                << __func__ << ": device " << device << " can't be opened now, "
++                << (mIsInput ? "recording silence" : "dropping the output") << " until it can";
+     }
++    if (profiles.empty()) return ::android::NO_INIT;
+     if (mIsInput) {
+         // Read by transfer() itself, see there.
+         mAlsaDeviceProxies = std::move(alsaDeviceProxies);
++        mInputProfiles = std::move(profiles);
++        mInputReopenTimer.reset();
++        if (mAlsaDeviceProxies[0].get() == nullptr) {
++            mInputReopenTimer.onAttempt(::android::uptimeNanos());
++        }
+         return ::android::OK;
+     }
+     for (size_t i = 0; i < alsaDeviceProxies.size(); ++i) {
+@@ -103,7 +116,7 @@
+     mSinks = std::move(sinks);
+     mIoThreadIsRunning = true;
+     for (size_t i = 0; i < mAlsaDeviceProxies.size(); ++i) {
+-        mIoThreads.emplace_back(&StreamAlsaMonoPipe::outputIoThread, this, i);
++        mIoThreads.emplace_back(&StreamAlsaMonoPipe::outputIoThread, this, i, profiles[i]);
+     }
+     return ::android::OK;
+ }
+@@ -117,28 +130,10 @@
+     const size_t bytesToTransfer = frameCount * mFrameSizeBytes;
+     unsigned maxLatency = 0;
+     if (mIsInput) {
+-        const size_t i = 0;  // For the input case, only support a single device.
+-        // A blocking read, paced by the sound card. Not through a pipe: a blocking
+-        // MonoPipe::write() into a nearly full pipe takes 1.15 times the duration of
+-        // the data, so the reader fell behind, the card's buffer overran and the pipe
+-        // ran empty, which put 85 ms of silence into the recording every half second.
+-        if (int ret = proxy_read_with_retries(mAlsaDeviceProxies[i].get(), buffer, bytesToTransfer,
+-                                              mReadWriteRetries);
+-            ret != 0) {
+-            // With the card gone this fails on every call: log the first, then one per 10 s.
+-            const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+-                    std::chrono::steady_clock::now().time_since_epoch()).count();
+-            if (mLastReadWarningNs == 0 || nowNs - mLastReadWarningNs >= 10'000'000'000LL) {
+-                mLastReadWarningNs = nowNs;
+-                LOG(WARNING) << __func__ << ": error reading from ALSA: " << ret
+-                             << ", inserting " << frameCount
+-                             << " frames of silence (further ones are not logged for 10 s)";
+-            }
+-            memset(buffer, 0, bytesToTransfer);
+-            // The sound card may be gone; keep the pace of the stream.
+-            usleep(frameCount * MICROS_PER_SECOND / getContext().getSampleRate());
++        RETURN_STATUS_IF_ERROR(readOrSilence(buffer, frameCount));
++        if (const auto* proxy = mAlsaDeviceProxies[0].get(); proxy != nullptr) {
++            maxLatency = proxy_get_latency(proxy);
+         }
+-        maxLatency = proxy_get_latency(mAlsaDeviceProxies[i].get());
+     } else {
+         alsa::applyGain(buffer, mGain, bytesToTransfer, mConfig.value().format, mConfig->channels);
+         for (size_t i = 0; i < mAlsaDeviceProxies.size(); ++i) {
+@@ -150,20 +145,57 @@
+                 LOG(WARNING) << __func__ << ": sink " << i << " incomplete data sent, dropping "
+                              << framesLost << " frames";
+             }
+-            maxLatency = std::max(maxLatency, proxy_get_latency(mAlsaDeviceProxies[i].get()));
++            std::lock_guard l(mProxiesLock);
++            if (const auto* proxy = mAlsaDeviceProxies[i].get(); proxy != nullptr) {
++                maxLatency = std::max(maxLatency, proxy_get_latency(proxy));
++            }
+         }
+     }
++    if (maxLatency == 0) maxLatency = getContext().getNominalLatencyMs();  // No device now.
+     *actualFrameCount = frameCount;
+     maxLatency = std::min(maxLatency, static_cast<unsigned>(std::numeric_limits<int32_t>::max()));
+     *latencyMs = maxLatency;
+     return ::android::OK;
+ }
+ 
++::android::status_t StreamAlsaMonoPipe::readOrSilence(void* buffer, size_t frameCount) {
++    const size_t i = 0;  // For the input case, only support a single device.
++    const int64_t startNs = ::android::uptimeNanos();
++    auto& proxy = mAlsaDeviceProxies[i];
++    if (proxy.get() == nullptr && mInputReopenTimer.isDue(startNs)) {
++        proxy = openDeviceProxy(mInputProfiles[i]);
++        mInputReopenTimer.onAttempt(::android::uptimeNanos());
++        LOG_IF(INFO, proxy.get() != nullptr)
++                << __func__ << ": device " << mInputProfiles[i] << " opened again";
++    }
++    if (proxy.get() != nullptr) {
++        // A blocking read, paced by the sound card. Not through a pipe: a blocking
++        // MonoPipe::write() into a nearly full pipe takes 1.15 times the duration of
++        // the data, so the reader fell behind, the card's buffer overran and the pipe
++        // ran empty, which put 85 ms of silence into the recording every half second.
++        const int ret = proxy_read_with_retries(proxy.get(), buffer, frameCount * mFrameSizeBytes,
++                                                mReadWriteRetries);
++        if (ret == 0) {
++            mInputReopenTimer.reset();
++            return ::android::OK;
++        }
++        LOG(WARNING) << __func__ << ": error reading from ALSA: " << ret
++                     << ", recording silence until the device can be opened again";
++        proxy = alsa::DeviceProxy();
++    }
++    memset(buffer, 0, frameCount * mFrameSizeBytes);
++    // Keep the pace of the stream.
++    const int64_t remainingUs = static_cast<int64_t>(frameCount) * MICROS_PER_SECOND / mSampleRate -
++                                (::android::uptimeNanos() - startNs) / NANOS_PER_MICROSECOND;
++    if (remainingUs > 0) usleep(remainingUs);
++    return ::android::OK;
++}
++
+ void StreamAlsaMonoPipe::shutdown() {
+     teardownIo();
+ }
+ 
+-void StreamAlsaMonoPipe::outputIoThread(size_t idx) {
++void StreamAlsaMonoPipe::outputIoThread(size_t idx, alsa::DeviceProfile profile) {
+ #if defined(__ANDROID__)
+     setWorkerThreadPriority(pthread_gettid_np(pthread_self()));
+     const std::string threadName = (std::string("out_") + std::to_string(idx)).substr(0, 15);
+@@ -171,32 +203,62 @@
+ #endif
+     const size_t bufferSize = mBufferSizeFrames * mFrameSizeBytes;
+     std::vector<char> buffer(bufferSize);
++    auto& proxy = mAlsaDeviceProxies[idx];  // See 'mProxiesLock'.
++    // False if the stream is being stopped, which must not miss a new device.
++    const auto replaceProxy = [&](alsa::DeviceProxy&& newProxy) {
++        {
++            std::lock_guard l(mProxiesLock);
++            if (!mIoThreadIsRunning) return false;
++            std::swap(proxy, newProxy);
++        }
++        // Closing can take long, so not with the lock held.
++        newProxy = alsa::DeviceProxy();
++        return true;
++    };
++    ReopenTimer reopenTimer;
++    if (proxy.get() == nullptr) reopenTimer.onAttempt(::android::uptimeNanos());  // In start().
+     while (mIoThreadIsRunning) {
+         ssize_t framesReadOrError = mSources[idx]->read(&buffer[0], mBufferSizeFrames);
+-        if (framesReadOrError > 0) {
+-            int ret = proxy_write_with_retries(mAlsaDeviceProxies[idx].get(), &buffer[0],
++        if (framesReadOrError > 0 && proxy.get() != nullptr) {
++            int ret = proxy_write_with_retries(proxy.get(), &buffer[0],
+                                                framesReadOrError * mFrameSizeBytes,
+                                                mReadWriteRetries);
+-            // Errors when the stream is being stopped are expected.
+-            LOG_IF(WARNING, ret != 0 && mIoThreadIsRunning)
+-                    << __func__ << "[" << idx << "]: Error writing into ALSA: " << ret;
++            if (ret == 0) {
++                reopenTimer.reset();
++            } else if (mIoThreadIsRunning) {
++                // Errors when the stream is being stopped are expected.
++                LOG(WARNING) << __func__ << "[" << idx << "]: Error writing into ALSA: " << ret
++                             << ", dropping the output until the device can be opened again";
++                replaceProxy(alsa::DeviceProxy());
++            }
+         } else if (framesReadOrError == 0) {
+             // MonoPipeReader does not have a blocking read, while use of std::condition_variable
+             // requires use of a mutex. For now, just do a 1ms sleep. Consider using a different
+             // pipe / ring buffer mechanism.
+             if (mIoThreadIsRunning) usleep(1000);
+-        } else {
++        } else if (framesReadOrError < 0) {
+             LOG(WARNING) << __func__ << "[" << idx
+                          << "]: Error while reading from the pipe: " << framesReadOrError;
+         }
++        if (proxy.get() == nullptr && mIoThreadIsRunning &&
++            reopenTimer.isDue(::android::uptimeNanos())) {
++            auto newProxy = openDeviceProxy(profile);
++            reopenTimer.onAttempt(::android::uptimeNanos());
++            if (newProxy.get() != nullptr && replaceProxy(std::move(newProxy))) {
++                LOG(INFO) << __func__ << "[" << idx << "]: device " << profile << " opened again";
++            }
++        }
+     }
+ }
+ 
+ void StreamAlsaMonoPipe::teardownIo() {
+     mIoThreadIsRunning = false;
+     LOG(DEBUG) << __func__ << ": stopping PCM streams";
+-    for (const auto& proxy : mAlsaDeviceProxies) {
+-        proxy_stop(proxy.get());
++    {
++        std::lock_guard l(mProxiesLock);
++        for (const auto& proxy : mAlsaDeviceProxies) {
++            if (proxy.get() != nullptr) proxy_stop(proxy.get());
++        }
+     }
+     LOG(DEBUG) << __func__ << ": joining threads";
+     for (auto& thread : mIoThreads) {
+@@ -207,6 +269,7 @@
+     mAlsaDeviceProxies.clear();
+     mSources.clear();
+     mSinks.clear();
++    mInputProfiles.clear();
+ }
+ 
+ }  // namespace aidl::android::hardware::audio::core
+--- a/audio/aidl/default/include/core-impl/StreamAlsaBase.h
++++ b/audio/aidl/default/include/core-impl/StreamAlsaBase.h
+@@ -56,6 +56,8 @@
+     // Helper used by subclass start() implementations to open ALSA device proxies.
+     // Returns ::android::NO_INIT if no proxies could be opened, ::android::OK otherwise.
+     ::android::status_t openDeviceProxies(std::vector<alsa::DeviceProxy>* proxies);
++    // Opens one of the devices. Returns a "null" proxy on failure.
++    alsa::DeviceProxy openDeviceProxy(const alsa::DeviceProfile& device);
+ 
+     const size_t mBufferSizeFrames;
+     const size_t mFrameSizeBytes;
+--- a/audio/aidl/default/include/core-impl/StreamAlsaMonoPipe.h
++++ b/audio/aidl/default/include/core-impl/StreamAlsaMonoPipe.h
+@@ -16,7 +16,10 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <atomic>
++#include <cstdint>
++#include <mutex>
+ #include <thread>
+ #include <vector>
+ 
+@@ -27,9 +30,39 @@
+ 
+ namespace aidl::android::hardware::audio::core {
+ 
++// When to try to open a lost device again: at once the first time, then after 250 ms,
++// 500 ms and every second. Reset once data has gone through, not when the device opens:
++// one that opens but doesn't work must not be opened in a loop.
++class ReopenTimer {
++  public:
++    bool isDue(int64_t nowNs) const { return nowNs >= mNextNs; }
++    void onAttempt(int64_t nowNs) {
++        mNextNs = nowNs + mDelayNs;
++        mDelayNs = std::min(mDelayNs * 2, kMaxDelayNs);
++    }
++    void reset() {
++        mNextNs = 0;
++        mDelayNs = kMinDelayNs;
++    }
++
++  private:
++    static constexpr int64_t kMinDelayNs = 250'000'000;
++    static constexpr int64_t kMaxDelayNs = 1'000'000'000;
++    int64_t mNextNs = 0;
++    int64_t mDelayNs = kMinDelayNs;
++};
++
+ // Extends StreamAlsaBase with a MonoPipe + dedicated I/O thread per output device.
+ // The worker thread writes to ALSA via a pipe, allowing the main transfer() call
+ // to be decoupled from the ALSA write latency. Inputs are read from ALSA directly.
++//
++// The sound card can go away at any time and come back a few seconds later, without its
++// mixer routes at first (doha_android#256: a restart of the ADSP). The stream's ERROR state
++// is for good, so that isn't an error here: while a device can't be opened, or after it
++// failed, the stream goes on at its normal pace, drops the output or returns silence, and
++// tries to open the device again (ReopenTimer). A failed device is closed at once: the
++// kernel can't build the new card before all files of the old one are closed.
++//
+ // Used by StreamPrimary (and any other implementation that needs the pipe path).
+ class StreamAlsaMonoPipe : public StreamAlsaBase {
+   public:
+@@ -47,13 +80,18 @@
+     ::android::NBAIO_Format getPipeFormat() const;
+     ::android::sp<::android::MonoPipe> makeSink(bool writeCanBlock);
+     ::android::sp<::android::MonoPipeReader> makeSource(::android::MonoPipe* pipe);
+-    void outputIoThread(size_t idx);
++    ::android::status_t readOrSilence(void* buffer, size_t frameCount);
++    void outputIoThread(size_t idx, alsa::DeviceProfile profile);
+     void teardownIo();
+ 
+-    // steady_clock time (ns) of the last logged ALSA read error; 0 for none yet.
+-    int64_t mLastReadWarningNs = 0;
++    // An output's I/O thread replaces its element of 'mAlsaDeviceProxies' when it closes and
++    // opens the device. It does that with the lock held, and the worker thread holds it to
++    // use an element. The I/O thread needs no lock to use its own.
++    std::mutex mProxiesLock;
+ 
+     // All fields below are only used on the worker thread.
++    std::vector<alsa::DeviceProfile> mInputProfiles;  // parallel to 'mAlsaDeviceProxies'
++    ReopenTimer mInputReopenTimer;
+     // Only 'libnbaio_mono' is vendor-accessible, thus no access to the multi-reader Pipe.
+     std::vector<::android::sp<::android::MonoPipe>> mSinks;
+     std::vector<::android::sp<::android::MonoPipeReader>> mSources;

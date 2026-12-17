@@ -1,0 +1,148 @@
+From 8d05fdfda16f9c360becc78e26b2906d9bb8dcc9 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 19:12:22 +0000
+Subject: [PATCH 164/167] media: qcom: camss: count the users of a VFE's power
+ domain
+
+ispif_reset() switches the power domains of both VFEs on and off again.
+vfe_pm_domain_on() and vfe_pm_domain_off() keep a single device link for
+each VFE, so when a VFE is already on, the reset overwrites its pointer and
+then clears it. The last vfe_put() passes NULL to device_link_del(), which
+dereferences it.
+
+That happens when the VFE is powered before the ISPIF: always with CSID0 and
+CSID1, as csid_set_power() powers the VFE of the same number first, and with
+any CSID when another video node of the VFE streams.
+
+Count the users and only add and delete the link for the first and last one.
+The VFE and the ISPIF each have a power lock of their own, so the count gets
+a lock too. Also give the domains back when ispif_reset() fails, as a leaked
+user would now keep them on for good.
+
+Found by review; the old code was not run in this state. Tested on the Motorola
+Moto G8 Plus (SM6125): a second line of VFE0 or VFE1 streams while the front
+camera starts and stops, and the domains are off at the end.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../media/platform/qcom/camss/camss-ispif.c   |  8 +++--
+ drivers/media/platform/qcom/camss/camss-vfe.c | 29 +++++++++++++++----
+ drivers/media/platform/qcom/camss/camss-vfe.h |  2 ++
+ 3 files changed, 30 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-ispif.c b/drivers/media/platform/qcom/camss/camss-ispif.c
+index 60c24ccb1..87e426ff6 100644
+--- a/drivers/media/platform/qcom/camss/camss-ispif.c
++++ b/drivers/media/platform/qcom/camss/camss-ispif.c
+@@ -329,13 +329,13 @@ static int ispif_reset(struct ispif_device *ispif, u8 vfe_id)
+ 
+ 	ret = camss_pm_domain_on(camss, PM_DOMAIN_VFE1);
+ 	if (ret < 0)
+-		return ret;
++		goto vfe0_off;
+ 
+ 	ret = camss_enable_clocks(ispif->nclocks_for_reset,
+ 				  ispif->clock_for_reset,
+ 				  camss->dev);
+ 	if (ret < 0)
+-		return ret;
++		goto vfe1_off;
+ 
+ 	ret = ispif_vfe_reset(ispif, vfe_id);
+ 	if (ret)
+@@ -343,8 +343,10 @@ static int ispif_reset(struct ispif_device *ispif, u8 vfe_id)
+ 
+ 	camss_disable_clocks(ispif->nclocks_for_reset, ispif->clock_for_reset);
+ 
+-	camss_pm_domain_off(camss, PM_DOMAIN_VFE0);
++vfe1_off:
+ 	camss_pm_domain_off(camss, PM_DOMAIN_VFE1);
++vfe0_off:
++	camss_pm_domain_off(camss, PM_DOMAIN_VFE0);
+ 
+ 	return ret;
+ }
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index d7578c94e..a70c5e3b9 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -878,6 +878,11 @@ void vfe_pm_domain_off(struct vfe_device *vfe)
+ 	if (!vfe->genpd)
+ 		return;
+ 
++	guard(mutex)(&vfe->genpd_lock);
++
++	if (--vfe->genpd_users)
++		return;
++
+ 	device_link_del(vfe->genpd_link);
+ 	vfe->genpd_link = NULL;
+ }
+@@ -885,6 +890,9 @@ void vfe_pm_domain_off(struct vfe_device *vfe)
+ /*
+  * vfe_pm_domain_on - Enable power domains specific to this VFE.
+  * @vfe: VFE Device
++ *
++ * The VFE isn't the only user: resetting the ISPIF needs the domains of all
++ * VFEs. Each successful call needs a call to vfe_pm_domain_off().
+  */
+ int vfe_pm_domain_on(struct vfe_device *vfe)
+ {
+@@ -893,12 +901,17 @@ int vfe_pm_domain_on(struct vfe_device *vfe)
+ 	if (!vfe->genpd)
+ 		return 0;
+ 
+-	vfe->genpd_link = device_link_add(camss->dev, vfe->genpd,
+-					  DL_FLAG_STATELESS |
+-					  DL_FLAG_PM_RUNTIME |
+-					  DL_FLAG_RPM_ACTIVE);
+-	if (!vfe->genpd_link)
+-		return -EINVAL;
++	guard(mutex)(&vfe->genpd_lock);
++
++	if (!vfe->genpd_users) {
++		vfe->genpd_link = device_link_add(camss->dev, vfe->genpd,
++						  DL_FLAG_STATELESS |
++						  DL_FLAG_PM_RUNTIME |
++						  DL_FLAG_RPM_ACTIVE);
++		if (!vfe->genpd_link)
++			return -EINVAL;
++	}
++	vfe->genpd_users++;
+ 
+ 	return 0;
+ }
+@@ -1903,6 +1916,9 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
+ 	mutex_init(&vfe->power_lock);
+ 	vfe->power_count = 0;
+ 
++	mutex_init(&vfe->genpd_lock);
++	vfe->genpd_users = 0;
++
+ 	mutex_init(&vfe->stream_lock);
+ 	vfe->stream_count = 0;
+ 
+@@ -2175,6 +2191,7 @@ void msm_vfe_unregister_entities(struct vfe_device *vfe)
+ 	int i;
+ 
+ 	mutex_destroy(&vfe->power_lock);
++	mutex_destroy(&vfe->genpd_lock);
+ 	mutex_destroy(&vfe->stream_lock);
+ 
+ 	for (i = 0; i < vfe->res->line_num; i++) {
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.h b/drivers/media/platform/qcom/camss/camss-vfe.h
+index ae9dad353..bddf40e58 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe.h
+@@ -169,6 +169,8 @@ struct vfe_device {
+ 	struct camss_video_ops video_ops;
+ 	struct device *genpd;
+ 	struct device_link *genpd_link;
++	struct mutex genpd_lock; /* protects genpd_link and genpd_users */
++	int genpd_users;
+ };
+ 
+ struct camss_subdev_resources;
+-- 
+2.53.0
+
