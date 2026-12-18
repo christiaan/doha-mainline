@@ -1,0 +1,79 @@
+From 3b5f395be5c71975fd102acf1c4aae6e87b2e7b6 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 21:15:08 +0000
+Subject: [PATCH 1/3] interconnect: qcom: icc-rpm: don't repeat bandwidth the
+ RPM already has
+
+qcom_icc_set() sends the average bandwidth of both path ends to the RPM
+on every call, for both contexts, and waits for each answer. That was
+tolerable for devices that vote now and then. CPU frequency changes vote
+about 580 times a second on SM6125 while scrolling a list, nearly always
+with the same average (0), and each call took 0.7 ms (median) and up to
+4 ms in the schedutil thread.
+
+Remember what was last sent for each node and context, as is already
+done for the bus clock rates, and send only changes. The median drops to
+13 us.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/interconnect/qcom/icc-rpm.c | 13 +++++++++++++
+ drivers/interconnect/qcom/icc-rpm.h |  4 ++++
+ 2 files changed, 17 insertions(+)
+
+diff --git a/drivers/interconnect/qcom/icc-rpm.c b/drivers/interconnect/qcom/icc-rpm.c
+index 603797b9e..6f7c8551b 100644
+--- a/drivers/interconnect/qcom/icc-rpm.c
++++ b/drivers/interconnect/qcom/icc-rpm.c
+@@ -275,6 +275,16 @@ static int qcom_icc_rpm_set(struct qcom_icc_node *qn, u64 *bw, bool ignore_enxio
+ 	for (rpm_ctx = 0; rpm_ctx < QCOM_SMD_RPM_STATE_NUM; rpm_ctx++) {
+ 		bw_bps = icc_units_to_bps(bw[rpm_ctx]);
+ 
++		/*
++		 * Every message waits for the RPM's answer. CPU frequency
++		 * changes mostly vote the same average again, so don't repeat
++		 * what the RPM already knows.
++		 */
++		if (qn->rpm_bw_valid[rpm_ctx] && qn->rpm_bw[rpm_ctx] == bw_bps)
++			continue;
++
++		qn->rpm_bw_valid[rpm_ctx] = false;
++
+ 		if (qn->mas_rpm_id != -1) {
+ 			ret = qcom_icc_rpm_smd_send(rpm_ctx,
+ 						    RPM_BUS_MASTER_REQ,
+@@ -300,6 +310,9 @@ static int qcom_icc_rpm_set(struct qcom_icc_node *qn, u64 *bw, bool ignore_enxio
+ 					return ret;
+ 			}
+ 		}
++
++		qn->rpm_bw[rpm_ctx] = bw_bps;
++		qn->rpm_bw_valid[rpm_ctx] = true;
+ 	}
+ 
+ 	return 0;
+diff --git a/drivers/interconnect/qcom/icc-rpm.h b/drivers/interconnect/qcom/icc-rpm.h
+index d2c5f45ee..49ccf6f8d 100644
+--- a/drivers/interconnect/qcom/icc-rpm.h
++++ b/drivers/interconnect/qcom/icc-rpm.h
+@@ -108,6 +108,8 @@ struct qcom_icc_qos {
+  * @ab_coeff: a percentage-based coefficient for compensating the AB calculations
+  * @ib_coeff: an inverse-percentage-based coefficient for compensating the IB calculations
+  * @bus_clk_rate: a pointer to an array containing bus clock rates in Hz
++ * @rpm_bw: last average bandwidth sent to the RPM for each context, in bytes/s
++ * @rpm_bw_valid: whether @rpm_bw holds what the RPM was last told
+  */
+ struct qcom_icc_node {
+ 	unsigned char *name;
+@@ -125,6 +127,8 @@ struct qcom_icc_node {
+ 	u16 ab_coeff;
+ 	u16 ib_coeff;
+ 	u32 bus_clk_rate[QCOM_SMD_RPM_STATE_NUM];
++	u64 rpm_bw[QCOM_SMD_RPM_STATE_NUM];
++	bool rpm_bw_valid[QCOM_SMD_RPM_STATE_NUM];
+ };
+ 
+ struct qcom_icc_desc {
+-- 
+2.53.0
+

@@ -51,8 +51,8 @@
 # (none yet); vendor.doha.audio.card = card number;
 # vendor.doha.audio.setups = how many times the mixer was set.
 # Adb-key test builds only (ro.vendor.doha.adbkey_build=1, set by
-# mainline/android/build.sh with ADB_KEY; they are `user` builds, so
-# ro.debuggable is 0 on them): vendor.doha.audio.test_cap_fail=1 makes the
+# mainline/android/build.sh with ADB_KEY; they are userdebug
+# builds, but ro.debuggable is 0 on them): vendor.doha.audio.test_cap_fail=1 makes the
 # digital cap write fail (it goes to a control that doesn't exist, so
 # nothing is written), to test that the route stays off. It is read at
 # every setup (also after an ADSP restart); restart the service to

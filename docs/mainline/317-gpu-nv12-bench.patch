@@ -1,0 +1,364 @@
+From a654e3168eb98bf187625cc51cdf6b6ea387ab0a Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 18 Dec 2026 12:10:17 +0000
+Subject: [PATCH] software_isp: debayer_egl: NV12 output (doha_android#317, PC
+ bench draft)
+
+---
+ include/libcamera/internal/egl.h           |   2 +-
+ src/apps/softisp-bench/main.cpp            |  14 +-
+ src/libcamera/egl.cpp                      |   2 +-
+ src/libcamera/software_isp/debayer_egl.cpp | 177 ++++++++++++++++++++-
+ src/libcamera/software_isp/debayer_egl.h   |  13 ++
+ 5 files changed, 197 insertions(+), 11 deletions(-)
+
+diff --git a/include/libcamera/internal/egl.h b/include/libcamera/internal/egl.h
+index d6fb6fe0..ff13eed8 100644
+--- a/include/libcamera/internal/egl.h
++++ b/include/libcamera/internal/egl.h
+@@ -87,7 +87,7 @@ public:
+ 	uint32_t width_; /**< Image width in pixels */
+ 	uint32_t height_; /**< Image height in pixels */
+ 	uint32_t stride_; /**< Row stride in bytes */
+-	uint32_t offset_; /**< Buffer offset (reserved for future use) */
++	uint32_t offset_ = 0; /**< Offset of the plane in the dma-buf, in bytes */
+ 	uint32_t framesize_; /**< Total frame size in bytes (stride * height) */
+ 	uint32_t texture_unit_uniform_id_; /**< Shader uniform id for texture unit */
+ 	GLenum texture_unit_; /**< Texture unit associated with this image eg (GL_TEXTURE0) */
+diff --git a/src/apps/softisp-bench/main.cpp b/src/apps/softisp-bench/main.cpp
+index f0041189..c179fde1 100644
+--- a/src/apps/softisp-bench/main.cpp
++++ b/src/apps/softisp-bench/main.cpp
+@@ -62,6 +62,7 @@ struct Options {
+ 	std::string tuning;
+ 	std::string model = "s5k2x5";
+ 	std::string mode = "cpu";
++	bool nv12 = false;
+ 	Size size{ 2880, 2160 };
+ 	Size outSize;
+ 	unsigned int stride = 0;
+@@ -116,6 +117,7 @@ int usage(const char *name)
+ 		     "  -n frames    how many to process, the file repeats (default 30)\n"
+ 		     "  -e lines -g code  exposure and gain the frames were made with\n"
+ 		     "  -d           use buffers of the system dma-heap\n"
++		     "  -f nv12      NV12 output (GPU only), -o writes it raw\n"
+ 		     "  -o out.ppm   write the last frame\n";
+ 	return 2;
+ }
+@@ -132,7 +134,7 @@ int main(int argc, char **argv)
+ 	Options opt;
+ 	int c;
+ 
+-	while ((c = getopt(argc, argv, "i:I:T:m:s:S:z:n:e:g:do:")) != -1) {
++	while ((c = getopt(argc, argv, "i:I:T:m:s:S:z:n:e:g:do:f:")) != -1) {
+ 		bool ok = true;
+ 
+ 		switch (c) {
+@@ -140,6 +142,7 @@ int main(int argc, char **argv)
+ 		case 'I': opt.ipa = optarg; break;
+ 		case 'T': opt.tuning = optarg; break;
+ 		case 'm': opt.mode = optarg; break;
++		case 'f': opt.nv12 = std::string(optarg) == "nv12"; break;
+ 		case 's': ok = parseSize(optarg, &opt.size); break;
+ 		case 'S': opt.stride = atoi(optarg); break;
+ 		case 'z': ok = parseSize(optarg, &opt.outSize); break;
+@@ -261,7 +264,7 @@ int main(int argc, char **argv)
+ 	in.frameSize = opt.stride * opt.size.height;
+ 	in.bufferCount = 4;
+ 
+-	out.pixelFormat = formats::ABGR8888;
++	out.pixelFormat = opt.nv12 ? formats::NV12 : formats::ABGR8888;
+ 	out.size = opt.outSize.isNull() ? debayer->sizes(in.pixelFormat, in.size).max
+ 					: opt.outSize;
+ 	std::tie(out.stride, out.frameSize) =
+@@ -378,6 +381,13 @@ int main(int argc, char **argv)
+ 	if (!opt.output.empty()) {
+ 		FrameBuffer *last = outputs[(opt.frames - 1) % outputs.size()].get();
+ 		MappedFrameBuffer map(last, MappedFrameBuffer::MapFlag::Read);
++		if (opt.nv12) {
++			std::ofstream f(opt.output, std::ios::binary);
++			f.write(reinterpret_cast<const char *>(map.planes()[0].data()),
++				out.frameSize);
++			std::cout << "nv12 stride " << out.stride << " frame " << out.frameSize << "\n";
++			return f ? 0 : 1;
++		}
+ 		if (PPMWriter::write(opt.output.c_str(), out, map.planes()[0]))
+ 			return 1;
+ 	}
+diff --git a/src/libcamera/egl.cpp b/src/libcamera/egl.cpp
+index ff9e54a1..91ab3a8a 100644
+--- a/src/libcamera/egl.cpp
++++ b/src/libcamera/egl.cpp
+@@ -200,7 +200,7 @@ int eGL::createDMABufTexture2D(eGLImage &eglImage, int fd, bool output)
+ 		EGL_HEIGHT, (EGLint)eglImage.height_,
+ 		EGL_LINUX_DRM_FOURCC_EXT, drm_format,
+ 		EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+-		EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
++		EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)eglImage.offset_,
+ 		EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)eglImage.stride_,
+ 		EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0,
+ 		EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 33933b11..e1218c2b 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -59,7 +59,8 @@ int DebayerEGL::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &conf
+ 	std::vector<PixelFormat> outputFormats = { formats::XRGB8888,
+ 						   formats::ARGB8888,
+ 						   formats::XBGR8888,
+-						   formats::ABGR8888 };
++						   formats::ABGR8888,
++						   formats::NV12 };
+ 
+ 	if ((bayerFormat.bitDepth == 8 || bayerFormat.bitDepth == 10) &&
+ 	    bayerFormat.packing == BayerFormat::Packing::None &&
+@@ -154,6 +155,7 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	 * are actually stored by EGL.
+ 	 */
+ 	switch (outputFormat) {
++	case formats::NV12:
+ 	case formats::ARGB8888:
+ 	case formats::XRGB8888:
+ 		break;
+@@ -329,6 +331,11 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 
+ 	outputPixelFormat_ = outputCfg.pixelFormat;
+ 	outputSize_ = outputCfg.size;
++	yuvOutput_ = outputPixelFormat_ == formats::NV12;
++	if (yuvOutput_ && (outputSize_.width % 2 || outputSize_.height % 2)) {
++		LOG(Debayer, Error) << "NV12 needs an even output size";
++		return -EINVAL;
++	}
+ 	nativeOutputSize_ = outSizeRange.max;
+ 
+ 	window_.x = ((inputCfg.size.width - outputCfg.size.width) / 2) &
+@@ -375,7 +382,8 @@ DebayerEGL::strideAndFrameSize(const PixelFormat &outputFormat, const Size &size
+ {
+ 	/* Align stride to 256 bytes as a generic GPU memory access alignment */
+ 	const PixelFormatInfo &info = PixelFormatInfo::info(outputFormat);
+-	return std::make_tuple(info.stride(size.width, 0, 256), info.frameSize(size, 256));
++	const unsigned int align = outputFormat == formats::NV12 ? 128 : 256;
++	return std::make_tuple(info.stride(size.width, 0, align), info.frameSize(size, align));
+ }
+ 
+ uint32_t DebayerEGL::preferredInputStride(const PixelFormat &inputFormat, const Size &size)
+@@ -602,9 +610,13 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	eglImageIn = getCachedInputFrameBuffer(input, inMapped, inDmaSyncer);
+ 	if (!eglImageIn)
+ 		return -ENOMEM;
+-	eglImageOut = getCachedOutputFrameBuffer(output);
+-	if (!eglImageOut)
+-		return -ENOMEM;
++	if (yuvOutput_) {
++		eglImageOut = rgbImage_.get();
++	} else {
++		eglImageOut = getCachedOutputFrameBuffer(output);
++		if (!eglImageOut)
++			return -ENOMEM;
++	}
+ 
+ 	egl_.attachTextureToFBO(*eglImageOut);
+ 	setShaderVariableValues(*eglImageIn, params);
+@@ -617,8 +629,150 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	if (err != GL_NO_ERROR) {
+ 		LOG(eGL, Error) << "Drawing scene fail " << err;
+ 		return -ENODEV;
+-	} else {
+-		egl_.flushOutput();
++	}
++
++	if (yuvOutput_) {
++		int ret = convertToNV12(output);
++		if (ret)
++			return ret;
++	}
++
++	egl_.flushOutput();
++
++	return 0;
++}
++
++/*
++ * NV12 from the debayered RGB picture: BT.601 full range (sYCC), as the CPU
++ * debayer writes it. The Y pass reads one texel per pixel; the UV pass runs
++ * at half size and reads at the corner of each 2x2 block, where linear
++ * filtering gives the mean of the four pixels.
++ */
++namespace {
++
++const char kYuvVert[] =
++	"attribute vec4 vertexIn;\n"
++	"void main() { gl_Position = vertexIn; }\n";
++
++const char kYFrag[] =
++	"#ifdef GL_ES\nprecision highp float;\n#endif\n"
++	"uniform sampler2D rgb_tex;\n"
++	"uniform vec2 rgb_size;\n"
++	"void main() {\n"
++	"  vec3 c = texture2D(rgb_tex, gl_FragCoord.xy / rgb_size).rgb;\n"
++	"  gl_FragColor = vec4(dot(c, vec3(0.299, 0.587, 0.114)), 0.0, 0.0, 1.0);\n"
++	"}\n";
++
++const char kUvFrag[] =
++	"#ifdef GL_ES\nprecision highp float;\n#endif\n"
++	"uniform sampler2D rgb_tex;\n"
++	"uniform vec2 rgb_size;\n"
++	"void main() {\n"
++	"  vec3 c = texture2D(rgb_tex, 2.0 * gl_FragCoord.xy / rgb_size).rgb;\n"
++	"  float u = dot(c, vec3(-0.168736, -0.331264, 0.5)) + 128.0 / 255.0;\n"
++	"  float v = dot(c, vec3(0.5, -0.418688, -0.081312)) + 128.0 / 255.0;\n"
++	"  gl_FragColor = vec4(u, v, 0.0, 1.0);\n"
++	"}\n";
++
++std::span<const unsigned char> src(const char *s, size_t n)
++{
++	return { reinterpret_cast<const unsigned char *>(s), n - 1 };
++}
++
++} /* namespace */
++
++int DebayerEGL::initYuvShaders()
++{
++	const std::vector<std::string> env;
++	GLuint vs, fs;
++
++	for (auto [prog, frag, len] : { std::tuple{ &yProgramId_, kYFrag, sizeof(kYFrag) },
++					std::tuple{ &uvProgramId_, kUvFrag, sizeof(kUvFrag) } }) {
++		if (egl_.compileVertexShader(vs, src(kYuvVert, sizeof(kYuvVert)), env))
++			return -ENODEV;
++		if (egl_.compileFragmentShader(fs, src(frag, len), env)) {
++			glDeleteShader(vs);
++			return -ENODEV;
++		}
++		int ret = egl_.linkProgram(*prog, vs, fs);
++		glDeleteShader(vs);
++		glDeleteShader(fs);
++		if (ret)
++			return ret;
++	}
++
++	rgbImage_ = std::make_unique<eGLImage>(GL_RGBA, outputSize_.width, outputSize_.height,
++					       outputSize_.width * 4, GL_TEXTURE3, 3);
++	egl_.createTexture2D(*rgbImage_, nullptr, GL_LINEAR);
++
++	return egl_.attachTextureToFBO(*rgbImage_);
++}
++
++int DebayerEGL::convertToNV12(FrameBuffer *output)
++{
++	const SharedFD &fd = output->planes()[0].fd;
++	YuvTarget *target = nullptr;
++
++	for (auto &[ifd, t] : yuvOutCache_) {
++		if (ifd == fd) {
++			target = &t;
++			break;
++		}
++	}
++
++	if (!target) {
++		if (yuvOutCache_.size() >= outputBufferCount_)
++			yuvOutCache_.pop_front();
++
++		const unsigned int stride = outputConfig_.stride;
++		unsigned int uvOffset = stride * outputSize_.height;
++		int uvFd = fd.get();
++		if (output->planes().size() > 1) {
++			uvOffset = output->planes()[1].offset;
++			uvFd = output->planes()[1].fd.get();
++		}
++
++		YuvTarget t;
++		t.y = std::make_unique<eGLImage>(GL_RED, outputSize_.width, outputSize_.height,
++						 stride, GL_TEXTURE4, 4);
++		t.uv = std::make_unique<eGLImage>(GL_RG, outputSize_.width / 2, outputSize_.height / 2,
++						  stride, GL_TEXTURE5, 5);
++		t.uv->offset_ = uvOffset;
++		if (egl_.createOutputDMABufTexture2D(*t.y, fd.get()) ||
++		    egl_.createOutputDMABufTexture2D(*t.uv, uvFd)) {
++			LOG(Debayer, Error) << "Importing the NV12 planes failed";
++			return -ENODEV;
++		}
++		yuvOutCache_.emplace_back(fd, std::move(t));
++		target = &yuvOutCache_.back().second;
++	}
++
++	static const GLfloat quad[4][2] = {
++		{ -1.0f, -1.0f }, { -1.0f, +1.0f }, { +1.0f, +1.0f }, { +1.0f, -1.0f },
++	};
++
++	egl_.activateBindTexture(*rgbImage_);
++	const GLfloat rgbSize[2] = { (GLfloat)outputSize_.width, (GLfloat)outputSize_.height };
++
++	for (auto [prog, img] : { std::pair{ yProgramId_, target->y.get() },
++				  std::pair{ uvProgramId_, target->uv.get() } }) {
++		glUseProgram(prog);
++		glBindFramebuffer(GL_FRAMEBUFFER, img->fbo_);
++		glViewport(0, 0, img->width_, img->height_);
++		GLint attr = glGetAttribLocation(prog, "vertexIn");
++		glEnableVertexAttribArray(attr);
++		glVertexAttribPointer(attr, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(GLfloat), quad);
++		glUniform1i(glGetUniformLocation(prog, "rgb_tex"), rgbImage_->texture_unit_uniform_id_);
++		glUniform2fv(glGetUniformLocation(prog, "rgb_size"), 1, rgbSize);
++		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++	}
++
++	glUseProgram(programId_);
++
++	GLenum err = glGetError();
++	if (err != GL_NO_ERROR) {
++		LOG(eGL, Error) << "NV12 conversion fail " << err;
++		return -ENODEV;
+ 	}
+ 
+ 	return 0;
+@@ -688,6 +842,9 @@ int DebayerEGL::start()
+ 
+ 	LOG(Debayer, Debug) << "Available fragment shader texture units " << maxTextureImageUnits;
+ 
++	if (yuvOutput_ && initYuvShaders())
++		return -ENODEV;
++
+ 	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+ 		return -EINVAL;
+ 
+@@ -716,6 +873,12 @@ void DebayerEGL::stop()
+ 
+ 	if (programId_)
+ 		glDeleteProgram(programId_);
++	yuvOutCache_.clear();
++	rgbImage_.reset();
++	for (GLuint *p : { &yProgramId_, &uvProgramId_ }) {
++		if (*p)
++			glDeleteProgram(std::exchange(*p, 0));
++	}
+ 
+ 	egl_.resetEGLContext();
+ }
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index cbbc6a45..1e632056 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -71,6 +71,19 @@ private:
+ 
+ 	eGLImage *getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer);
+ 	eGLImage *getCachedOutputFrameBuffer(FrameBuffer *output);
++	int initYuvShaders();
++	int convertToNV12(FrameBuffer *output);
++
++	/* NV12 output: debayer into rgbImage_, then a Y and a UV pass */
++	bool yuvOutput_ = false;
++	std::unique_ptr<eGLImage> rgbImage_;
++	GLuint yProgramId_ = 0;
++	GLuint uvProgramId_ = 0;
++	struct YuvTarget {
++		std::unique_ptr<eGLImage> y;
++		std::unique_ptr<eGLImage> uv;
++	};
++	std::deque<std::pair<SharedFD, YuvTarget>> yuvOutCache_;
+ 
+ 	/* Shader program identifiers */
+ 	GLuint vertexShaderId_ = 0;
+-- 
+2.53.0
+

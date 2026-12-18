@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 18 Dec 2026 07:04:25 +0000
+Subject: [PATCH 23/25] android: stop() also waits for the results that haven't
+ gone back
+
+Review of 127dccc (doha_android#239, PR #311): stop() drained the
+camera and the post-processing jobs, but went on when results were
+still unsent after the wait. It then freed the queued descriptors and
+the streams, while a thread could still be sending a result with a
+descriptor that points at those streams, and the requests still in
+the queue never went back to the framework.
+
+drain() now reports failure for unsent results too, so stop() waits a
+second time for them and, as for a post-processing job that hangs,
+ends the provider rather than free memory that a result still uses.
+flush() keeps waiting once and returning, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/android/camera_device.cpp | 15 +++++++++------
+ 1 file changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index a96b2ed..b0d3bb3 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -509,8 +509,9 @@ void CameraDevice::flush()
+  * fail, and the ones running are waited for. All of that calls back into the
+  * framework, so no lock of the HAL is held here.
+  *
+- * Returns false if a post-processing job still runs after the wait: its buffers
+- * must then stay mapped.
++ * Returns false if a post-processing job still runs after the wait, or a result
++ * has not gone back yet: the job's buffers must then stay mapped, and a thread
++ * that sends a result still uses its descriptor and streams.
+  */
+ bool CameraDevice::drain()
+ {
+@@ -533,7 +534,7 @@ bool CameraDevice::drain()
+ 		LOG(HAL, Error) << descriptors_.size()
+ 				<< " requests not returned after flushing";
+ 
+-	return idle;
++	return idle && sent;
+ }
+ 
+ void CameraDevice::stop()
+@@ -545,11 +546,13 @@ void CameraDevice::stop()
+ 	}
+ 
+ 	/*
+-	 * Nothing may unmap the buffers of a job that runs: wait once more, and
+-	 * rather end the provider than let a job write into freed memory.
++	 * Nothing may unmap the buffers of a job that runs, or free the
++	 * descriptors and streams while a result is being sent or has yet to
++	 * go back: wait once more, and rather end the provider than let a job
++	 * or a result use freed memory.
+ 	 */
+ 	if (!drain() && !drain())
+-		LOG(HAL, Fatal) << "Post-processing hangs";
++		LOG(HAL, Fatal) << "Post-processing or capture results hang";
+ 
+ 	{
+ 		MutexLocker descriptorsLock(descriptorsMutex_);
+-- 
+2.53.0
+

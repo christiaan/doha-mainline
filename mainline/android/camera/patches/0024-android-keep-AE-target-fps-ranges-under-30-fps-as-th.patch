@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 18 Dec 2026 07:04:25 +0000
+Subject: [PATCH 24/25] android: keep AE target fps ranges under 30 fps as the
+ app set them
+
+Review of 0022 (doha_android#239, PR #311): the 33.3 ms cap on the
+frame duration was max(1/maxFps, 33.3 ms), so for a range entirely
+under 30 fps, e.g. [10, 15], the longest frame became the shortest
+one (66.7 ms) and the rate was fixed at 15 fps instead of 10-15.
+
+Cap the longest frame at 33.3 ms only when the range reaches 30 fps,
+which is what the cap is for ([15, 30] of the preview template and
+Aperture); other ranges go to libcamera as [1/maxFps, 1/minFps].
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/android/camera_device.cpp | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index b0d3bb3..0cb77b3 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -1053,15 +1053,16 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 	    camera_->controls().find(controls::FrameDurationLimits.id()) !=
+ 		    camera_->controls().end()) {
+ 		/*
+-		 * At most 33.3 ms, unless the app wants under 30 fps anyway: in
+-		 * the dark AE would otherwise slow the frames down to the low
+-		 * end of the range (15 fps for [15, 30]) before it
+-		 * raises the gain. The gain goes up instead.
++		 * At most 33.3 ms if the range reaches 30 fps: in the dark AE
++		 * would otherwise slow the frames down to the low end of the
++		 * range (15 fps for [15, 30]) before it raises the gain. The
++		 * gain goes up instead. A range entirely under 30 fps, such as
++		 * [10, 24], is the app's choice and is kept as it is.
+ 		 */
+ 		const int64_t minDuration = 1000000 / entry.data.i32[1];
+-		const int64_t maxDuration =
+-			std::min<int64_t>(1000000 / entry.data.i32[0],
+-					  std::max<int64_t>(minDuration, 33333));
++		int64_t maxDuration = 1000000 / entry.data.i32[0];
++		if (entry.data.i32[1] >= 30)
++			maxDuration = std::min<int64_t>(maxDuration, 33333);
+ 		const std::array<int64_t, 2> limits{ minDuration, maxDuration };
+ 		controls.set(controls::FrameDurationLimits, limits);
+ 	}
+-- 
+2.53.0
+

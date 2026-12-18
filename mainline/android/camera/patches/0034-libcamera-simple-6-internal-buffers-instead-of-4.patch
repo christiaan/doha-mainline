@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 18 Dec 2026 13:31:42 +0000
+Subject: [PATCH] libcamera: simple: 6 internal buffers instead of 4
+
+On the Moto G8 Plus (doha_android#239) CAMSS sometimes drops a single
+frame after its pending buffer list ran empty (CAMERA.md 6.1.4). With the
+software ISP the pipeline holds buffers while debayering; four internal
+buffers leave little slack when one is late. Six give two more in flight,
+so fewer such drops are expected, at a cost of about 16 MB more.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/libcamera/pipeline/simple/simple.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 0acc97d..4b8c294 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -437,7 +437,7 @@ protected:
+ 
+ private:
+ 	static constexpr unsigned int kMaxQueuedRequestsDevice = 4;
+-	static constexpr unsigned int kNumInternalBuffers = 4;
++	static constexpr unsigned int kNumInternalBuffers = 6;
+ 
+ 	struct EntityData {
+ 		std::unique_ptr<V4L2VideoDevice> video;
+-- 
+2.53.0
+

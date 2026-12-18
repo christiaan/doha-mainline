@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 23:07:25 +0000
+Subject: [PATCH 21/22] android: AIDL session: don't read the platform's FMQ
+ size properties
+
+Each session asked for ro.camera.req.fmq.size and ro.camera.res.fmq.size
+after their vendor names. Vendor code may not read them, so SELinux denied
+each read (default_prop, 44 times in the first phone test) and the default
+was used anyway. Read only the ro.vendor.camera names.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../hal/device/LibcameraDeviceSession.cpp     | 30 +++++--------------
+ 1 file changed, 8 insertions(+), 22 deletions(-)
+
+diff --git a/src/android/hal/device/LibcameraDeviceSession.cpp b/src/android/hal/device/LibcameraDeviceSession.cpp
+index b2711be..5aa4929 100644
+--- a/src/android/hal/device/LibcameraDeviceSession.cpp
++++ b/src/android/hal/device/LibcameraDeviceSession.cpp
+@@ -118,20 +118,13 @@ bool LibcameraDeviceSession::initialize() {
+         return true;
+     }
+ 
+-    // "ro.camera" properties are no longer supported on vendor side.
+-    //  Support a fall back for the fmq size override that uses "ro.vendor.camera"
+-    //  properties.
++    // Only the vendor property: the platform's "ro.camera.req.fmq.size" is
++    // not readable from vendor code, and every session asked for it in vain.
+     int32_t reqFMQSize = property_get_int32("ro.vendor.camera.req.fmq.size", /*default*/-1);
+     if (reqFMQSize < 0) {
+-        reqFMQSize = property_get_int32("ro.camera.req.fmq.size", /*default*/-1);
+-        if (reqFMQSize < 0) {
+-            reqFMQSize = CAMERA_REQUEST_METADATA_QUEUE_SIZE;
+-        } else {
+-            ALOGV("%s: request FMQ size overridden to %d", __FUNCTION__, reqFMQSize);
+-        }
++        reqFMQSize = CAMERA_REQUEST_METADATA_QUEUE_SIZE;
+     } else {
+-        ALOGV("%s: request FMQ size overridden to %d via fallback property", __FUNCTION__,
+-                reqFMQSize);
++        ALOGV("%s: request FMQ size overridden to %d", __FUNCTION__, reqFMQSize);
+     }
+ 
+     mRequestMetadataQueue = std::make_unique<RequestMetadataQueue>(
+@@ -142,20 +135,13 @@ bool LibcameraDeviceSession::initialize() {
+         return true;
+     }
+ 
+-    // "ro.camera" properties are no longer supported on vendor side.
+-    //  Support a fall back for the fmq size override that uses "ro.vendor.camera"
+-    //  properties.
++    // Only the vendor property: the platform's "ro.camera.res.fmq.size" is
++    // not readable from vendor code, and every session asked for it in vain.
+     int32_t resFMQSize = property_get_int32("ro.vendor.camera.res.fmq.size", /*default*/-1);
+     if (resFMQSize < 0) {
+-        resFMQSize = property_get_int32("ro.camera.res.fmq.size", /*default*/-1);
+-        if (resFMQSize < 0) {
+-            resFMQSize = CAMERA_RESULT_METADATA_QUEUE_SIZE;
+-        } else {
+-            ALOGV("%s: result FMQ size overridden to %d", __FUNCTION__, resFMQSize);
+-        }
++        resFMQSize = CAMERA_RESULT_METADATA_QUEUE_SIZE;
+     } else {
+-        ALOGV("%s: result FMQ size overridden to %d via fallback property", __FUNCTION__,
+-                resFMQSize);
++        ALOGV("%s: result FMQ size overridden to %d", __FUNCTION__, resFMQSize);
+     }
+ 
+     mResultMetadataQueue = std::make_shared<RequestMetadataQueue>(

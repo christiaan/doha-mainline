@@ -1,0 +1,129 @@
+v4l2_codec2: encoder buffer sizes and cache maintenance for Venus (#238)
+
+c2.v4l2.avc.encoder on the mainline Venus driver (SM6125, /dev/video0),
+for hardware H.264 camera recording: the software encoder manages only
+~26 fps at 1080p (#239). Read against Venus' venc.c and videobuf2, not
+yet run on the phone:
+
+- Bitstream buffers: configureInputFormat() takes the CAPTURE sizeimage
+  from G_FMT. Venus computes that from the resolution (1.5 MiB at
+  1920x1088), but its queue_setup keeps the 2 MiB that S_FMT asked for
+  as the plane length, so every QBUF of a 1.5 MiB block fails
+  (vb2_dc_attach_dmabuf: dma-buf smaller than the plane). The size now
+  only grows.
+- Frames: Venus wants a plane length of at least get_framesize_raw_nv12,
+  luma plus chroma rounded up to 4 KiB, more than the bytes the HAL
+  passes for sizes like 640x480 (460800 against 462848), so QBUF fails
+  there. The length is now the dma-buf size when larger (minigbm pads
+  NV12 by 12 KiB); videobuf2 checks only that it fits.
+- Cache: as for the decoder (0002), videobuf2 cleans or invalidates a
+  dma-buf only when it maps it and never on DQBUF, and Venus isn't
+  coherent. The bitstream comes back in cached system-heap blocks that
+  the CPU then reads (SPS/PPS, CSD, the muxer), so without
+  DMA_BUF_SYNC_START the file could hold stale bytes. END before QBUF
+  writes back lines dirtied in reused blocks. Frames get END too; for
+  minigbm's write-combined msm buffers that is a no-op.
+
+diff --git a/v4l2/V4L2Encoder.cpp b/v4l2/V4L2Encoder.cpp
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -7,7 +7,13 @@
+ 
+ #include <v4l2_codec2/v4l2/V4L2Encoder.h>
+ 
++#include <errno.h>
++#include <linux/dma-buf.h>
+ #include <stdint.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++#include <algorithm>
+ #include <optional>
+ #include <vector>
+ 
+@@ -42,6 +48,29 @@
+     return kMaxBitstreamBufferSizeInBytes;
+ }
+ 
++// Cache maintenance for a dma-buf that the device and the CPU share. videobuf2 does it only when it
++// maps a dma-buf (the first QBUF of a buffer), keeps that mapping when the same dma-buf is queued
++// again and never syncs on DQBUF; the rest is left to DMA_BUF_IOCTL_SYNC from user space. Venus on
++// SM6125 is not cache coherent, and Codec2's linear blocks come from the cached system heap.
++// |flags| is DMA_BUF_SYNC_START (before the CPU reads what the device wrote) or DMA_BUF_SYNC_END
++// (before the device uses the buffer) with a direction. A no-op for exporters without CPU access
++// hooks, e.g. minigbm's msm buffers (write-combined).
++void syncDmaBuf(int fd, uint64_t flags, const char* what) {
++    struct dma_buf_sync sync;
++    memset(&sync, 0, sizeof(sync));
++    sync.flags = flags;
++    if (TEMP_FAILURE_RETRY(::ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) != 0) {
++        ALOGW("DMA_BUF_IOCTL_SYNC (%s) failed: %s", what, strerror(errno));
++    }
++}
++
++// The size of the dma-buf |fd|, 0 if unknown.
++size_t dmaBufSize(int fd) {
++    off_t size = ::lseek(fd, 0, SEEK_END);
++    ::lseek(fd, 0, SEEK_SET);
++    return size > 0 ? static_cast<size_t>(size) : 0;
++}
++
+ // Define V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR control code if not present in header files.
+ #ifndef V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR
+ #define V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR (V4L2_CID_MPEG_BASE + 644)
+@@ -514,7 +543,10 @@
+         return false;
+     }
+     uint32_t AdjustedOutputBufferSize = outputFormat.first->fmt.pix_mp.plane_fmt[0].sizeimage;
+-    if (mOutputBufferSize != AdjustedOutputBufferSize) {
++    // Venus answers G_FMT with the size for the current resolution and not the larger size set by
++    // S_FMT, but its REQBUFS keeps the S_FMT size as the minimum plane length, and a smaller block
++    // then fails QBUF. Only ever grow the size.
++    if (mOutputBufferSize < AdjustedOutputBufferSize) {
+         mOutputBufferSize = AdjustedOutputBufferSize;
+         ALOGV("Output buffer size adjusted to: %u", mOutputBufferSize);
+     }
+@@ -796,13 +828,21 @@
+         buffer->setPlaneDataOffset(0, planes[0].mOffset);
+         bytesUsed += planes[0].mOffset;
+         // Workaround: filling length should not be needed. This is a bug of videobuf2 library.
+-        buffer->setPlaneSize(0, bytesUsed);
++        // Venus wants at least its own frame size as the plane length, the luma and chroma planes
++        // rounded up to 4 KiB (get_framesize_raw_nv12), which is more than |bytesUsed| for sizes
++        // such as 640x480. Pass the size of the whole dma-buf (minigbm adds padding to NV12) when
++        // it is larger; videobuf2 only checks that the length fits in the dma-buf.
++        size_t planeSize = std::max(bytesUsed, dmaBufSize(fds[0]));
++        buffer->setPlaneSize(0, planeSize);
+         buffer->setPlaneBytesUsed(0, bytesUsed);
+         // We only have one memory plane so we shall submit only one FD. The others are duplicates
+         // of the first one anyway.
+         fds.resize(1);
+     }
+ 
++    // Write back what the CPU put into the frame (e.g. the format converter) before Venus reads it.
++    syncDmaBuf(fds[0], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE, "input");
++
+     if (!std::move(*buffer).queueDMABuf(fds)) {
+         ALOGE("Failed to queue input buffer using QueueDMABuf");
+         onError();
+@@ -843,6 +883,9 @@
+ 
+     std::vector<int> fds;
+     fds.push_back(bitstreamBuffer->dmabuf->handle()->data[0]);
++    // Write back lines the CPU may have dirtied (a reused block, e.g. one the SPS/PPS were copied
++    // into) so that they can't be evicted over what Venus writes.
++    syncDmaBuf(fds[0], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ, "output, before QBUF");
+     if (!std::move(*buffer).queueDMABuf(fds)) {
+         ALOGE("Failed to queue output buffer using QueueDMABuf");
+         onError();
+@@ -940,6 +983,10 @@
+     std::unique_ptr<BitstreamBuffer> bitstreamBuffer =
+             std::move(mOutputBuffers[buffer->bufferId()]);
+     if (encodedDataSize > 0) {
++        // Drop stale cache lines before anyone reads the bitstream: below (SPS/PPS), the CSD
++        // extraction in EncodeComponent and the client (muxer).
++        syncDmaBuf(bitstreamBuffer->dmabuf->handle()->data[0],
++                   DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ, "output, after DQBUF");
+         if (!mInjectParamsBeforeIDR) {
+             // No need to inject SPS or PPS before IDR frames, we can just return the buffer as-is.
+             mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),

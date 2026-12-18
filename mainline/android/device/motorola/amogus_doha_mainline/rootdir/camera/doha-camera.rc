@@ -1,0 +1,33 @@
+# Front camera (doha_android#239). Nothing touches the camera hardware until
+# Android has booted: a wrong register access can hang the phone, and then
+# there is still a phone to turn the camera off on.
+#   setprop persist.vendor.doha.camera 0     (root; then reboot)
+# keeps every camera module out of the kernel from the next boot on. So does
+# androidboot.doha.camera=0 on the kernel command line, for a phone that Android
+# can't be reached on, or whose /data was wiped.
+# A failed or hung attempt leaves /data/vendor/doha_camera/loading behind, and
+# then the next boots leave the camera alone until that file is removed. A
+# provider that stops in its first minute does so only at three boots in a row.
+on post-fs-data
+    mkdir /data/vendor/doha_camera 0700 root root
+
+on property:sys.boot_completed=1 && property:persist.vendor.doha.camera=1
+    start vendor.doha_camera
+
+service vendor.doha_camera /vendor/bin/doha-camera
+    class hal
+    disabled
+    oneshot
+    user root
+    group root
+    capabilities SYS_MODULE
+    stdio_to_kmsg
+
+# libcamera looks for cameras once, when the provider starts. Without the
+# provider the camera service simply has no camera.
+on property:vendor.doha.camera.state=ready
+    start vendor.camera.provider-libcamera
+
+# Also when it stops in its first minute: don't let init start it forever
+on property:vendor.doha.camera.state=failed
+    stop vendor.camera.provider-libcamera

@@ -208,3 +208,60 @@ objects, `dtb-w1.log`, `dt_binding_check.log`, `dt-validate.log`).
   memlat governors); mainline has no RPM-SoC equivalent beyond BWMON.
 - An init that mounts debugfs and dumps `interconnect_summary` into
   the log.
+
+## Memory speed and big-core speed (#310, patches 0170-0172)
+
+2026-12-17, test unit (XT2019-1 only), kernel branch `membw-310`. Memory
+looked three to eight times slower than on the 4.14 LineageOS kernel.
+Findings, logs and tools: `~/doha/mainline/m5-orchestration/research/membw-310.md`
+(local). CPU clocks were never the problem (1800 / 2016 MHz both).
+
+**Cause 1: DDR stayed at its lowest rate.** Only bwmon voted for the CPUs
+and it can't leave its lowest level (one core moves at most ~1.3 GB/s at
+200 MHz; the next level needs 1.6 GB/s). Slow memory keeps the traffic low,
+and low traffic keeps memory slow. Fix: OPP tables for both clusters with
+a DDR vote per CPU frequency, from downstream's `cpu0/cpu4-cpu-ddr-latmon`
+LPDDR4X map (0172, the same mechanism as upstream sdm845/sc7180). 0170
+makes each vote cheap (icc-rpm no longer resends bandwidth the RPM already
+has: 0.70 ms to 0.013 ms median, ~580 votes/s when scrolling). 0171 uses
+the suspend OPP (300 MHz) in s2idle. Side effect: no fast switching for
+cpufreq any more, so schedutil runs in a kthread.
+
+**Cause 2: the Spectre v4 mitigation on the big cores.** Every kernel entry
+and exit calls the firmware (SMCCC `ARCH_WORKAROUND_2`, ~13 us each): a
+system call takes 26-31 us on a big core, 0.3 us on a little one (not
+affected). The 4.14 kernel is built without it (`CONFIG_ARM64_SSBD` not
+set). **Decision (owner, 2026-12-17): off in the test images.**
+`mainline/cmdline-doha.txt` has `ssbd=force-off`. This removes the
+kernel's Spectre v4 protection on the big cores and makes
+`PR_SPEC_STORE_BYPASS` unavailable. To turn it on again, delete
+`ssbd=force-off` from that file (or build with the kernel default
+`ssbd=kernel`); the big cores then run at about half the speed of the
+little ones again.
+
+| One core, idle phone | 4.14 | before | after |
+|---|---|---|---|
+| big: read / write / copy MB/s | 9194 / 12070 / 5678 | 1219 / 1135 / 581 | 9280 / 11815 / 5206 |
+| big: latency, system call | 182 ns, 0.17 us | 672 ns, 26-31 us | 186 ns, 0.30 us |
+| little: read / write / copy MB/s | 2370 / 8931 / 2226 | 595 / 1545 / 481 | 1836 / 7687 / 1715 |
+| camera debayer, big core, ms/frame | - | 257 | 49.6 (212 with the votes only) |
+
+Little cores stay ~20% under 4.14 because their table tops out at 1017 MHz
+DDR (downstream's choice; 4.14 pins 1804).
+
+**Idle cost:** about +25 mW awake with the screen off (241/227 mW before,
+266/254 mW after; meter +-15 mW), until the RPM is told about CPU sleep
+(#232). s2idle: 5 of 5 cycles, both clusters and DDR at 300 MHz suspended.
+
+**Command line:** with `ssbd=force-off`, bring-up timer
+(`androidboot.doha.timeout`), `slot_suffix=_b` and the camera switch the line
+is about 475 of 511 bytes; `container-build.sh` fails above 511.
+
+**Not fixed, seen on the way:** SystemUI spins at 50-100% of a big core on the
+lock screen after a boot that wasn't unlocked once (stack:
+`NoRemeasureMotionLayout.onMeasure` in a loop). Unlocking once stops it.
+Userspace, not kernel; it skews idle power tests.
+
+**Series check:** `git am` of `0001`-`0172` onto `693c2e04e3f1` gives a tree
+identical to kernel branch `membw-310`. Only the XT2019-1 test unit was tested; a
+unit with a different OSM frequency table would log `failed to update OPP`.

@@ -1,0 +1,18 @@
+libyaml: let the doha camera HAL link it (#239)
+
+Only AOSP's own copy of libcamera could use it.
+
+diff --git a/Android.bp b/Android.bp
+--- a/Android.bp
++++ b/Android.bp
+@@ -1,6 +1,9 @@
+ cc_library_static {
+     name: "libyaml",
+-    visibility: ["//external/libcamera"],
++    visibility: [
++        "//device/motorola/amogus_doha_mainline-camera",
++        "//external/libcamera",
++    ],
+ 
+     export_include_dirs: [
+         "include",

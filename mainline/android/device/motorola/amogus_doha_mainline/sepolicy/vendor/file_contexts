@@ -15,6 +15,12 @@
 # MTP/PTP over FunctionFS (#254) need no label: the files in a functionfs
 # mount are `functionfs`, which AOSP lets mediaprovider use.
 
+# The camera's nodes (#239), for the camera HAL only. Venus has video0 and
+# video1 (video_device); doha-camera checks that before it loads CAMSS.
+/dev/media[0-9]+                u:object_r:camera_device:s0
+/dev/v4l-subdev[0-9]+           u:object_r:camera_device:s0
+/dev/video([2-9]|[1-9][0-9]+)   u:object_r:camera_device:s0
+
 ### Block devices. ueventd labels a partition's node by its by-name link.
 /dev/block/mmcblk0                              u:object_r:gpt_block_device:s0
 /dev/block/zram0                                u:object_r:swap_block_device:s0
@@ -30,6 +36,7 @@
 
 ### Services
 /vendor/bin/doha-audio-init     u:object_r:doha_audio_init_exec:s0
+/vendor/bin/doha-camera          u:object_r:doha_camera_exec:s0
 /vendor/bin/doha_btaddr         u:object_r:doha_btaddr_exec:s0
 /vendor/bin/doha-modem-rfs      u:object_r:doha_modem_rfs_exec:s0
 /vendor/bin/doha-partition-ro   u:object_r:doha_partition_ro_exec:s0
@@ -45,6 +52,7 @@
 
 ### HALs
 /vendor/bin/hw/android\.hardware\.boot-service\.qti                       u:object_r:hal_bootctl_default_exec:s0
+/vendor/bin/hw/android\.hardware\.camera\.provider-V1-libcamera-service     u:object_r:hal_camera_default_exec:s0
 /vendor/bin/hw/android\.hardware\.graphics\.allocator-service\.minigbm    u:object_r:hal_graphics_allocator_default_exec:s0
 # AOSP's mediacodec domain: may use /dev/video* and serves hal_codec2 (#238)
 /vendor/bin/hw/android\.hardware\.media\.c2-service-v4l2                  u:object_r:mediacodec_exec:s0
@@ -63,6 +71,7 @@
 /vendor/lib(64)?/libdrm\.so                             u:object_r:same_process_hal_file:s0
 
 ### Data
+/vendor/lib/modules/doha-camera(/.*)?               u:object_r:vendor_camera_module_file:s0
 /vendor/firmware(/.*)?                              u:object_r:vendor_firmware_file:s0
 /data/vendor/sensors(/.*)?                          u:object_r:doha_sensors_data_file:s0
 /data/vendor/tmp/tqftpserv(\.new)?(/.*)?            u:object_r:tqftpserv_data_file:s0
@@ -72,3 +81,4 @@
 /vendor/bin/doha_rtc\.sh        u:object_r:doha_rtc_exec:s0
 /vendor/bin/doha_usb_bind\.sh   u:object_r:doha_usb_bind_exec:s0
 /data/vendor/doha(/.*)?         u:object_r:doha_rtc_data_file:s0
+/data/vendor/doha_camera(/.*)?  u:object_r:doha_camera_data_file:s0

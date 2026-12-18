@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 18 Dec 2026 12:27:38 +0000
+Subject: [PATCH 31/31] android: choose the software ISP on the CPU or the GPU
+
+Once the GPU debayer is built (doha_android#317), libcamera tries it
+first unless its configuration says otherwise, so the camera of the
+Moto G8 Plus would switch to the GPU unasked.
+
+Read persist.vendor.doha.camera.gpu_isp before the camera manager
+starts and set LIBCAMERA_SOFTISP_MODE from it: "gpu" for 1, else "cpu",
+so the CPU path stays the default and stays as it was. A variable set by
+hand wins. If EGL can't be set up, libcamera falls back to the CPU.
+---
+ src/android/camera_device.cpp      |  3 ++-
+ src/android/camera_hal_manager.cpp | 19 +++++++++++++++++++
+ 2 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 0cb77b3..5a1ecd3 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -840,7 +840,8 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 	 * - Else a video or other stream above half the sensor size, without a
+ 	 *   large photo, gets a 1:1 crop from the middle of the view, the size of
+ 	 *   the largest stream: directly if it is the only stream, else shared in
+-	 *   a buffer of the HAL.
++	 *   a buffer of the HAL. The ISP on the GPU scales the whole view to that
++	 *   size instead (doha_android#317); ScalerCrop says which it was.
+ 	 */
+ 	fullSource_ = false;
+ 	std::vector<Camera3StreamConfig> merged;
+diff --git a/src/android/camera_hal_manager.cpp b/src/android/camera_hal_manager.cpp
+index d1f2947..c69e18d 100644
+--- a/src/android/camera_hal_manager.cpp
++++ b/src/android/camera_hal_manager.cpp
+@@ -7,6 +7,10 @@
+ 
+ #include "camera_hal_manager.h"
+ 
++#include <stdlib.h>
++#include <string.h>
++#include <sys/system_properties.h>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/camera.h>
+@@ -46,6 +50,21 @@ CameraHalManager *CameraHalManager::instance()
+ 
+ int CameraHalManager::init()
+ {
++	/*
++	 * Where the software ISP runs (doha_android#317): on the GPU if
++	 * persist.vendor.doha.camera.gpu_isp is 1, else on the CPU. libcamera
++	 * tries the GPU first when nothing says, so always say, before the
++	 * camera manager reads its configuration. The variable set by hand
++	 * wins. If EGL can't be set up, libcamera uses the CPU anyway.
++	 */
++	if (!getenv("LIBCAMERA_SOFTISP_MODE")) {
++		char value[PROP_VALUE_MAX] = "";
++		__system_property_get("persist.vendor.doha.camera.gpu_isp", value);
++		const bool gpu = !strcmp(value, "1");
++		setenv("LIBCAMERA_SOFTISP_MODE", gpu ? "gpu" : "cpu", 1);
++		LOG(HAL, Info) << "Software ISP on the " << (gpu ? "GPU" : "CPU");
++	}
++
+ 	cameraManager_ = std::make_unique<CameraManager>();
+ 
+ 	/*
+-- 
+2.53.0
+

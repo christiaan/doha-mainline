@@ -38,3 +38,17 @@ get_prop(hal_radio_open, vendor_radio_open_prop)
 # includes reading it. No default in the image, so nothing for vendor_init.
 vendor_internal_prop(vendor_radio_open_sim_prop)
 set_prop(hal_radio_open, vendor_radio_open_sim_prop)
+# A person's approval of mobile data for a new SIM (#306): the service
+# publishes vendor.radio.open.approval_needed (the SIM waiting) and takes
+# vendor.radio.open.approve_sim (that SIM's id, written by whatever shows the
+# approval dialog). Only the service gets a rule here; the writer is root
+# over adb until a dialog exists, and its domain gets set_prop on
+# vendor_radio_open_approval_prop with it (check the neverallows then).
+vendor_internal_prop(vendor_radio_open_approval_prop)
+set_prop(hal_radio_open, vendor_radio_open_approval_prop)
+
+# Camera (#239): the off switch persist.vendor.doha.camera and the GPU ISP
+# choice persist.vendor.doha.camera.gpu_isp (#317), which only root and the
+# build set, and what doha-camera reports
+vendor_internal_prop(vendor_doha_camera_switch_prop)
+vendor_internal_prop(vendor_doha_camera_prop)

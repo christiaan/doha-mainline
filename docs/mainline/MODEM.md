@@ -421,6 +421,11 @@ brightness check as FAIL because it read the wrong level; that check was
 redone by hand (see `LCDB.md`). The table is what was seen; the owner's
 ear and eye were the instrument for the call and SMS lines.
 
+**Update, later on 2026-12-16 (image p1219c):** calls have sound both ways,
+on the loudspeaker and on the earpiece, and hanging up on this phone works.
+The table below stays as the record of p1216d; for call audio, go by
+`AUDIO.md`, "Call audio on Android".
+
 | Area | Result | Note |
 |---|---|---|
 | Registration (#222) | **works** | Home LTE about 2 s after the USIM became active; still registered minutes later. The modem reports data-centric usage after Android pushes the overlay value `config_default_cellular_usage_setting=2` (it was voice-centric before). |
@@ -428,24 +433,104 @@ ear and eye were the instrument for the call and SMS lines.
 | Incoming call (#267) | **rings** | Rings, stops when the caller hangs up. Not answered. |
 | Network during a call | as expected | Falls back from LTE to UMTS/HSPA for the call and returns to LTE. |
 | Hearing the other side (#268) | **works** | On the loudspeaker. |
-| The other side hearing us (#268) | **failed, twice** | Confirmed in a second call. Cause found afterwards: no microphone bias (`AUDIO.md` section 11). Not retested. |
+| The other side hearing us (#268) | **failed, twice** | Confirmed in a second call. Cause found afterwards: no microphone bias (`AUDIO.md` section 11). **Works since p1219c**, see the update above. |
 | SMS send (#228) | **works** | Sent from the Messaging app, arrived on the owner's phone, marked as sent. |
 | SIM inserted while running (#251) | **works** | No "restart device" dialog; card state error, absent, present; LOADED with the SIM's name about 20 s later. |
 | SIM removed while running (#251) | **works, with a flaw** | No dialog, card absent at once, name cleared, no crash. 13 s later the modem reports card state error code 3 with no applications and Android shows `CARD_IO_ERROR` instead of `ABSENT`. The same happens when the phone starts without a SIM. Code 3 is probably "no ATR received" in libqmi (to check). Proposed: report that combination as absent; downside, a dead SIM would also show as absent. |
 | Network name | **flaw** | `gsm.operator.alpha` has garbage bytes, probably a text-encoding fault in the radio service. The SIM's own name is fine. |
 
-**Not tested yet** (a list, not a failure):
+**Not tested in this session** (a list, not a failure):
 
-- answering an incoming call, rejecting one, hanging up on this phone;
+- answering an incoming call, rejecting one;
 - receiving an SMS, and sending to a non-existing number;
 - alarm and keys (#256). Mobile data works since p1221a (#229); when it is
   allowed: ANDROID-USERSPACE.md, section 26;
 - putting the SIM back after removing it (#251);
 - registration with another SIM (the earlier LTE drop after about 16 s),
   and after 15 minutes or airplane mode on and off;
-- the far side hearing us, with the 0119, 0120 and 0122 fixes together;
-- the card-state-to-absent fix; the earpiece (calls stay on the loudspeaker
-  unless `vendor.doha.callaudio.earpiece` is true, so the speakerphone
-  button does nothing for now).
+- the card-state-to-absent fix.
+
+Done since, on p1219c: the far side hearing us, hanging up on this phone,
+the earpiece and the speakerphone button.
 
 Only the test unit (XT2019-1, dual SIM) and one SIM were used.
+
+## Emergency calls (#295)
+
+**Cause of "112 doesn't work".** Android sends every emergency number
+(112 with or without a SIM, 911, and the SIM's own) through
+`IRadioVoice.emergencyDial`, never through `dial`. Up to qcom-open-daemons
+`1d33776` (the pin of images up to p1221f) that request was a generated
+stub answering `REQUEST_NOT_SUPPORTED` (`daemons/radio-hal/src/hal/generated.rs`
+line 547 there). `GsmCdmaCallTracker` only polls the call list after a dial
+error, so the call simply looks ended; there is no retry and no fallback to
+`dial`. The modem itself does camp without a SIM (`NotRegMtSearchingOpEm`
+in `logs/p1219c`, `m224-run25`), which is why Android offered the
+emergency dialer. Design: `~/doha/mainline/m5-orchestration/research/emergency-267.md`.
+
+**Fix, on qcom-open-daemons branch `ecall-295`** (`3463793`, `c9456e1`;
+pinned since p1221w): `emergencyDial` sends QMI Voice Dial Call with
+the bare number (no `*31#`) and call type TLV 0x10 = 9 (libqmi
+`QMI_VOICE_CALL_TYPE_EMERGENCY`). A test call from Android's emergency
+number test mode (`isTesting`) is always a normal call, and refused for
+emergency or short numbers. If the modem refuses the request format it
+dials once more without the type; after a timeout the call list decides.
+`dial` no longer puts a CLIR prefix in front of 112 or 911. Details:
+`daemons/radio-hal/README.md` there, "Emergency calls".
+
+**Still a no-go in test images.** The emergency call guard (`qmi::guard`)
+stays on, so there `emergencyDial` still answers `OPERATION_NOT_ALLOWED`
+and sends nothing; only a test-mode call to an ordinary number goes out.
+112 can work only in a build with the guard off, which is the owner's
+decision. Keep `config_dohaNoEmergencyCallsOnlyText` until then.
+
+**Verified on the host only:** host tests of `qmi`, `ril-core` and
+`radio-hal-open` (the plan table, the bytes `01 03 00 "112" 10 01 00 09`,
+the fallback and timeout paths against a scripted dialer, and on the
+simulated modem with the guard on: no emergency call and no emergency
+number reach it); the Android type check (`gen/typecheck-android.sh`) passes.
+
+**Open:**
+- Waiting for service after the radio is switched on. From airplane mode
+  Android dials as soon as the radio is on (`TelephonyConnectionService`
+  `isOkToCall` leaves this to `emergencyDial` on radio HAL 1.4 and later),
+  so the first dial may meet a modem without a cell.
+- A Voice client of its own for emergencies: today the service waits for
+  DMS, NAS, UIM and WMS before Voice attaches, and one lock serialises all
+  requests (5 s each).
+- `getLastCallFailCause`, so a failed 112 shows as failed.
+- The SIM's EF_ECC numbers (none are sent; Android then uses 112/911 and
+  its country database).
+- No 112 where only LTE is in reach, until VoLTE works.
+
+**Phone test of image p1221w (2026-12-18, no SIM; logs
+`logs/p1221w/phone/D-guard.txt`, `E/`):** pin `22201e6` (`1d33776` plus
+`sim-approve-306` and `ecall-295`; 106 radio-hal tests). The guard message
+`emergency call guard ON` is in the log, but only after a restart of the
+radio service. At boot it is logged before logd is up, so a grep of the boot
+log can miss it; step 1 of the test plan below must restart the service
+(or look at its behaviour) instead of relying on the boot log. The
+emergency dialer opens, nothing was dialled, and nothing went to the modem.
+The owner-approved test plan with a SIM (steps 1 to 3) is still pending.
+
+**Can't be shown safely:** that this modem accepts call type 9, that a
+network takes the call (with or without a SIM), and that the emergency
+centre hears the caller. Never dial an emergency number as a test, and
+never run the radio VTS (it dials 911).
+
+**Test plan (needs the owner's approval, guard on, any SIM,
+no mobile data needed):**
+1. Image with the new pin; check that the log has `emergency call guard ON`.
+   Stop if it is missing.
+2. `adb shell cmd phone emergency-number-test-mode -a <owner's own full
+   number>` (a full number of the owner, at least 7 digits, never a short
+   code), then dial it from the dialer. Expect the log line
+   `emergency dial: plan normal, ... testing true` and the owner's phone
+   ringing; the modem's call list must show call type 0. Any other plan or
+   type: hang up and stop. Repeat from the lock screen's emergency dialer.
+3. Hang up, then `cmd phone emergency-number-test-mode -c` and check with
+   `-p` that the list is empty.
+4. Without a SIM: dial nothing; only check that the registration is
+   `..Em` and the emergency dialer opens.
+A real 112 call (guard off) is not part of this plan; only the owner can
+decide on it.

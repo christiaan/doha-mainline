@@ -1,0 +1,28 @@
+v4l2_codec2: ask for CPU-readable encoder input (#238)
+
+screenrecord on p1221s: c2.v4l2.avc.encoder was created and Venus set up
+its queues, then the first frame failed with "Attempted to lock() a
+buffer that was not allocated with a BufferUsage::CPU_* usage" and the
+encoder returned error 0xe (empty mp4). RGBA input goes through
+FormatConverter, which locks the buffer with GRALLOC_USAGE_SW_READ_OFTEN,
+but the interface asked the producer for VIDEO_ENCODER usage only (the
+upstream ARC gralloc doesn't care). Add C2MemoryUsage::CPU_READ. The
+first try used BufferUsage::CPU_READ_OFTEN (3), which in a C2 usage word
+means CPU_READ|CPU_WRITE: minigbm then refused every RGBA allocation
+(p1221t, "Unsupported combination"), so recording stayed empty.
+Camera frames need no CPU access and keep their layout.
+
+diff --git a/components/EncodeInterface.cpp b/components/EncodeInterface.cpp
+index 12152e6..46bc5f2 100644
+--- a/components/EncodeInterface.cpp
++++ b/components/EncodeInterface.cpp
+@@ -316,7 +316,8 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
+ 
+     addParameter(DefineParam(mInputMemoryUsage, C2_PARAMKEY_INPUT_STREAM_USAGE)
+                          .withConstValue(new C2StreamUsageTuning::input(
+-                                 0u, static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER)))
++                                 0u, static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER) |
++                                           static_cast<uint64_t>(C2MemoryUsage::CPU_READ)))
+                          .build());
+ 
+     addParameter(

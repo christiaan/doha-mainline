@@ -1,0 +1,29 @@
+From 631aaa23b76a995058beb7b7a4c9a9810a3d42fc Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 20:13:16 +0000
+Subject: [PATCH] libcamera: software_isp: allocate from the system heap
+
+The CMA heap comes first in the list, but on the Moto G8 Plus it has 32 MB
+and one frame is 24 MB, so the second buffer fails. The software ISP and the
+GPU don't need contiguous memory.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/libcamera/software_isp/software_isp.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 627625b4..4447b99d 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -81,8 +81,8 @@ LOG_DEFINE_CATEGORY(SoftwareIsp)
+ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 			 ControlInfoMap *ipaControls)
+ 	: ispWorkerThread_("SWIspWorker"),
+-	  dmaHeap_(DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap |
+-		   DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap |
++	  /* The CMA heap of a phone is far too small for a few camera frames */
++	  dmaHeap_(DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap |
+ 		   DmaBufAllocator::DmaBufAllocatorFlag::UDmaBuf)
+ {
+ 	if (!dmaHeap_.isValid()) {

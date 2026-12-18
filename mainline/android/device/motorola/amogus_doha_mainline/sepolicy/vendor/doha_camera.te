@@ -1,0 +1,39 @@
+# doha-camera (#239): loads the camera modules after boot and switches the
+# camera hardware on. Not the HAL: that one gets no rights on modules.
+type doha_camera, domain;
+type doha_camera_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_camera)
+
+allow doha_camera vendor_toolbox_exec:file rx_file_perms;
+# stdio_to_kmsg
+allow doha_camera kmsg_debug_device:chr_file { w_file_perms getattr ioctl };
+allow doha_camera vendor_camera_module_file:dir r_dir_perms;
+allow doha_camera vendor_camera_module_file:file r_file_perms;
+allow doha_camera vendor_camera_module_file:system module_load;
+allow doha_camera self:capability sys_module;
+allow doha_camera kernel:key search;
+# Is it the kernel the modules were built with?
+allow doha_camera sysfs_kernel_notes:file r_file_perms;
+# The "camss" switch, and what the drivers made
+allow doha_camera sysfs_doha_camera:dir r_dir_perms;
+allow doha_camera sysfs_doha_camera:file rw_file_perms;
+allow doha_camera sysfs_camera:dir r_dir_perms;
+allow doha_camera sysfs_camera:file r_file_perms;
+allow doha_camera sysfs_camera:lnk_file r_file_perms;
+allow doha_camera sysfs:dir r_dir_perms;
+# Whether the nodes are there (stat only)
+allow doha_camera device:dir r_dir_perms;
+allow doha_camera { camera_device video_device }:chr_file getattr;
+
+# The marker of an attempt that hasn't proved itself
+allow doha_camera vendor_data_file:dir search;
+allow doha_camera doha_camera_data_file:dir rw_dir_perms;
+allow doha_camera doha_camera_data_file:file create_file_perms;
+
+set_prop(doha_camera, vendor_doha_camera_prop)
+# The provider's rc file reports a restart
+set_prop(vendor_init, vendor_doha_camera_prop)
+# The switch. vendor_init: init checks each line of /vendor/build.prop, where
+# the default comes from, as if vendor_init set it.
+get_prop(doha_camera, vendor_doha_camera_switch_prop)
+set_prop(vendor_init, vendor_doha_camera_switch_prop)

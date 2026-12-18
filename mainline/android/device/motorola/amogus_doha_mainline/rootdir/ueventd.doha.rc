@@ -21,6 +21,10 @@
 
 # Video decode (#238): the V4L2 Codec2 service runs as user media and opens
 # the Venus nodes; AOSP's ueventd.rc has no /dev/video rule, so they are
-# root 0600. Camera nodes (CAMSS, #221) will share this rule until a
-# per-node split is needed.
-/dev/video*               0660   media      media
+# root 0600. Camera (#239): all other nodes are CAMSS's, for the camera
+# provider (user cameraserver). The last matching line counts.
+/dev/video*               0660   cameraserver  camera
+/dev/video0               0660   media      media
+/dev/video1               0660   media      media
+/dev/media*               0660   cameraserver  camera
+/dev/v4l-subdev*          0660   cameraserver  camera

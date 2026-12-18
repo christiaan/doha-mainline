@@ -1,0 +1,106 @@
+From 50e7a9d2b3e4c2421e397448a4fcd45930b163f0 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 20:13:16 +0000
+Subject: [PATCH] libcamera: add the Samsung S5K2X5
+
+The sensor helper, static properties and an uncalibrated tuning file for the
+simple pipeline's software ISP. Black level, gain (code / 32) and the delays
+(2 frames) were measured on the Moto G8 Plus. Without the helper the AGC
+can't turn a gain into a register value.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ipa/libipa/camera_sensor_helper.cpp       | 15 +++++++++++++++
+ src/ipa/softisp/data/meson.build              |  1 +
+ src/ipa/softisp/data/s5k2x5.yaml              | 13 +++++++++++++
+ .../sensor/camera_sensor_properties.cpp       | 19 +++++++++++++++++++
+ 4 files changed, 48 insertions(+)
+ create mode 100644 src/ipa/softisp/data/s5k2x5.yaml
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index c5c8a447..89ef4d86 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -958,6 +958,21 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv13858, "ov13858")
+ 
++class CameraSensorHelperS5k2x5 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5k2x5()
++	{
++		/* Measured: 64 at 10bits. */
++		blackLevel_ = 4096;
++		/* Measured: the gain code is in steps of 1/32. */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++		/* What the kernel driver leaves between exposure and frame length. */
++		exposureMargin_ = 8;
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperS5k2x5, "s5k2x5")
++
+ class CameraSensorHelperVd55g1 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/ipa/softisp/data/meson.build b/src/ipa/softisp/data/meson.build
+index fd9aa0fa..b1e92698 100644
+--- a/src/ipa/softisp/data/meson.build
++++ b/src/ipa/softisp/data/meson.build
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ conf_files = files([
++    's5k2x5.yaml',
+     'uncalibrated.yaml',
+ ])
+ 
+diff --git a/src/ipa/softisp/data/s5k2x5.yaml b/src/ipa/softisp/data/s5k2x5.yaml
+new file mode 100644
+index 00000000..e5d6d0a0
+--- /dev/null
++++ b/src/ipa/softisp/data/s5k2x5.yaml
+@@ -0,0 +1,13 @@
++# SPDX-License-Identifier: CC0-1.0
++# Samsung S5K2X5. Not calibrated: no colour matrix and no lens shading table.
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++      # 64 at 10 bits, as a 16-bit value
++      blackLevel: 4096
++  - Awb:
++  - Adjust:
++  - Agc:
++...
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index c0e82f82..3759d65c 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -621,6 +621,25 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 			},
+ 			.sensorDelays = { },
+ 		} },
++		{ "s5k2x5", {
++			.unitCellSize = { 900, 900 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++				{ controls::draft::TestPatternModeColorBarsFadeToGray, 3 },
++				{ controls::draft::TestPatternModePn9, 4 },
++				/*
++				 * No corresponding test pattern mode for:
++				 * 1: "Solid color", the driver sets no colour
++				 */
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "vd55g1", {
+ 			.unitCellSize = { 2160, 2160 },
+ 			.testPatternModes = {

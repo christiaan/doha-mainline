@@ -1,0 +1,25 @@
+From 644d445e79fabd720bd4a9f647c81478f9a64de0 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 21:37:05 +0000
+Subject: [PATCH] Report a restart of the camera provider
+
+doha-camera watches the provider for its first minute, and a provider that
+crashes after a few seconds is restarted at once: init's state of the
+service then hardly shows it.
+---
+ .../android.hardware.camera.provider-V1-libcamera-service.rc    | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/android/hal/provider/android.hardware.camera.provider-V1-libcamera-service.rc b/src/android/hal/provider/android.hardware.camera.provider-V1-libcamera-service.rc
+index c37e88ce..66d18a45 100644
+--- a/src/android/hal/provider/android.hardware.camera.provider-V1-libcamera-service.rc
++++ b/src/android/hal/provider/android.hardware.camera.provider-V1-libcamera-service.rc
+@@ -11,3 +11,5 @@ service vendor.camera.provider-libcamera /vendor/bin/hw/android.hardware.camera.
+     task_profiles CameraServiceCapacity
+     setenv LIBCAMERA_LOG_LEVELS *:INFO
+     setenv LIBCAMERA_LOG_FILE syslog
++    # doha-camera turns the camera off if this happens in the first minute
++    onrestart setprop vendor.doha.camera.hal_restarted 1
+-- 
+2.53.0
+

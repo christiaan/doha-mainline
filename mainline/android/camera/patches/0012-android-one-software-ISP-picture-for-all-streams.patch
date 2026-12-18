@@ -1,0 +1,794 @@
+From ed49fed44738598ffc61c3b31f685681d0d7aad0 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 20:20:48 +0000
+Subject: [PATCH] android: one software ISP picture for all streams
+
+The software ISP makes one processed picture per frame, on the CPU. Make
+every YUV and JPEG stream of a configuration from it, instead of only the
+smaller streams that happen to fit:
+
+- Take the full size picture unless one large stream can have a 1:1 crop,
+  and let the ISP bin it when a request has no photo in it, so that a
+  preview shows the whole view at 30 fps.
+- Crop instead of squashing when the aspect ratio differs, and scale up
+  as well as down. JPEG streams can have another size than the source.
+- Keep the HAL's own buffers until the whole request is done: two streams
+  could share one that was already back in the pool.
+- Allocate those buffers from the cached system heap. minigbm's are
+  write-combined, far too slow to read a frame from.
+- Sync the caches of the Android buffers the CPU wrote.
+- Pass Android's frame rate range to the AGC.
+- Report the real focal length and aperture, and the data space the ISP
+  writes (BT.601 full range).
+---
+ src/android/camera_capabilities.cpp           |  30 +++-
+ src/android/camera_capabilities.h             |  13 ++
+ src/android/camera_device.cpp                 | 163 +++++++++++-------
+ src/android/camera_device.h                   |   3 +
+ src/android/hal/device/convert.cpp            |   2 +
+ src/android/jpeg/post_processor_jpeg.cpp      |  63 +++++--
+ src/android/jpeg/post_processor_jpeg.h        |  11 +-
+ src/android/mm/generic_camera_buffer.cpp      |  17 ++
+ .../mm/generic_frame_buffer_allocator.cpp     |  11 +-
+ src/android/nv12_view.h                       |  65 +++++++
+ src/android/yuv/post_processor_yuv.cpp        |  29 +---
+ 11 files changed, 293 insertions(+), 114 deletions(-)
+ create mode 100644 src/android/nv12_view.h
+
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index c4aa99a3..59eb2626 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -51,6 +51,11 @@ const std::vector<Size> camera3Resolutions = {
+ 	{ 1920, 1080 }
+ };
+ 
++/* By sensor: the module isn't in any libcamera property */
++const std::map<std::string, CameraCapabilities::Lens> lenses = {
++	{ "s5k2x5", { 3.81f, 2.0f } },
++};
++
+ /*
+  * \struct Camera3Format
+  * \brief Data associated with an Android format identifier
+@@ -412,6 +417,12 @@ int CameraCapabilities::initialize(std::shared_ptr<Camera> camera,
+ 	rawStreamAvailable_ = false;
+ 	maxFrameDuration_ = 0;
+ 
++	const std::string model{
++		camera_->properties().get(properties::Model).value_or(std::string_view())
++	};
++	const auto lens = lenses.find(model);
++	lens_ = lens != lenses.end() ? lens->second : Lens{ 1.0f, 2.0f };
++
+ 	/* Acquire the camera and initialize available stream configurations. */
+ 	int ret = camera_->acquire();
+ 	if (ret) {
+@@ -528,11 +539,14 @@ int CameraCapabilities::initializeStreamConfigurations()
+ 	 * The Camera3 specification suggests adding 1/2 and 1/4 of the maximum
+ 	 * resolution.
+ 	 */
+-	for (unsigned int divider = 2;; divider <<= 1) {
+-		Size derivedSize{
+-			maxRes.width / divider,
+-			maxRes.height / divider,
+-		};
++	maxSize_ = maxRes;
++	/*
++	 * The software ISP bins the sensor's whole frame. The largest size lacks
++	 * the border of the interpolation, which is below 16 pixels.
++	 */
++	halfSize_ = maxRes.alignedUpTo(16, 2) / 2;
++	for (unsigned int divider = 1;; divider <<= 1) {
++		const Size derivedSize = halfSize_ / divider;
+ 
+ 		if (derivedSize.width < 320 ||
+ 		    derivedSize.height < 240)
+@@ -1257,7 +1271,7 @@ int CameraCapabilities::initializeStaticMetadata()
+ 
+ 	/* Lens static metadata. */
+ 	std::vector<float> lensApertures = {
+-		2.53 / 100,
++		lens_.aperture,
+ 	};
+ 	staticMetadata_->addEntry(ANDROID_LENS_INFO_AVAILABLE_APERTURES,
+ 				  lensApertures);
+@@ -1278,7 +1292,7 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	staticMetadata_->addEntry(ANDROID_LENS_FACING, lensFacing);
+ 
+ 	std::vector<float> lensFocalLengths = {
+-		1,
++		lens_.focalLength,
+ 	};
+ 	staticMetadata_->addEntry(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS,
+ 				  lensFocalLengths);
+@@ -1403,6 +1417,8 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	 * smaller than 10^9 / minFps.
+ 	 */
+ 	int32_t minFps = std::ceil(1e9 / maxFrameDuration_);
++	/* Apps use this range for the preview: don't let it get any slower */
++	minFps = std::max(minFps, std::min(15, maxYUVFps));
+ 	int32_t availableAeFpsTarget[] = {
+ 		minFps, maxYUVFps, maxYUVFps, maxYUVFps,
+ 	};
+diff --git a/src/android/camera_capabilities.h b/src/android/camera_capabilities.h
+index 85789906..45c36fc9 100644
+--- a/src/android/camera_capabilities.h
++++ b/src/android/camera_capabilities.h
+@@ -33,6 +33,15 @@ public:
+ 	CameraMetadata *staticMetadata() const { return staticMetadata_.get(); }
+ 	libcamera::PixelFormat toPixelFormat(int format) const;
+ 	libcamera::Orientation imageOrientation() const { return imageOrientation_; }
++	/* What libcamera doesn't know about the lens */
++	struct Lens {
++		float focalLength; /* mm */
++		float aperture; /* f-number */
++	};
++	const Lens &lens() const { return lens_; }
++	/* The largest processed size, and that of a binned picture */
++	const libcamera::Size &maxSize() const { return maxSize_; }
++	const libcamera::Size &halfSize() const { return halfSize_; }
+ 	unsigned int maxJpegBufferSize() const { return maxJpegBufferSize_; }
+ 
+ 	std::unique_ptr<CameraMetadata> requestTemplateManual() const;
+@@ -71,6 +80,10 @@ private:
+ 
+ 	std::shared_ptr<libcamera::Camera> camera_;
+ 
++	Lens lens_;
++	libcamera::Size maxSize_;
++	libcamera::Size halfSize_;
++
+ 	int facing_;
+ 	int orientation_;
+ 	libcamera::Orientation imageOrientation_ = libcamera::Orientation::Rotate0;
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 7532609c..5c3a9a5c 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -29,6 +29,7 @@
+ #include <libcamera/property_ids.h>
+ 
+ #include "libcamera/internal/formats.h"
++#include "libcamera/internal/framebuffer.h"
+ 
+ #include "system/graphics.h"
+ 
+@@ -759,61 +760,66 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 	}
+ 
+ 	/*
+-	 * Pipelines backed by the software ISP produce a single processed
+-	 * stream. Produce every smaller NV12 stream from the largest one by
+-	 * scaling in software instead of asking the pipeline for several.
++	 * The software ISP makes one processed picture, on the CPU. So all NV12
++	 * and JPEG streams come from one source:
++	 *
++	 * - A single stream above half the sensor size gets the ISP's output
++	 *   directly: a 1:1 crop from the middle of the view, if it is smaller
++	 *   than the sensor.
++	 * - A few such streams share that crop, in a buffer of the HAL.
++	 * - In all other cases the source is the full size picture, in a buffer
++	 *   of the HAL. The ISP bins it to half the size when a request has no
++	 *   stream that needs more (processCaptureRequest()).
+ 	 */
+-	if (streamConfigs.size() > 1) {
+-		auto largest = std::max_element(
+-			streamConfigs.begin(), streamConfigs.end(),
+-			[](const Camera3StreamConfig &a, const Camera3StreamConfig &b) {
+-				if (a.config.pixelFormat != formats::NV12)
+-					return b.config.pixelFormat == formats::NV12;
+-				if (b.config.pixelFormat != formats::NV12)
+-					return false;
+-				return a.config.size.width * a.config.size.height <
+-				       b.config.size.width * b.config.size.height;
+-			});
++	fullSource_ = false;
++	std::vector<Camera3StreamConfig> merged;
++	Camera3StreamConfig source;
++	Size largest, largestJpeg;
++	unsigned int processed = 0;
++	for (Camera3StreamConfig &streamConfig : streamConfigs) {
++		if (streamConfig.config.pixelFormat != formats::NV12) {
++			merged.push_back(std::move(streamConfig));
++			continue;
++		}
+ 
+-		if (largest->config.pixelFormat == formats::NV12) {
+-			const size_t sourceIndex = largest - streamConfigs.begin();
+-			std::vector<Camera3StreamConfig> kept;
+-
+-			for (size_t i = 0; i < streamConfigs.size(); i++) {
+-				if (i == sourceIndex)
+-					continue;
+-
+-				Camera3StreamConfig &other = streamConfigs[i];
+-				Camera3StreamConfig &source = streamConfigs[sourceIndex];
+-				const bool mappable =
+-					other.config.pixelFormat == formats::NV12 &&
+-					other.config.size.width <= source.config.size.width &&
+-					other.config.size.height <= source.config.size.height &&
+-					std::all_of(other.streams.begin(), other.streams.end(),
+-						    [](const Camera3StreamConfig::Camera3Stream &st) {
+-							    return st.type != CameraStream::Type::Internal;
+-						    });
+-				if (!mappable) {
+-					kept.push_back(std::move(other));
+-					continue;
+-				}
+-
+-				LOG(HAL, Info)
+-					<< "Producing " << other.config.size
+-					<< " by scaling " << source.config.size;
+-
+-				if (!source.streams.empty())
+-					source.streams[0].stream->usage |= GRALLOC_USAGE_SW_READ_OFTEN;
+-				for (auto &st : other.streams) {
+-					st.stream->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
+-					source.streams.push_back({ st.stream, CameraStream::Type::Mapped });
+-				}
+-			}
++		for (const auto &stream : streamConfig.streams) {
++			Size size(stream.stream->width, stream.stream->height);
++			(stream.stream == jpegStream ? largestJpeg : largest).expandTo(size);
++			source.streams.push_back(stream);
++			processed++;
++		}
++	}
+ 
+-			kept.insert(kept.begin(), std::move(streamConfigs[sourceIndex]));
+-			streamConfigs = std::move(kept);
++	if (processed) {
++		const Size full = capabilities_.maxSize();
++		const Size half = capabilities_.halfSize();
++
++		source.config.pixelFormat = formats::NV12;
++		source.config.size = largest;
++		if (largest.width <= half.width && largest.height <= half.height)
++			source.config.size = full;
++		if (largestJpeg.width > half.width || largestJpeg.height > half.height)
++			source.config.size = full;
++		fullSource_ = source.config.size == full;
++
++		const bool direct = processed == 1 && !jpegStream &&
++				    largest == source.config.size;
++		for (auto &stream : source.streams) {
++			stream.type = direct ? CameraStream::Type::Direct
++					     : CameraStream::Type::Mapped;
++			stream.stream->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
++			/* The software ISP writes BT.601 full range */
++			if (stream.stream->format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED)
++				stream.stream->data_space = HAL_DATASPACE_V0_JFIF;
+ 		}
++		if (!direct)
++			source.streams[0].type = CameraStream::Type::Internal;
++
++		LOG(HAL, Info) << processed << " streams from "
++			       << source.config.size << (direct ? ", direct" : "");
++		merged.push_back(std::move(source));
+ 	}
++	streamConfigs = std::move(merged);
+ 
+ 	/*
+ 	 * Request the colour space pipelines report for YUV output, so that
+@@ -958,6 +964,17 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 		}
+ 	}
+ 
++	if (settings.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) &&
++	    entry.data.i32[0] > 0 && entry.data.i32[1] > 0 &&
++	    camera_->controls().find(controls::FrameDurationLimits.id()) !=
++		    camera_->controls().end()) {
++		const std::array<int64_t, 2> limits{
++			1000000 / entry.data.i32[1],
++			1000000 / entry.data.i32[0],
++		};
++		controls.set(controls::FrameDurationLimits, limits);
++	}
++
+ 	if (settings.getEntry(ANDROID_STATISTICS_FACE_DETECT_MODE, &entry)) {
+ 		/* Only set the control if the camera supports it */
+ 		auto iter = camera_->controls().find(controls::draft::FaceDetectMode.id());
+@@ -1118,6 +1135,22 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 	 * Since requestedStreams is an std:set<>, no duplications can happen.
+ 	 */
+ 	std::set<CameraStream *> requestedStreams;
++
++	/*
++	 * Full size takes too long for 30 frames per second. Only a photo needs
++	 * it; for anything up to 1080p the binned picture of the same view does.
++	 */
++	const Size half = capabilities_.halfSize();
++	const bool binned = fullSource_ &&
++		std::all_of(descriptor->buffers_.begin(), descriptor->buffers_.end(),
++			    [&](const auto &buffer) {
++				    const camera3_stream_t *stream = buffer.stream->camera3Stream();
++				    const bool jpeg = stream->format == HAL_PIXEL_FORMAT_BLOB;
++				    const Size limit = jpeg ? half : Size(1920, 1440);
++				    return stream->width <= limit.width &&
++					   stream->height <= limit.height;
++			    });
++
+ 	for (const auto &[i, buffer] : utils::enumerate(descriptor->buffers_)) {
+ 		CameraStream *cameraStream = buffer.stream;
+ 		camera3_stream_t *camera3Stream = cameraStream->camera3Stream();
+@@ -1168,6 +1201,8 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 			 * once it has been processed.
+ 			 */
+ 			frameBuffer = cameraStream->getBuffer();
++			if (frameBuffer)
++				frameBuffer->_d()->setHalfSize(binned);
+ 			buffer.internalBuffer = frameBuffer;
+ 			LOG(HAL, Debug) << ss.str() << " (internal)";
+ 
+@@ -1228,6 +1263,7 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 			LOG(HAL, Error) << "Failed to allocate a buffer for the mapped stream";
+ 			return -ENOMEM;
+ 		}
++		frameBuffer->_d()->setHalfSize(binned);
+ 		buffer.internalBuffer = frameBuffer;
+ 
+ 		descriptor->request_->addBuffer(sourceStream->stream(),
+@@ -1405,13 +1441,6 @@ void CameraDevice::requestComplete(Request *request)
+ 		if (ret) {
+ 			setBufferStatus(*buffer, Camera3RequestDescriptor::Status::Error);
+ 			descriptor->pendingStreamsToProcess_.erase(stream);
+-
+-			/*
+-			 * If the framebuffer is internal to CameraStream return
+-			 * it back now that we're done processing it.
+-			 */
+-			if (buffer->internalBuffer)
+-				stream->putBuffer(buffer->internalBuffer);
+ 		}
+ 	}
+ 
+@@ -1434,6 +1463,16 @@ void CameraDevice::requestComplete(Request *request)
+  */
+ void CameraDevice::completeDescriptor(Camera3RequestDescriptor *descriptor)
+ {
++	/*
++	 * Return the internal buffers only now: several streams of a request can
++	 * be made from the same one.
++	 */
++	for (auto &buffer : descriptor->buffers_) {
++		if (buffer.internalBuffer)
++			buffer.stream->putBuffer(buffer.internalBuffer);
++		buffer.internalBuffer = nullptr;
++	}
++
+ 	MutexLocker lock(descriptorsMutex_);
+ 	descriptor->complete_ = true;
+ 
+@@ -1530,12 +1569,8 @@ void CameraDevice::streamProcessingComplete(Camera3RequestDescriptor::StreamBuff
+ {
+ 	setBufferStatus(*streamBuffer, status);
+ 
+-	/*
+-	 * If the framebuffer is internal to CameraStream return it back now
+-	 * that we're done processing it.
+-	 */
+-	if (streamBuffer->internalBuffer)
+-		streamBuffer->stream->putBuffer(streamBuffer->internalBuffer);
++	/* Unmap it, which also writes it back to memory */
++	streamBuffer->dstBuffer.reset();
+ 
+ 	Camera3RequestDescriptor *request = streamBuffer->request;
+ 
+@@ -1695,7 +1730,7 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
+ 	if (settings.getEntry(ANDROID_LENS_APERTURE, &entry))
+ 		resultMetadata->addEntry(ANDROID_LENS_APERTURE, entry.data.f, 1);
+ 
+-	float focal_length = 1.0;
++	float focal_length = focalLength();
+ 	resultMetadata->addEntry(ANDROID_LENS_FOCAL_LENGTH, focal_length);
+ 
+ 	value = ANDROID_LENS_STATE_STATIONARY;
+diff --git a/src/android/camera_device.h b/src/android/camera_device.h
+index 57bbcc45..52fd34bc 100644
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -58,6 +58,7 @@ public:
+ 	int facing() const { return facing_; }
+ 	int orientation() const { return orientation_; }
+ 	unsigned int maxJpegBufferSize() const;
++	float focalLength() const { return capabilities_.lens().focalLength; }
+ 
+ 	void setCallbacks(const camera3_callback_ops_t *callbacks);
+ 	const camera_metadata_t *getStaticMetadata();
+@@ -118,6 +119,8 @@ private:
+ 	const camera3_callback_ops_t *callbacks_;
+ 
+ 	std::vector<CameraStream> streams_;
++	/* The streams are made from the full size picture, see configureStreams() */
++	bool fullSource_ = false;
+ 
+ 	libcamera::Mutex descriptorsMutex_ LIBCAMERA_TSA_ACQUIRED_AFTER(stateMutex_);
+ 	std::queue<std::unique_ptr<Camera3RequestDescriptor>> descriptors_
+diff --git a/src/android/hal/device/convert.cpp b/src/android/hal/device/convert.cpp
+index d6cb1b20..2f7c39ee 100644
+--- a/src/android/hal/device/convert.cpp
++++ b/src/android/hal/device/convert.cpp
+@@ -107,6 +107,8 @@ void convertFromAidl(const Stream &src, Camera3Stream* dst) {
+ void convertToAidl(const Camera3Stream* src, HalStream* dst) {
+     dst->id = src->mId;
+     dst->overrideFormat = (PixelFormat) src->format;
++    dst->overrideDataSpace =
++            static_cast<aidl::android::hardware::graphics::common::Dataspace>(src->data_space);
+     dst->maxBuffers = src->max_buffers;
+     if (src->stream_type == CAMERA3_STREAM_OUTPUT) {
+         dst->consumerUsage = (BufferUsage)0;
+diff --git a/src/android/jpeg/post_processor_jpeg.cpp b/src/android/jpeg/post_processor_jpeg.cpp
+index 6298492e..2f2038cf 100644
+--- a/src/android/jpeg/post_processor_jpeg.cpp
++++ b/src/android/jpeg/post_processor_jpeg.cpp
+@@ -36,8 +36,8 @@ PostProcessorJpeg::PostProcessorJpeg(CameraDevice *const device)
+ int PostProcessorJpeg::configure(const StreamConfiguration &inCfg,
+ 				 const StreamConfiguration &outCfg)
+ {
+-	if (inCfg.size != outCfg.size) {
+-		LOG(JPEG, Error) << "Mismatch of input and output stream sizes";
++	if (inCfg.pixelFormat != formats::NV12) {
++		LOG(JPEG, Error) << "Unsupported source format " << inCfg.pixelFormat;
+ 		return -EINVAL;
+ 	}
+ 
+@@ -47,32 +47,36 @@ int PostProcessorJpeg::configure(const StreamConfiguration &inCfg,
+ 	}
+ 
+ 	streamSize_ = outCfg.size;
+-
+-	thumbnailer_.configure(inCfg.size, inCfg.pixelFormat);
+-	thumbnailer_.setSourceStride(inCfg.stride);
+-
+-#if defined(OS_CHROMEOS)
+-	encoder_ = std::make_unique<EncoderJea>();
+-#else /* !defined(OS_CHROMEOS) */
++	sourceSize_ = inCfg.size;
++	sourceStride_ = inCfg.stride;
+ 	encoder_ = std::make_unique<EncoderLibJpeg>();
+-#endif
+ 
+-	return encoder_->configure(inCfg);
++	StreamConfiguration cfg = inCfg;
++	if (inCfg.size != outCfg.size) {
++		scaled_.resize(streamSize_.width * streamSize_.height * 3 / 2);
++		cfg.size = streamSize_;
++		cfg.stride = streamSize_.width;
++	}
++
++	return encoder_->configure(cfg);
+ }
+ 
+-void PostProcessorJpeg::generateThumbnail(const FrameBuffer &source,
++void PostProcessorJpeg::generateThumbnail(const Nv12View &source,
+ 					  const Size &targetSize,
+ 					  unsigned int quality,
+ 					  std::vector<unsigned char> *thumbnail)
+ {
+ 	/* Stores the raw scaled-down thumbnail bytes. */
+-	std::vector<unsigned char> rawThumbnail;
++	const unsigned int luma = targetSize.width * targetSize.height;
++	std::vector<unsigned char> rawThumbnail(luma * 3 / 2);
+ 
+-	thumbnailer_.createThumbnail(source, targetSize, &rawThumbnail);
++	if (source.scaleTo(rawThumbnail.data(), targetSize.width,
++			   rawThumbnail.data() + luma, targetSize.width, targetSize))
++		return;
+ 
+ 	StreamConfiguration thCfg;
+ 	thCfg.size = targetSize;
+-	thCfg.pixelFormat = thumbnailer_.pixelFormat();
++	thCfg.pixelFormat = formats::NV12;
+ 	int ret = thumbnailEncoder_.configure(thCfg);
+ 
+ 	if (!rawThumbnail.empty() && !ret) {
+@@ -116,6 +120,25 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 
+ 	ASSERT(destination->numPlanes() == 1);
+ 
++	const MappedFrameBuffer sourceMap(&source, MappedFrameBuffer::MapFlag::Read);
++	if (!sourceMap.isValid() || sourceMap.planes().size() != 2) {
++		LOG(JPEG, Error) << "Failed to map the camera frame buffer";
++		processComplete.emit(streamBuffer, PostProcessor::Status::Error);
++		return;
++	}
++
++	const size_t luma = streamSize_.width * streamSize_.height;
++	Nv12View view = Nv12View::fromSource(source, sourceMap, sourceSize_, sourceStride_);
++	if (!scaled_.empty()) {
++		if (view.scaleTo(scaled_.data(), streamSize_.width, scaled_.data() + luma,
++				 streamSize_.width, streamSize_)) {
++			LOG(JPEG, Error) << "Failed to scale the picture";
++			processComplete.emit(streamBuffer, PostProcessor::Status::Error);
++			return;
++		}
++		view = { scaled_.data(), scaled_.data() + luma, streamSize_.width, streamSize_ };
++	}
++
+ 	const CameraMetadata &requestMetadata = streamBuffer->request->settings_;
+ 	CameraMetadata *resultMetadata = streamBuffer->request->resultMetadata_.get();
+ 	camera_metadata_ro_entry_t entry;
+@@ -152,7 +175,7 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 	exif.setFlash(Exif::Flash::FlashNotPresent);
+ 	exif.setWhiteBalance(Exif::WhiteBalance::Auto);
+ 
+-	exif.setFocalLength(1.0);
++	exif.setFocalLength(cameraDevice_->focalLength());
+ 
+ 	ret = requestMetadata.getEntry(ANDROID_JPEG_GPS_TIMESTAMP, &entry);
+ 	if (ret) {
+@@ -173,7 +196,7 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 
+ 		if (thumbnailSize != Size(0, 0)) {
+ 			std::vector<unsigned char> thumbnail;
+-			generateThumbnail(source, thumbnailSize, quality, &thumbnail);
++			generateThumbnail(view, thumbnailSize, quality, &thumbnail);
+ 			if (!thumbnail.empty())
+ 				exif.setThumbnail(std::move(thumbnail), Exif::Compression::JPEG);
+ 		}
+@@ -203,7 +226,11 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 	const uint8_t quality = ret ? *entry.data.u8 : 95;
+ 	resultMetadata->addEntry(ANDROID_JPEG_QUALITY, quality);
+ 
+-	int jpeg_size = encoder_->encode(streamBuffer, exif.data(), quality);
++	const std::vector<std::span<uint8_t>> planes{
++		{ const_cast<uint8_t *>(view.y), view.stride * view.size.height },
++		{ const_cast<uint8_t *>(view.uv), view.stride * view.size.height / 2 },
++	};
++	int jpeg_size = encoder_->encode(planes, destination->plane(0), exif.data(), quality);
+ 	if (jpeg_size < 0) {
+ 		LOG(JPEG, Error) << "Failed to encode stream image";
+ 		processComplete.emit(streamBuffer, PostProcessor::Status::Error);
+diff --git a/src/android/jpeg/post_processor_jpeg.h b/src/android/jpeg/post_processor_jpeg.h
+index 6fe21457..5997e70b 100644
+--- a/src/android/jpeg/post_processor_jpeg.h
++++ b/src/android/jpeg/post_processor_jpeg.h
+@@ -9,7 +9,7 @@
+ 
+ #include "../post_processor.h"
+ #include "encoder_libjpeg.h"
+-#include "thumbnailer.h"
++#include "../nv12_view.h"
+ 
+ #include <libcamera/geometry.h>
+ 
+@@ -25,14 +25,17 @@ public:
+ 	void process(Camera3RequestDescriptor::StreamBuffer *streamBuffer) override;
+ 
+ private:
+-	void generateThumbnail(const libcamera::FrameBuffer &source,
++	void generateThumbnail(const Nv12View &source,
+ 			       const libcamera::Size &targetSize,
+ 			       unsigned int quality,
+ 			       std::vector<unsigned char> *thumbnail);
+ 
+ 	CameraDevice *const cameraDevice_;
+-	std::unique_ptr<Encoder> encoder_;
++	std::unique_ptr<EncoderLibJpeg> encoder_;
++	libcamera::Size sourceSize_;
++	unsigned int sourceStride_;
+ 	libcamera::Size streamSize_;
+ 	EncoderLibJpeg thumbnailEncoder_;
+-	Thumbnailer thumbnailer_;
++	/* The picture at the size of the photo, if the source has another */
++	std::vector<uint8_t> scaled_;
+ };
+diff --git a/src/android/mm/generic_camera_buffer.cpp b/src/android/mm/generic_camera_buffer.cpp
+index c1555601..f10ce077 100644
+--- a/src/android/mm/generic_camera_buffer.cpp
++++ b/src/android/mm/generic_camera_buffer.cpp
+@@ -7,7 +7,10 @@
+ 
+ #include "../camera_buffer.h"
+ 
++#include <sys/ioctl.h>
+ #include <sys/mman.h>
++
++#include <linux/dma-buf.h>
+ #include <unistd.h>
+ 
+ #include <libcamera/base/log.h>
+@@ -47,6 +50,7 @@ private:
+ 	};
+ 
+ 	void map();
++	void sync(uint64_t phase);
+ 
+ 	int fd_;
+ 	int flags_;
+@@ -135,6 +139,18 @@ CameraBuffer::Private::Private([[maybe_unused]] CameraBuffer *cameraBuffer,
+ 
+ CameraBuffer::Private::~Private()
+ {
++	if (mapped_)
++		sync(DMA_BUF_SYNC_END);
++}
++
++/* The buffer may go to a device next: write the CPU caches back to memory */
++void CameraBuffer::Private::sync(uint64_t phase)
++{
++	struct dma_buf_sync arg = {
++		.flags = phase |
++			 (flags_ & PROT_WRITE ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ),
++	};
++	ioctl(fd_, DMA_BUF_IOCTL_SYNC, &arg);
+ }
+ 
+ unsigned int CameraBuffer::Private::numPlanes() const
+@@ -203,6 +219,7 @@ void CameraBuffer::Private::map()
+ 	}
+ 
+ 	mapped_ = true;
++	sync(DMA_BUF_SYNC_START);
+ }
+ 
+ PUBLIC_CAMERA_BUFFER_IMPLEMENTATION
+diff --git a/src/android/mm/generic_frame_buffer_allocator.cpp b/src/android/mm/generic_frame_buffer_allocator.cpp
+index f3a13068..6d940894 100644
+--- a/src/android/mm/generic_frame_buffer_allocator.cpp
++++ b/src/android/mm/generic_frame_buffer_allocator.cpp
+@@ -90,6 +90,7 @@ public:
+ private:
+ 	const CameraDevice *const cameraDevice_;
+ 	android::GraphicBufferAllocator &allocDevice_;
++	const bool useHeap_ = access("/dev/dma_heap/system", R_OK) == 0;
+ };
+ 
+ /*
+@@ -105,7 +106,8 @@ PlatformFrameBufferAllocator::Private::allocateDmaHeap(int halPixelFormat,
+ 	const libcamera::PixelFormat pixelFormat =
+ 		cameraDevice_->capabilities()->toPixelFormat(halPixelFormat);
+ 	const auto &info = PixelFormatInfo::info(pixelFormat);
+-	const unsigned int stride = info.stride(size.width, 0, 8);
++	/* The rows of the software ISP, see DebayerCpu::strideAndFrameSize() */
++	const unsigned int stride = info.stride(size.width, 0, 128);
+ 
+ 	std::vector<FrameBuffer::Plane> planes(info.numPlanes());
+ 	size_t total = 0;
+@@ -146,6 +148,13 @@ PlatformFrameBufferAllocator::Private::allocate(int halPixelFormat,
+ 						const libcamera::Size &size,
+ 						uint32_t usage)
+ {
++	/*
++	 * Only the CPU uses these buffers, so they must be cached. minigbm's
++	 * are write-combined: reading a frame from one takes far too long.
++	 */
++	if (useHeap_)
++		return allocateDmaHeap(halPixelFormat, size);
++
+ 	uint32_t stride = 0;
+ 	buffer_handle_t handle = nullptr;
+ 
+diff --git a/src/android/nv12_view.h b/src/android/nv12_view.h
+new file mode 100644
+index 00000000..af848ab8
+--- /dev/null
++++ b/src/android/nv12_view.h
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * An NV12 picture in memory, and scaling it (doha_android#239)
++ */
++
++#pragma once
++
++#include <stdint.h>
++
++#include <libcamera/framebuffer.h>
++#include <libcamera/geometry.h>
++
++#include "libcamera/internal/framebuffer.h"
++#include "libcamera/internal/mapped_framebuffer.h"
++
++#include <libyuv/scale_uv.h>
++#include <libyuv/scale.h>
++
++struct Nv12View {
++	const uint8_t *y;
++	const uint8_t *uv;
++	unsigned int stride;
++	libcamera::Size size;
++
++	/*
++	 * What the camera left in a buffer: the size of the stream, or a binned
++	 * picture (see FrameBuffer::Private::setHalfSize()) with rows of its own.
++	 */
++	static Nv12View fromSource(const libcamera::FrameBuffer &buffer,
++				   const libcamera::MappedFrameBuffer &map,
++				   const libcamera::Size &streamSize,
++				   unsigned int streamStride)
++	{
++		const libcamera::Size &content = buffer._d()->contentSize();
++		const bool same = content.isNull() || content == streamSize;
++
++		return { map.planes()[0].data(), map.planes()[1].data(),
++			 same ? streamStride : (content.width + 127) & ~127,
++			 same ? streamSize : content };
++	}
++
++	/* The middle of the picture, with the aspect ratio of \a target */
++	Nv12View croppedTo(const libcamera::Size &target) const
++	{
++		const libcamera::Size crop =
++			size.boundedToAspectRatio(target).alignedDownTo(2, 2);
++		const unsigned int left = ((size.width - crop.width) / 2) & ~1;
++		const unsigned int top = ((size.height - crop.height) / 2) & ~1;
++
++		return { y + top * stride + left, uv + top / 2 * stride + left,
++			 stride, crop };
++	}
++
++	int scaleTo(uint8_t *dstY, unsigned int dstStrideY, uint8_t *dstUv,
++		    unsigned int dstStrideUv, const libcamera::Size &target) const
++	{
++		const Nv12View from = croppedTo(target);
++
++		return libyuv::NV12Scale(from.y, from.stride, from.uv, from.stride,
++					 from.size.width, from.size.height,
++					 dstY, dstStrideY, dstUv, dstStrideUv,
++					 target.width, target.height,
++					 libyuv::kFilterBilinear);
++	}
++};
+diff --git a/src/android/yuv/post_processor_yuv.cpp b/src/android/yuv/post_processor_yuv.cpp
+index f4efeb2d..12a1f144 100644
+--- a/src/android/yuv/post_processor_yuv.cpp
++++ b/src/android/yuv/post_processor_yuv.cpp
+@@ -7,7 +7,6 @@
+ 
+ #include "post_processor_yuv.h"
+ 
+-#include <libyuv/scale.h>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -18,6 +17,8 @@
+ #include "libcamera/internal/formats.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
+ 
++#include "../nv12_view.h"
++
+ using namespace libcamera;
+ 
+ LOG_DEFINE_CATEGORY(YUV)
+@@ -32,13 +33,6 @@ int PostProcessorYuv::configure(const StreamConfiguration &inCfg,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (inCfg.size < outCfg.size) {
+-		LOG(YUV, Error) << "Up-scaling is not supported"
+-				<< " (from " << inCfg.size
+-				<< " to " << outCfg.size << ")";
+-		return -EINVAL;
+-	}
+-
+ 	if (inCfg.pixelFormat != formats::NV12) {
+ 		LOG(YUV, Error) << "Unsupported format " << inCfg.pixelFormat
+ 				<< " (only NV12 is supported)";
+@@ -66,18 +60,13 @@ void PostProcessorYuv::process(Camera3RequestDescriptor::StreamBuffer *streamBuf
+ 		return;
+ 	}
+ 
+-	int ret = libyuv::NV12Scale(sourceMapped.planes()[0].data(),
+-				    sourceStride_[0],
+-				    sourceMapped.planes()[1].data(),
+-				    sourceStride_[1],
+-				    sourceSize_.width, sourceSize_.height,
+-				    destination->plane(0).data(),
+-				    destination->stride(0) ? destination->stride(0) : destinationStride_[0],
+-				    destination->plane(1).data(),
+-				    destination->stride(1) ? destination->stride(1) : destinationStride_[1],
+-				    destinationSize_.width,
+-				    destinationSize_.height,
+-				    libyuv::FilterMode::kFilterBilinear);
++	const Nv12View view = Nv12View::fromSource(source, sourceMapped, sourceSize_,
++						   sourceStride_[0]);
++	int ret = view.scaleTo(destination->plane(0).data(),
++			       destination->stride(0) ? destination->stride(0) : destinationStride_[0],
++			       destination->plane(1).data(),
++			       destination->stride(1) ? destination->stride(1) : destinationStride_[1],
++			       destinationSize_);
+ 	if (ret) {
+ 		LOG(YUV, Error) << "Failed NV12 scaling: " << ret;
+ 		processComplete.emit(streamBuffer, PostProcessor::Status::Error);

@@ -1,0 +1,286 @@
+From 155dc2ed8d568fa865b92aa90ea8d9b7521be589 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 21:30:39 +0000
+Subject: [PATCH] android: AIDL session: close each fence once
+
+A fence belongs to one side at a time, and the session and the HAL did not
+agree on which:
+
+- freeReleaseFences() closed the release fences of a result. The fds in an
+  AIDL NativeHandle close themselves, so each was closed twice, and the
+  second time it could be someone else's fd. There is nothing to free.
+- constructCaptureResult() passed on a copy of the HAL's release fence and
+  never closed the original. Pass on the fence itself, and close the fences
+  of a result that is refused.
+- When processCaptureRequest() fails, the acquire fences stay the caller's,
+  and the session closes them. But the HAL's request descriptor had closed
+  them already. Let the descriptor have copies.
+- makeFromAidl() allocates a handle for every buffer and fence of every
+  request, and none was freed.
+- A buffer that failed to import was remembered by the handle of the
+  request, which is gone after the call.
+- moveStreamBuffer() dropped all but the fence. Only used for batches of
+  requests, which no configuration of this camera has.
+---
+ src/android/camera_device.cpp                 | 25 +++++++
+ src/android/camera_request.cpp                | 10 ++-
+ .../hal/device/LibcameraDeviceSession.cpp     | 66 ++++++++++---------
+ .../hal/device/LibcameraDeviceSession.h       |  1 -
+ 4 files changed, 69 insertions(+), 33 deletions(-)
+
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 5c3a9a5c..4447e716 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -1100,6 +1100,21 @@ bool CameraDevice::isValidRequest(camera3_capture_request_t *camera3Request) con
+ 	return true;
+ }
+ 
++/*
++ * The acquire fences of a request become the HAL's when
++ * processCaptureRequest() succeeds. If it fails they stay the caller's, who
++ * closes them. So the descriptor works with copies, and the originals are
++ * closed here on success.
++ */
++static void closeAcquireFences(const camera3_capture_request_t *camera3Request)
++{
++	for (uint32_t i = 0; i < camera3Request->num_output_buffers; i++) {
++		const int fence = camera3Request->output_buffers[i].acquire_fence;
++		if (fence >= 0)
++			::close(fence);
++	}
++}
++
+ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Request)
+ {
+ 	if (!isValidRequest(camera3Request))
+@@ -1113,6 +1128,14 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 	auto descriptor = std::make_unique<Camera3RequestDescriptor>(camera_.get(),
+ 								     camera3Request);
+ 
++	for (uint32_t i = 0; i < camera3Request->num_output_buffers; i++) {
++		if (camera3Request->output_buffers[i].acquire_fence >= 0 &&
++		    !descriptor->buffers_[i].fence.isValid()) {
++			LOG(HAL, Error) << "Failed to copy an acquire fence";
++			return -EMFILE;
++		}
++	}
++
+ 	/*
+ 	 * \todo The Android request model is incremental, settings passed in
+ 	 * previous requests are to be effective until overridden explicitly in
+@@ -1295,6 +1318,7 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 		}
+ 		abortRequest(rawDescriptor);
+ 		completeDescriptor(rawDescriptor);
++		closeAcquireFences(camera3Request);
+ 
+ 		return 0;
+ 	}
+@@ -1319,6 +1343,7 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 	}
+ 
+ 	camera_->queueRequest(request);
++	closeAcquireFences(camera3Request);
+ 
+ 	return 0;
+ }
+diff --git a/src/android/camera_request.cpp b/src/android/camera_request.cpp
+index 49059bff..8746fbf2 100644
+--- a/src/android/camera_request.cpp
++++ b/src/android/camera_request.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "camera_request.h"
+ 
++#include <fcntl.h>
+ #include <span>
+ 
+ #include "camera_buffer.h"
+@@ -182,7 +183,14 @@ Camera3RequestDescriptor::StreamBuffer::StreamBuffer(
+ 	CameraStream *cameraStream, const camera3_stream_buffer_t &buffer,
+ 	Camera3RequestDescriptor *requestDescriptor)
+ 	: stream(cameraStream), camera3Buffer(buffer.buffer),
+-	  fence(buffer.acquire_fence), request(requestDescriptor)
++	  /*
++	   * A copy: the original stays the caller's until
++	   * CameraDevice::processCaptureRequest() has succeeded.
++	   */
++	  fence(buffer.acquire_fence < 0
++			? -1
++			: fcntl(buffer.acquire_fence, F_DUPFD_CLOEXEC, 0)),
++	  request(requestDescriptor)
+ {
+ }
+ 
+diff --git a/src/android/hal/device/LibcameraDeviceSession.cpp b/src/android/hal/device/LibcameraDeviceSession.cpp
+index aefdc6fd..b2711be7 100644
+--- a/src/android/hal/device/LibcameraDeviceSession.cpp
++++ b/src/android/hal/device/LibcameraDeviceSession.cpp
+@@ -17,6 +17,7 @@
+ #define LOG_TAG "LibcameraDeviceSession"
+ #include <android/log.h>
+ 
++#include <memory>
+ #include <set>
+ #include <cutils/properties.h>
+ #include <utils/Trace.h>
+@@ -305,8 +306,8 @@ Status LibcameraDeviceSession::importBuffer(int32_t streamId,
+     if (cbs.count(bufId) == 0) {
+         // Register a newly seen buffer
+         buffer_handle_t importedBuf = buf;
+-        sHandleImporter.importBuffer(importedBuf);
+-        if (importedBuf == nullptr) {
++        // On failure importedBuf is still the caller's handle, which must not be kept
++        if (!sHandleImporter.importBuffer(importedBuf) || importedBuf == nullptr) {
+             ALOGE("%s: output buffer for stream %d is invalid!", __FUNCTION__, streamId);
+             return Status::ILLEGAL_ARGUMENT;
+         } else {
+@@ -339,17 +340,30 @@ Status LibcameraDeviceSession::importRequestImpl(
+     allBufs.resize(numBufs);
+     allBufIds.resize(numBufs);
+     allBufPtrs.resize(numBufs);
+-    allFences.resize(numBufs);
++    allFences.resize(numBufs, -1);
+     std::vector<int32_t> streamIds(numBufs);
+ 
++    // makeFromAidl() allocates a handle around fds that stay the request's:
++    // free the handle, never close what is in it.
++    struct HandleDeleter {
++        void operator()(native_handle_t* handle) const { native_handle_delete(handle); }
++    };
++    using BorrowedHandle = std::unique_ptr<native_handle_t, HandleDeleter>;
++    std::vector<BorrowedHandle> borrowed;
++    borrowed.reserve(numBufs);
++    auto borrow = [&borrowed](const NativeHandle& handle) -> buffer_handle_t {
++        borrowed.emplace_back(makeFromAidl(handle));
++        return borrowed.back().get();
++    };
++
+     for (size_t i = 0; i < numOutputBufs; i++) {
+-        allBufs[i] = makeFromAidl(request.outputBuffers[i].buffer);
++        allBufs[i] = borrow(request.outputBuffers[i].buffer);
+         allBufIds[i] = request.outputBuffers[i].bufferId;
+         allBufPtrs[i] = &allBufs[i];
+         streamIds[i] = request.outputBuffers[i].streamId;
+     }
+     if (hasInputBuf) {
+-        allBufs[numOutputBufs] = makeFromAidl(request.inputBuffer.buffer);
++        allBufs[numOutputBufs] = borrow(request.inputBuffer.buffer);
+         allBufIds[numOutputBufs] = request.inputBuffer.bufferId;
+         allBufPtrs[numOutputBufs] = &allBufs[numOutputBufs];
+         streamIds[numOutputBufs] = request.inputBuffer.streamId;
+@@ -370,7 +384,8 @@ Status LibcameraDeviceSession::importRequestImpl(
+     // All buffers are imported. Now validate output buffer acquire fences
+     for (size_t i = 0; i < numOutputBufs; i++) {
+         if (!sHandleImporter.importFence(
+-                makeFromAidl(request.outputBuffers[i].acquireFence), allFences[i])) {
++                BorrowedHandle(makeFromAidl(request.outputBuffers[i].acquireFence)).get(),
++                allFences[i])) {
+             ALOGE("%s: output buffer %zu acquire fence is invalid", __FUNCTION__, i);
+             cleanupInflightFences(allFences, i);
+             return Status::INTERNAL_ERROR;
+@@ -380,7 +395,8 @@ Status LibcameraDeviceSession::importRequestImpl(
+     // Validate input buffer acquire fences
+     if (hasInputBuf) {
+         if (!sHandleImporter.importFence(
+-                makeFromAidl(request.inputBuffer.acquireFence), allFences[numOutputBufs])) {
++                BorrowedHandle(makeFromAidl(request.inputBuffer.acquireFence)).get(),
++                allFences[numOutputBufs])) {
+             ALOGE("%s: input buffer acquire fence is invalid", __FUNCTION__);
+             cleanupInflightFences(allFences, numOutputBufs);
+             return Status::INTERNAL_ERROR;
+@@ -500,27 +516,8 @@ void LibcameraDeviceSession::ResultBatcher::sendBatchShutterCbsLocked(
+     batch->mShutterMsgs.clear();
+ }
+ 
+-void LibcameraDeviceSession::ResultBatcher::freeReleaseFences(std::vector<CaptureResult>& results) {
+-    for (auto& result : results) {
+-        native_handle_t* handle = makeFromAidl(result.inputBuffer.releaseFence);
+-        if (handle != nullptr) {
+-            native_handle_close(handle);
+-            native_handle_delete(handle);
+-        }
+-        for (auto& buf : result.outputBuffers) {
+-            native_handle_t* resultFence = makeFromAidl(buf.releaseFence);
+-            if (resultFence != nullptr) {
+-                native_handle_close(resultFence);
+-                native_handle_delete(resultFence);
+-            }
+-        }
+-    }
+-    return;
+-}
+-
+ void LibcameraDeviceSession::ResultBatcher::moveStreamBuffer(StreamBuffer&& src, StreamBuffer& dst) {
+-    // Only dealing with releaseFence here. Assume buffer/acquireFence are null
+-    dst.releaseFence = std::move(src.releaseFence);
++    dst = std::move(src);
+ }
+ 
+ void LibcameraDeviceSession::ResultBatcher::pushStreamBuffer(
+@@ -597,7 +594,6 @@ void LibcameraDeviceSession::ResultBatcher::sendBatchBuffersLocked(
+         }
+     }
+     invokeProcessCaptureResultCallback(results, /* tryWriteFmq */false);
+-    freeReleaseFences(results);
+     for (int streamId : streams) {
+         auto it = batch->mBatchBufs.find(streamId);
+         if (it == batch->mBatchBufs.end()) {
+@@ -760,7 +756,6 @@ void LibcameraDeviceSession::ResultBatcher::processOneCaptureResult(CaptureResul
+     results.resize(1);
+     results[0] = std::move(result);
+     invokeProcessCaptureResultCallback(results, /* tryWriteFmq */true);
+-    freeReleaseFences(results);
+     return;
+ }
+ 
+@@ -1446,7 +1441,8 @@ status_t LibcameraDeviceSession::constructCaptureResult(CaptureResult& result,
+         if (hal_result->input_buffer->release_fence != -1) {
+             native_handle_t* handle = native_handle_create(/*numFds*/1, /*numInts*/0);
+             handle->data[0] = hal_result->input_buffer->release_fence;
+-            result.inputBuffer.releaseFence = android::dupToAidl(handle);
++            // The HAL gives the fence away: hand over the fd itself
++            result.inputBuffer.releaseFence = android::makeToAidl(handle);
+             native_handle_delete(handle);
+         } else {
+             result.inputBuffer.releaseFence = NativeHandle();
+@@ -1473,7 +1469,7 @@ status_t LibcameraDeviceSession::constructCaptureResult(CaptureResult& result,
+         if (hal_result->output_buffers[i].release_fence != -1) {
+             native_handle_t* handle = native_handle_create(/*numFds*/1, /*numInts*/0);
+             handle->data[0] = hal_result->output_buffers[i].release_fence;
+-            result.outputBuffers[i].releaseFence = android::dupToAidl(handle);
++            result.outputBuffers[i].releaseFence = android::makeToAidl(handle);
+             native_handle_delete(handle);
+         } else {
+             result.outputBuffers[i].releaseFence = NativeHandle();
+@@ -1582,6 +1578,14 @@ void LibcameraDeviceSession::sProcessCaptureResult(
+     status_t ret = d->constructCaptureResult(result, &shadowResult);
+     if (ret == OK) {
+         d->mResultBatcher.processCaptureResult(result);
++    } else {
++        // The fences are ours now, and nobody else gets them
++        for (uint32_t i = 0; i < hal_result->num_output_buffers; i++) {
++            sHandleImporter.closeFence(hal_result->output_buffers[i].release_fence);
++        }
++        if (hal_result->input_buffer != nullptr) {
++            sHandleImporter.closeFence(hal_result->input_buffer->release_fence);
++        }
+     }
+ }
+ 
+diff --git a/src/android/hal/device/LibcameraDeviceSession.h b/src/android/hal/device/LibcameraDeviceSession.h
+index f2af9fdf..1d41312c 100644
+--- a/src/android/hal/device/LibcameraDeviceSession.h
++++ b/src/android/hal/device/LibcameraDeviceSession.h
+@@ -285,7 +285,6 @@ protected:
+        // End of sendXXXX methods
+ 
+         // helper methods
+-        void freeReleaseFences(std::vector<CaptureResult>&);
+         void notifySingleMsg(NotifyMsg& msg);
+         void processOneCaptureResult(CaptureResult& result);
+         void invokeProcessCaptureResultCallback(std::vector<CaptureResult> &results, bool tryWriteFmq);
+-- 
+2.53.0
+

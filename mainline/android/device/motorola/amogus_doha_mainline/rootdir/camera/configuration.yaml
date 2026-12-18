@@ -1,0 +1,12 @@
+# libcamera's configuration (doha_android#239), /vendor/etc/libcamera
+%YAML 1.1
+---
+version: 1
+configuration:
+  software_isp:
+    mode: cpu
+    # Two of the little cores do 1080p at 30 fps. They are the faster ones for
+    # this (measured), and the big ones stay free for the apps.
+    threads: 2
+    cpus: ["0", "1", "2", "3"]
+...

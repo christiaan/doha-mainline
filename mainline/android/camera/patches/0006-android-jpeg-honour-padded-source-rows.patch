@@ -1,0 +1,131 @@
+From 3490ea180eb62a520e9e29c469b5e813843973eb Mon Sep 17 00:00:00 2001
+From: Lopro <lopro104@outlook.com>
+Date: Thu, 17 Dec 2026 20:10:20 +0000
+Subject: [PATCH] android: jpeg: honour padded source rows
+
+The JPEG encoder and thumbnailer assumed rows as wide as the image,
+which garbled photos once NV12 rows were 128 byte aligned. Use the
+
+From github.com/lopro104/libcamera-sunfish 111192e5c6bf2c64d3d6e48fea4d601c7f3fc93f.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/android/jpeg/encoder_libjpeg.cpp     |  7 +++++++
+ src/android/jpeg/encoder_libjpeg.h       |  1 +
+ src/android/jpeg/post_processor_jpeg.cpp |  1 +
+ src/android/jpeg/thumbnailer.cpp         | 14 +++++++++-----
+ src/android/jpeg/thumbnailer.h           |  2 ++
+ 5 files changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/src/android/jpeg/encoder_libjpeg.cpp b/src/android/jpeg/encoder_libjpeg.cpp
+index e988bcd6..98983009 100644
+--- a/src/android/jpeg/encoder_libjpeg.cpp
++++ b/src/android/jpeg/encoder_libjpeg.cpp
+@@ -98,6 +98,7 @@ int EncoderLibJpeg::configure(const StreamConfiguration &cfg)
+ 	jpeg_set_defaults(&compress_);
+ 
+ 	pixelFormatInfo_ = &info.pixelFormatInfo;
++	rowStride_ = cfg.stride;
+ 
+ 	nv_ = pixelFormatInfo_->numPlanes() == 2;
+ 	nvSwap_ = info.nvSwap;
+@@ -139,6 +140,12 @@ void EncoderLibJpeg::compressNV(const std::vector<std::span<uint8_t>> &planes)
+ 	unsigned int c_stride = pixelFormatInfo_->stride(compress_.image_width, 1);
+ 
+ 	unsigned int horzSubSample = 2 * compress_.image_width / c_stride;
++
++	/* The source rows may be padded (e.g. 128 byte aligned NV12). */
++	if (rowStride_ > y_stride) {
++		y_stride = rowStride_;
++		c_stride = rowStride_;
++	}
+ 	unsigned int vertSubSample = pixelFormatInfo_->planes[1].verticalSubSampling;
+ 
+ 	unsigned int c_inc = horzSubSample == 1 ? 2 : 0;
+diff --git a/src/android/jpeg/encoder_libjpeg.h b/src/android/jpeg/encoder_libjpeg.h
+index 87836647..eb4f6c82 100644
+--- a/src/android/jpeg/encoder_libjpeg.h
++++ b/src/android/jpeg/encoder_libjpeg.h
+@@ -38,6 +38,7 @@ private:
+ 	struct jpeg_error_mgr jerr_;
+ 
+ 	const libcamera::PixelFormatInfo *pixelFormatInfo_;
++	unsigned int rowStride_ = 0;
+ 
+ 	bool nv_;
+ 	bool nvSwap_;
+diff --git a/src/android/jpeg/post_processor_jpeg.cpp b/src/android/jpeg/post_processor_jpeg.cpp
+index 222fcdb0..6298492e 100644
+--- a/src/android/jpeg/post_processor_jpeg.cpp
++++ b/src/android/jpeg/post_processor_jpeg.cpp
+@@ -49,6 +49,7 @@ int PostProcessorJpeg::configure(const StreamConfiguration &inCfg,
+ 	streamSize_ = outCfg.size;
+ 
+ 	thumbnailer_.configure(inCfg.size, inCfg.pixelFormat);
++	thumbnailer_.setSourceStride(inCfg.stride);
+ 
+ #if defined(OS_CHROMEOS)
+ 	encoder_ = std::make_unique<EncoderJea>();
+diff --git a/src/android/jpeg/thumbnailer.cpp b/src/android/jpeg/thumbnailer.cpp
+index adafc468..a6bc2bf6 100644
+--- a/src/android/jpeg/thumbnailer.cpp
++++ b/src/android/jpeg/thumbnailer.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "thumbnailer.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/formats.h>
+@@ -55,6 +57,8 @@ void Thumbnailer::createThumbnail(const FrameBuffer &source,
+ 	}
+ 
+ 	const unsigned int sw = sourceSize_.width;
++	/* Rows may be padded beyond the width. */
++	const unsigned int ss = std::max(sourceStride_, sw);
+ 	const unsigned int sh = sourceSize_.height;
+ 	const unsigned int tw = targetSize.width;
+ 	const unsigned int th = targetSize.height;
+@@ -77,17 +81,17 @@ void Thumbnailer::createThumbnail(const FrameBuffer &source,
+ 		unsigned int sourceY = (sh * y + th / 2) / th;
+ 
+ 		dstY = dst + y * tw;
+-		srcY = src + sw * sourceY;
+-		srcCb = srcC + (sourceY / 2) * sw + 0;
+-		srcCr = srcC + (sourceY / 2) * sw + 1;
++		srcY = src + ss * sourceY;
++		srcCb = srcC + (sourceY / 2) * ss + 0;
++		srcCr = srcC + (sourceY / 2) * ss + 1;
+ 
+ 		for (unsigned int x = 0; x < tw; x += 2) {
+ 			unsigned int sourceX = (sw * x + tw / 2) / tw;
+ 
+ 			dstY[x] = srcY[sourceX];
+-			dstY[tw + x] = srcY[sw + sourceX];
++			dstY[tw + x] = srcY[ss + sourceX];
+ 			dstY[x + 1] = srcY[sourceX + 1];
+-			dstY[tw + x + 1] = srcY[sw + sourceX + 1];
++			dstY[tw + x + 1] = srcY[ss + sourceX + 1];
+ 
+ 			dstC[(y / 2) * tw + x + 0] = srcCb[(sourceX / 2) * 2];
+ 			dstC[(y / 2) * tw + x + 1] = srcCr[(sourceX / 2) * 2];
+diff --git a/src/android/jpeg/thumbnailer.h b/src/android/jpeg/thumbnailer.h
+index 1b836e59..ac6c9188 100644
+--- a/src/android/jpeg/thumbnailer.h
++++ b/src/android/jpeg/thumbnailer.h
+@@ -17,6 +17,7 @@ class Thumbnailer
+ public:
+ 	Thumbnailer();
+ 
++	void setSourceStride(unsigned int stride) { sourceStride_ = stride; }
+ 	void configure(const libcamera::Size &sourceSize,
+ 		       libcamera::PixelFormat pixelFormat);
+ 	void createThumbnail(const libcamera::FrameBuffer &source,
+@@ -29,4 +30,5 @@ private:
+ 	libcamera::Size sourceSize_;
+ 
+ 	bool valid_;
++	unsigned int sourceStride_ = 0;
+ };

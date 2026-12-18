@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 18 Dec 2026 12:27:38 +0000
+Subject: [PATCH 30/31] Build the GPU debayer for the Moto G8 Plus
+
+The Android.bp of the Moto G8 Plus (doha_android#317) left out the GPU
+debayer: egl.cpp and debayer_egl.cpp were excluded, HAVE_DEBAYER_EGL
+was not defined, and nothing made the header with the shaders.
+
+Build them, with Mesa's libEGL_mesa and libGLESv2_mesa linked directly.
+Android's libEGL only takes EGL_PLATFORM_ANDROID_KHR, so libcamera's
+surfaceless display would fail through it; Mesa's library gives it, as
+on the phone with libcamera's own tools, and reports Mesa's own
+extensions (Android's list hides EGL_EXT_image_dma_buf_import). The
+libraries are in /vendor/lib64/egl, which the vendor linker namespace
+searches.
+
+The shader header comes from a genrule doing what meson's
+gen-shader-header.py does (a genrule has no python3); the result was
+checked byte for byte against the script's. debayer_egl.cpp includes it
+as "shaders/glsl_shaders.h", which both meson (the build directory of
+src/libcamera) and Soong (the genrule's directory) find.
+
+The camera HAL still chooses CPU or GPU at run time (next patch).
+---
+ Android.bp                                 | 37 +++++++++++++++++++---
+ meson_generated/config.h                   |  2 ++
+ src/libcamera/software_isp/debayer_egl.cpp |  2 +-
+ 3 files changed, 36 insertions(+), 5 deletions(-)
+
+diff --git a/Android.bp b/Android.bp
+index 0dcf206..d773a0d 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -1,6 +1,7 @@
+ //
+ // libcamera and its Android camera HAL for the Moto G8 Plus (doha_android#239):
+-// the simple pipeline with the software ISP on the CPU.
++// the simple pipeline with the software ISP on the CPU, or on the GPU
++// (DebayerEGL, doha_android#317) with Mesa's EGL and GLES linked directly.
+ // Started from raspberry-vanilla's generated file; the meson_generated files are
+ // the output of libcamera's own meson build.
+ //
+@@ -59,6 +60,25 @@ cc_library_shared {
+     shared_libs: ["liblog"],
+ }
+ 
++// The GPU debayer's shaders as C arrays, what meson makes with
++// utils/codegen/gen-shader-header.py (no python3 in a genrule's path; same
++// bytes, checked on the PC).
++genrule {
++    name: "doha-libcamera-shaders",
++    srcs: [
++        "src/libcamera/shaders/bayer_1x_packed.frag",
++        "src/libcamera/shaders/bayer_unpacked.frag",
++        "src/libcamera/shaders/bayer_unpacked.vert",
++        "src/libcamera/shaders/identity.vert",
++    ],
++    out: ["shaders/glsl_shaders.h"],
++    cmd: "(echo '#pragma once'; echo '#include <array>'; " +
++        "for f in $(in); do " +
++        "echo \"static constexpr std::array<unsigned char, $$(wc -c < $$f | tr -d ' ')> $$(basename $$f | tr . _){\"; " +
++        "od -An -v -tx1 $$f | sed -e 's/ *$$//' -e 's/ \\([0-9a-f][0-9a-f]\\)/0x\\1, /g'; " +
++        "echo '};'; done) > $(out)",
++}
++
+ cc_library_shared {
+     name: "libcamera",
+     defaults: ["doha-libcamera-defaults"],
+@@ -73,12 +93,21 @@ cc_library_shared {
+     ],
+     exclude_srcs: [
+         "src/libcamera/device_enumerator_udev.cpp",
+-        "src/libcamera/egl.cpp",
+-        "src/libcamera/software_isp/debayer_egl.cpp",
+         "src/libcamera/tracepoints.cpp",
+     ],
+     local_include_dirs: ["src/libcamera"],
+-    shared_libs: ["libcamera-base"],
++    generated_headers: ["doha-libcamera-shaders"],
++    header_libs: ["gl_headers"],
++    // Mesa's own libraries, not Android's libEGL: that one only offers
++    // EGL_PLATFORM_ANDROID_KHR, and libcamera asks for the surfaceless
++    // platform. They are in /vendor/lib64/egl, which the vendor linker
++    // namespace searches. The camera HAL chooses CPU or GPU
++    // (persist.vendor.doha.camera.gpu_isp).
++    shared_libs: [
++        "libcamera-base",
++        "libEGL_mesa",
++        "libGLESv2_mesa",
++    ],
+     static_libs: ["libyaml"],
+ }
+ 
+diff --git a/meson_generated/config.h b/meson_generated/config.h
+index f055a5c..11ba6d2 100644
+--- a/meson_generated/config.h
++++ b/meson_generated/config.h
+@@ -9,6 +9,8 @@
+ 
+ #define HAVE_CLOSE_RANGE 1
+ 
++#define HAVE_DEBAYER_EGL 1
++
+ #define HAVE_FILE_SEALS 1
+ 
+ #define HAVE_IPA_PUBKEY 1
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 1c37a6d..41c0941 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -27,7 +27,7 @@
+ #include "libcamera/internal/formats.h"
+ #include "libcamera/internal/framebuffer.h"
+ 
+-#include "../shaders/glsl_shaders.h"
++#include "shaders/glsl_shaders.h"
+ 
+ namespace libcamera {
+ 
+-- 
+2.53.0
+

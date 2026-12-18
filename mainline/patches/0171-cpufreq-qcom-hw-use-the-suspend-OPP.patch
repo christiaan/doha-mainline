@@ -1,0 +1,42 @@
+From 814001be457571fbc21625f45b4b9082e2a7801c Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 21:15:08 +0000
+Subject: [PATCH 2/3] cpufreq: qcom-hw: use the suspend OPP
+
+With bandwidth in the CPU OPP table, the vote of the last frequency
+before suspend stays in place during s2idle. On SoCs with an SMD RPM
+nothing else drops it, so DDR can stay at its highest rate all through
+suspend.
+
+Switch to the OPP marked opp-suspend, if there is one, when the
+governors stop. Nothing changes for tables without it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/cpufreq/qcom-cpufreq-hw.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/cpufreq/qcom-cpufreq-hw.c b/drivers/cpufreq/qcom-cpufreq-hw.c
+index 2f731ec31..009720ffa 100644
+--- a/drivers/cpufreq/qcom-cpufreq-hw.c
++++ b/drivers/cpufreq/qcom-cpufreq-hw.c
+@@ -586,6 +586,8 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
+ 		return -ENODEV;
+ 	}
+ 
++	policy->suspend_freq = dev_pm_opp_get_suspend_opp_freq(cpu_dev) / 1000;
++
+ 	return qcom_cpufreq_hw_lmh_init(policy, index);
+ }
+ 
+@@ -623,6 +625,7 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
+ 	.fast_switch    = qcom_cpufreq_hw_fast_switch,
+ 	.name		= "qcom-cpufreq-hw",
+ 	.ready		= qcom_cpufreq_ready,
++	.suspend	= cpufreq_generic_suspend,
+ 	.set_boost	= cpufreq_boost_set_sw,
+ };
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,572 @@
+From 124fd9cb5e69b88991956bce43944427181e7f0b Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 21:32:09 +0000
+Subject: [PATCH] android: refuse buffers that don't fit the stream
+
+A buffer smaller than its stream was only logged, and the picture was then
+written past its end. Work out the layout in one place, in 64 bits, and
+fail if a plane isn't in the buffer, its rows are too short, or minigbm says
+that the buffer has another size. The software ISP writes rows of its own
+stride, so a buffer it gets directly must have that one.
+
+The framework hears of it: the buffer or the request comes back as failed.
+The HAL used to abort (LOG(Fatal)) or returned an error that ends the
+session, which also lost a buffer of its own pool each time.
+
+JPEG buffers were measured as an NV12 picture of the source's size. Android
+makes them smaller for smaller photos, and looks for the size of the JPEG at
+the end of what it asked for, not at the end of the pages behind it. So
+smaller photos had no size, and would now be refused. Take the length from
+minigbm's handle, keep the JPEG out of those last bytes, and fail when it
+doesn't fit: libjpeg then silently continues in memory of its own.
+---
+ src/android/buffer_layout.h              | 113 +++++++++++++++++++++++
+ src/android/camera_device.cpp            |  81 ++++++++++++----
+ src/android/camera_device.h              |   5 +-
+ src/android/camera_stream.cpp            |   4 +-
+ src/android/jpeg/encoder_libjpeg.cpp     |  16 ++--
+ src/android/jpeg/post_processor_jpeg.cpp |  32 +++++--
+ src/android/mm/generic_camera_buffer.cpp |  75 +++------------
+ 7 files changed, 227 insertions(+), 99 deletions(-)
+ create mode 100644 src/android/buffer_layout.h
+
+diff --git a/src/android/buffer_layout.h b/src/android/buffer_layout.h
+new file mode 100644
+index 00000000..69d6604c
+--- /dev/null
++++ b/src/android/buffer_layout.h
+@@ -0,0 +1,113 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Where the planes of an Android buffer are, and whether they fit in it
++ * (doha_android#239)
++ */
++
++#pragma once
++
++#include <errno.h>
++#include <stdint.h>
++#include <vector>
++
++#include <cutils/native_handle.h>
++
++#include <libcamera/formats.h>
++#include <libcamera/geometry.h>
++#include <libcamera/pixel_format.h>
++
++#include "libcamera/internal/formats.h"
++
++struct PlaneLayout {
++	unsigned int stride;
++	unsigned int offset;
++	unsigned int size;
++};
++
++/*
++ * minigbm's handle, a packed struct (cros_gralloc_handle.h): fds[5],
++ * strides[4], offsets[4], sizes[4], id, width, height, format, tiling,
++ * format_modifier (2 ints), use_flags (2 ints), magic.
++ */
++namespace minigbm {
++
++constexpr int kStrides = 5;
++constexpr int kOffsets = 9;
++constexpr int kWidth = 18;
++constexpr int kHeight = 19;
++constexpr int kMagic = 26;
++constexpr uint32_t kMagicValue = 0xabcddcba;
++
++inline bool isHandle(const native_handle_t &handle)
++{
++	return handle.numFds + handle.numInts > kMagic &&
++	       static_cast<uint32_t>(handle.data[kMagic]) == kMagicValue;
++}
++
++} /* namespace minigbm */
++
++/*
++ * Fill \a planes for a picture of \a size in a buffer of \a length bytes.
++ *
++ * minigbm pads the rows, so the layout comes from its handle. Any other buffer
++ * has to be packed. A JPEG is one plane of as many bytes as Android asked for
++ * (the width of the buffer), which is less than the buffer's length: Android
++ * looks for the size of the picture at the end of those.
++ *
++ * Return 0, or a negative error code if the buffer isn't what the stream needs.
++ */
++inline int bufferLayout(const native_handle_t &handle, uint64_t length,
++			const libcamera::PixelFormat &pixelFormat,
++			const libcamera::Size &size,
++			std::vector<PlaneLayout> *planes)
++{
++	planes->clear();
++
++	const auto &info = libcamera::PixelFormatInfo::info(pixelFormat);
++	if (!info.isValid() || handle.numFds < 1 || size.isNull() ||
++	    length > INT32_MAX)
++		return -EINVAL;
++
++	const bool isMinigbm = minigbm::isHandle(handle);
++	const auto field = [&](int index) {
++		return static_cast<uint32_t>(handle.data[index]);
++	};
++
++	if (pixelFormat == libcamera::formats::MJPEG) {
++		const uint64_t bytes = isMinigbm ? field(minigbm::kWidth) : length;
++		if (!bytes || bytes > length ||
++		    (isMinigbm && field(minigbm::kHeight) != 1))
++			return -EINVAL;
++
++		planes->push_back({ static_cast<unsigned int>(bytes), 0,
++				    static_cast<unsigned int>(bytes) });
++		return 0;
++	}
++
++	if (isMinigbm && (field(minigbm::kWidth) != size.width ||
++			  field(minigbm::kHeight) != size.height))
++		return -EINVAL;
++
++	uint64_t end = 0;
++	for (unsigned int i = 0; i < info.numPlanes(); i++) {
++		const unsigned int rowBytes = info.stride(size.width, i, 1);
++		const uint64_t stride = isMinigbm ? field(minigbm::kStrides + i) : rowBytes;
++		const uint64_t offset = isMinigbm ? field(minigbm::kOffsets + i) : end;
++		/* The number of rows: a plane of one byte per row */
++		const uint64_t bytes = stride * info.planeSize(size.height, i, 1);
++
++		/* stride and the rows are below 2^32, so this can't wrap */
++		if (!rowBytes || !bytes || stride < rowBytes || offset < end ||
++		    offset > length || bytes > length - offset) {
++			planes->clear();
++			return -EINVAL;
++		}
++
++		planes->push_back({ static_cast<unsigned int>(stride),
++				    static_cast<unsigned int>(offset),
++				    static_cast<unsigned int>(bytes) });
++		end = offset + bytes;
++	}
++
++	return 0;
++}
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 4447e716..e52515fa 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -919,11 +919,24 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 
+ std::unique_ptr<HALFrameBuffer>
+ CameraDevice::createFrameBuffer(const buffer_handle_t camera3buffer,
+-				PixelFormat pixelFormat, const Size &size)
++				const StreamConfiguration &cfg)
+ {
+-	CameraBuffer buf(camera3buffer, pixelFormat, size, PROT_READ);
++	CameraBuffer buf(camera3buffer, cfg.pixelFormat, cfg.size, PROT_READ);
+ 	if (!buf.isValid()) {
+-		LOG(HAL, Fatal) << "Failed to create CameraBuffer";
++		LOG(HAL, Error) << "Failed to create CameraBuffer";
++		return nullptr;
++	}
++
++	/* libcamera writes rows of the stream's stride, whatever the buffer has */
++	if (buf.stride(0) != cfg.stride) {
++		LOG(HAL, Error) << "Buffer stride " << buf.stride(0)
++				<< " is not the stream's, " << cfg.stride;
++		return nullptr;
++	}
++
++	if (static_cast<unsigned int>(camera3buffer->numFds) < buf.numPlanes()) {
++		LOG(HAL, Error) << "Buffer with " << camera3buffer->numFds
++				<< " fds for " << buf.numPlanes() << " planes";
+ 		return nullptr;
+ 	}
+ 
+@@ -931,7 +944,7 @@ CameraDevice::createFrameBuffer(const buffer_handle_t camera3buffer,
+ 	for (size_t i = 0; i < buf.numPlanes(); ++i) {
+ 		SharedFD fd{ camera3buffer->data[i] };
+ 		if (!fd.isValid()) {
+-			LOG(HAL, Fatal) << "No valid fd";
++			LOG(HAL, Error) << "No valid fd";
+ 			return nullptr;
+ 		}
+ 
+@@ -1035,6 +1048,33 @@ void CameraDevice::abortRequest(Camera3RequestDescriptor *descriptor) const
+ 	descriptor->status_ = Camera3RequestDescriptor::Status::Error;
+ }
+ 
++/*
++ * Give a request that can't go to the camera back to the framework, as failed
++ * and in its turn. Returning an error from processCaptureRequest() instead
++ * would end the app's session.
++ */
++void CameraDevice::failRequest(std::unique_ptr<Camera3RequestDescriptor> descriptor)
++{
++	Camera3RequestDescriptor *rawDescriptor = descriptor.get();
++
++	/* The fences that no one has waited for go back too */
++	for (auto &buffer : rawDescriptor->buffers_) {
++		if (!buffer.frameBuffer || buffer.fence.isValid())
++			continue;
++
++		std::unique_ptr<Fence> fence = buffer.frameBuffer->releaseFence();
++		if (fence)
++			buffer.fence = fence->release();
++	}
++
++	{
++		MutexLocker descriptorsLock(descriptorsMutex_);
++		descriptors_.push(std::move(descriptor));
++	}
++	abortRequest(rawDescriptor);
++	completeDescriptor(rawDescriptor);
++}
++
+ bool CameraDevice::isValidRequest(camera3_capture_request_t *camera3Request) const
+ {
+ 	if (!camera3Request) {
+@@ -1208,8 +1248,7 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 			 */
+ 			buffer.frameBuffer =
+ 				createFrameBuffer(*buffer.camera3Buffer,
+-						  cameraStream->configuration().pixelFormat,
+-						  cameraStream->configuration().size);
++						  cameraStream->configuration());
+ 			frameBuffer = buffer.frameBuffer.get();
+ 			acquireFence = std::move(buffer.fence);
+ 			LOG(HAL, Debug) << ss.str() << " (direct)";
+@@ -1236,7 +1275,10 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 
+ 		if (!frameBuffer) {
+ 			LOG(HAL, Error) << "Failed to create frame buffer";
+-			return -ENOMEM;
++			lock.unlock();
++			failRequest(std::move(descriptor));
++			closeAcquireFences(camera3Request);
++			return 0;
+ 		}
+ 
+ 		auto fence = std::make_unique<Fence>(std::move(acquireFence));
+@@ -1284,7 +1326,10 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 		FrameBuffer *frameBuffer = cameraStream->getBuffer();
+ 		if (!frameBuffer) {
+ 			LOG(HAL, Error) << "Failed to allocate a buffer for the mapped stream";
+-			return -ENOMEM;
++			lock.unlock();
++			failRequest(std::move(descriptor));
++			closeAcquireFences(camera3Request);
++			return 0;
+ 		}
+ 		frameBuffer->_d()->setHalfSize(binned);
+ 		buffer.internalBuffer = frameBuffer;
+@@ -1300,8 +1345,11 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 	 * to the camera.
+ 	 */
+ 	int ret = processControls(descriptor.get());
+-	if (ret)
+-		return ret;
++	if (ret) {
++		failRequest(std::move(descriptor));
++		closeAcquireFences(camera3Request);
++		return 0;
++	}
+ 
+ 	/*
+ 	 * If flush is in progress set the request status to error and place it
+@@ -1311,13 +1359,7 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 	MutexLocker stateLock(stateMutex_);
+ 
+ 	if (state_ == State::Flushing) {
+-		Camera3RequestDescriptor *rawDescriptor = descriptor.get();
+-		{
+-			MutexLocker descriptorsLock(descriptorsMutex_);
+-			descriptors_.push(std::move(descriptor));
+-		}
+-		abortRequest(rawDescriptor);
+-		completeDescriptor(rawDescriptor);
++		failRequest(std::move(descriptor));
+ 		closeAcquireFences(camera3Request);
+ 
+ 		return 0;
+@@ -1329,6 +1371,11 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 		ret = camera_->start();
+ 		if (ret) {
+ 			LOG(HAL, Error) << "Failed to start camera";
++			/* The buffers of the HAL go back to their pool */
++			for (auto &buffer : descriptor->buffers_) {
++				if (buffer.internalBuffer)
++					buffer.stream->putBuffer(buffer.internalBuffer);
++			}
+ 			return ret;
+ 		}
+ 
+diff --git a/src/android/camera_device.h b/src/android/camera_device.h
+index 52fd34bc..2684e4c9 100644
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -89,9 +89,10 @@ private:
+ 
+ 	std::unique_ptr<HALFrameBuffer>
+ 	createFrameBuffer(const buffer_handle_t camera3buffer,
+-			  libcamera::PixelFormat pixelFormat,
+-			  const libcamera::Size &size);
++			  const libcamera::StreamConfiguration &cfg);
+ 	void abortRequest(Camera3RequestDescriptor *descriptor) const;
++	void failRequest(std::unique_ptr<Camera3RequestDescriptor> descriptor)
++		LIBCAMERA_TSA_EXCLUDES(descriptorsMutex_);
+ 	bool isValidRequest(camera3_capture_request_t *request) const;
+ 	void notifyShutter(uint32_t frameNumber, uint64_t timestamp);
+ 	void notifyError(uint32_t frameNumber, camera3_stream_t *stream,
+diff --git a/src/android/camera_stream.cpp b/src/android/camera_stream.cpp
+index 2ec0286d..e7ce30e2 100644
+--- a/src/android/camera_stream.cpp
++++ b/src/android/camera_stream.cpp
+@@ -197,9 +197,7 @@ int CameraStream::process(Camera3RequestDescriptor::StreamBuffer *streamBuffer)
+ 		cameraDevice_->capabilities()->toPixelFormat(camera3Stream_->format);
+ 	const Size dstSize(camera3Stream_->width, camera3Stream_->height);
+ 	streamBuffer->dstBuffer = std::make_unique<CameraBuffer>(
+-		*streamBuffer->camera3Buffer,
+-		dstFormat == formats::MJPEG ? configuration().pixelFormat : dstFormat,
+-		dstFormat == formats::MJPEG ? configuration().size : dstSize,
++		*streamBuffer->camera3Buffer, dstFormat, dstSize,
+ 		PROT_READ | PROT_WRITE);
+ 	if (!streamBuffer->dstBuffer->isValid()) {
+ 		LOG(HAL, Error) << "Failed to create destination buffer";
+diff --git a/src/android/jpeg/encoder_libjpeg.cpp b/src/android/jpeg/encoder_libjpeg.cpp
+index 98983009..ea59fdfe 100644
+--- a/src/android/jpeg/encoder_libjpeg.cpp
++++ b/src/android/jpeg/encoder_libjpeg.cpp
+@@ -11,6 +11,7 @@
+ #include <iomanip>
+ #include <iostream>
+ #include <sstream>
++#include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+ #include <vector>
+@@ -213,12 +214,8 @@ int EncoderLibJpeg::encode(const std::vector<std::span<uint8_t>> &src,
+ 	jpeg_set_quality(&compress_, quality, TRUE);
+ 
+ 	/*
+-	 * The jpeg_mem_dest will reallocate if the required size is not
+-	 * sufficient. That means the output won't be written to the correct
+-	 * buffers.
+-	 *
+-	 * \todo Implement our own custom memory destination to prevent
+-	 * reallocation and prefer failure with correct reporting.
++	 * If the JPEG doesn't fit, libjpeg goes on in a buffer of its own,
++	 * which is then ours to free.
+ 	 */
+ 	jpeg_mem_dest(&compress_, &destination, &size);
+ 
+@@ -242,5 +239,12 @@ int EncoderLibJpeg::encode(const std::vector<std::span<uint8_t>> &src,
+ 
+ 	jpeg_finish_compress(&compress_);
+ 
++	if (destination != dest.data()) {
++		LOG(JPEG, Error) << "JPEG of " << size << " bytes does not fit in "
++				 << dest.size();
++		free(destination);
++		return -ENOSPC;
++	}
++
+ 	return size;
+ }
+diff --git a/src/android/jpeg/post_processor_jpeg.cpp b/src/android/jpeg/post_processor_jpeg.cpp
+index 2f2038cf..35ee663a 100644
+--- a/src/android/jpeg/post_processor_jpeg.cpp
++++ b/src/android/jpeg/post_processor_jpeg.cpp
+@@ -8,6 +8,7 @@
+ #include "post_processor_jpeg.h"
+ 
+ #include <chrono>
++#include <string.h>
+ 
+ #include "../camera_device.h"
+ #include "../camera_metadata.h"
+@@ -118,7 +119,18 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 	const FrameBuffer &source = *streamBuffer->srcBuffer;
+ 	CameraBuffer *destination = streamBuffer->dstBuffer.get();
+ 
+-	ASSERT(destination->numPlanes() == 1);
++	/*
++	 * The JPEG may use all but the end of the blob, where its size goes.
++	 * Android reads that at the end of the size it gave the buffer.
++	 */
++	const std::span<uint8_t> blob = destination->plane(0);
++	if (blob.size() <= sizeof(struct camera3_jpeg_blob)) {
++		LOG(JPEG, Error) << "No room for a picture in the buffer";
++		processComplete.emit(streamBuffer, PostProcessor::Status::Error);
++		return;
++	}
++	const std::span<uint8_t> picture =
++		blob.first(blob.size() - sizeof(struct camera3_jpeg_blob));
+ 
+ 	const MappedFrameBuffer sourceMap(&source, MappedFrameBuffer::MapFlag::Read);
+ 	if (!sourceMap.isValid() || sourceMap.planes().size() != 2) {
+@@ -230,20 +242,22 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 		{ const_cast<uint8_t *>(view.y), view.stride * view.size.height },
+ 		{ const_cast<uint8_t *>(view.uv), view.stride * view.size.height / 2 },
+ 	};
+-	int jpeg_size = encoder_->encode(planes, destination->plane(0), exif.data(), quality);
++	int jpeg_size = encoder_->encode(planes, picture, exif.data(), quality);
+ 	if (jpeg_size < 0) {
+ 		LOG(JPEG, Error) << "Failed to encode stream image";
+ 		processComplete.emit(streamBuffer, PostProcessor::Status::Error);
+ 		return;
+ 	}
+ 
+-	/* Fill in the JPEG blob header. */
+-	uint8_t *resultPtr = destination->plane(0).data()
+-			   + destination->jpegBufferSize(cameraDevice_->maxJpegBufferSize())
+-			   - sizeof(struct camera3_jpeg_blob);
+-	auto *blob = reinterpret_cast<struct camera3_jpeg_blob *>(resultPtr);
+-	blob->jpeg_blob_id = CAMERA3_JPEG_BLOB_ID;
+-	blob->jpeg_size = jpeg_size;
++	/*
++	 * Fill in the JPEG blob header, at an address that need not be aligned.
++	 * Some readers take its ID as 32 bits, so the padding must be zero.
++	 */
++	struct camera3_jpeg_blob header;
++	memset(&header, 0, sizeof(header));
++	header.jpeg_blob_id = CAMERA3_JPEG_BLOB_ID;
++	header.jpeg_size = jpeg_size;
++	memcpy(blob.data() + picture.size(), &header, sizeof(header));
+ 
+ 	/* Update the JPEG result Metadata. */
+ 	resultMetadata->addEntry(ANDROID_JPEG_SIZE, jpeg_size);
+diff --git a/src/android/mm/generic_camera_buffer.cpp b/src/android/mm/generic_camera_buffer.cpp
+index f10ce077..6f07d74e 100644
+--- a/src/android/mm/generic_camera_buffer.cpp
++++ b/src/android/mm/generic_camera_buffer.cpp
+@@ -5,6 +5,7 @@
+  * Generic Android frame buffer backend
+  */
+ 
++#include "../buffer_layout.h"
+ #include "../camera_buffer.h"
+ 
+ #include <sys/ioctl.h>
+@@ -15,7 +16,6 @@
+ 
+ #include <libcamera/base/log.h>
+ 
+-#include "libcamera/internal/formats.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
+ 
+ using namespace libcamera;
+@@ -43,12 +43,6 @@ public:
+ 	size_t jpegBufferSize(size_t maxJpegBufferSize) const;
+ 
+ private:
+-	struct PlaneInfo {
+-		unsigned int stride;
+-		unsigned int offset;
+-		unsigned int size;
+-	};
+-
+ 	void map();
+ 	void sync(uint64_t phase);
+ 
+@@ -56,7 +50,7 @@ private:
+ 	int flags_;
+ 	off_t bufferLength_;
+ 	bool mapped_;
+-	std::vector<PlaneInfo> planeInfo_;
++	std::vector<PlaneLayout> planeInfo_;
+ };
+ 
+ CameraBuffer::Private::Private([[maybe_unused]] CameraBuffer *cameraBuffer,
+@@ -67,10 +61,9 @@ CameraBuffer::Private::Private([[maybe_unused]] CameraBuffer *cameraBuffer,
+ {
+ 	error_ = 0;
+ 
+-	const auto &info = PixelFormatInfo::info(pixelFormat);
+-	if (!info.isValid()) {
++	if (camera3Buffer->numFds < 1) {
+ 		error_ = -EINVAL;
+-		LOG(HAL, Error) << "Invalid pixel format: " << pixelFormat;
++		LOG(HAL, Error) << "Buffer without a file descriptor";
+ 		return;
+ 	}
+ 
+@@ -89,52 +82,12 @@ CameraBuffer::Private::Private([[maybe_unused]] CameraBuffer *cameraBuffer,
+ 		return;
+ 	}
+ 
+-	const unsigned int numPlanes = info.numPlanes();
+-	planeInfo_.resize(numPlanes);
+-
+-	/*
+-	 * minigbm pads rows; take the real layout from its handle when the
+-	 * buffer comes from it (packed cros_gralloc_handle: fds[5], strides[4],
+-	 * offsets[4], sizes[4], id, width, height, format, tiling,
+-	 * modifier (2 ints), use_flags (2 ints), magic).
+-	 */
+-	constexpr int kMinigbmStrides = 5, kMinigbmOffsets = 9, kMinigbmMagic = 26;
+-	constexpr uint32_t kMinigbmMagicValue = 0xABCDDCBA;
+-	if (camera3Buffer->numFds + camera3Buffer->numInts > kMinigbmMagic &&
+-	    static_cast<uint32_t>(camera3Buffer->data[kMinigbmMagic]) == kMinigbmMagicValue) {
+-		bool ok = true;
+-		for (unsigned int i = 0; i < numPlanes; ++i) {
+-			const unsigned int stride = camera3Buffer->data[kMinigbmStrides + i];
+-			const unsigned int off = camera3Buffer->data[kMinigbmOffsets + i];
+-			const unsigned int lines = i ? (size.height + 1) / 2 : size.height;
+-			if (!stride || off + stride * lines > bufferLength_) {
+-				ok = false;
+-				break;
+-			}
+-			planeInfo_[i] = { stride, off, stride * lines };
+-		}
+-		if (ok)
+-			return;
+-	}
+-
+-	unsigned int offset = 0;
+-	for (unsigned int i = 0; i < numPlanes; ++i) {
+-		const unsigned int planeSize = info.planeSize(size, i);
+-
+-		planeInfo_[i].stride = info.stride(size.width, i, 1u);
+-		planeInfo_[i].offset = offset;
+-		planeInfo_[i].size = planeSize;
+-
+-		if (bufferLength_ < offset + planeSize) {
+-			LOG(HAL, Error) << "Plane " << i << " is out of buffer:"
+-					<< " plane offset=" << offset
+-					<< ", plane size=" << planeSize
+-					<< ", buffer length=" << bufferLength_;
+-			return;
+-		}
+-
+-		offset += planeSize;
+-	}
++	error_ = bufferLayout(*camera3Buffer, bufferLength_, pixelFormat, size,
++			      &planeInfo_);
++	if (error_)
++		LOG(HAL, Error) << "A buffer of " << bufferLength_
++				<< " bytes does not fit a stream of "
++				<< size << "-" << pixelFormat;
+ }
+ 
+ CameraBuffer::Private::~Private()
+@@ -194,15 +147,13 @@ unsigned int CameraBuffer::Private::size(unsigned int plane) const
+ 
+ size_t CameraBuffer::Private::jpegBufferSize(size_t maxJpegBufferSize) const
+ {
+-	ASSERT(bufferLength_ >= 0);
+-
+-	return std::min<unsigned int>(bufferLength_, maxJpegBufferSize);
++	return std::min<size_t>(size(0), maxJpegBufferSize);
+ }
+ 
+ void CameraBuffer::Private::map()
+ {
+-	ASSERT(fd_ != -1);
+-	ASSERT(bufferLength_ >= 0);
++	if (error_)
++		return;
+ 
+ 	void *address = mmap(nullptr, bufferLength_, flags_, MAP_SHARED, fd_, 0);
+ 	if (address == MAP_FAILED) {
+-- 
+2.53.0
+

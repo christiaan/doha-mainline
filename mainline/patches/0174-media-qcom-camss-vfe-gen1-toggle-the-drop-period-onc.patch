@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 18 Dec 2026 12:00:00 +0000
+Subject: [PATCH] media: qcom: camss: vfe-gen1: toggle the drop period once
+ per register update
+
+When a write master runs out of buffers and gets a new one in the same
+frame, vfe_output_frame_drop() runs twice before the hardware takes the
+update: once from the done interrupt (no next buffer, pattern 1) and
+once from vfe_queue_buffer() (pattern 3). Each call toggles the drop
+period between VFE_FRAME_DROP_VAL and VFE_FRAME_DROP_VAL + 1, so the
+second call hands the hardware the period it already had.
+
+On the Moto G8 Plus (SM6125, VFE 4.8, RDI capture for libcamera's
+software ISP) a recording then lost exactly 29 or 30 frames now and
+then: no done interrupt and no new V4L2 sequence number for 1.000 or
+1.034 s while four buffers were queued, then normal 30 fps again. Every
+such gap, and every single lost frame, followed a frame at whose done
+interrupt the pending list was empty. That fits a write master that
+kept counting its old 31 or 32 frame drop period with the new pattern
+and wrote nothing until the period wrapped.
+
+Toggle the period only once until the register update interrupt says
+the hardware took it, so the period it gets always differs from the
+one it has.
+
+Not tested on hardware yet (doha_android#239).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/qcom/camss/camss-vfe-gen1.c | 17 ++++++++++++++---
+ drivers/media/platform/qcom/camss/camss-vfe.h      |  1 +
+ 2 files changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe-gen1.c b/drivers/media/platform/qcom/camss/camss-vfe-gen1.c
+index 98dc21c..5f9f630 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe-gen1.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-gen1.c
+@@ -154,9 +154,18 @@ static void vfe_output_frame_drop(struct vfe_device *vfe,
+ 	u8 drop_period;
+ 	unsigned int i;
+ 
+-	/* We need to toggle update period to be valid on next frame */
+-	output->drop_update_idx++;
+-	output->drop_update_idx %= VFE_FRAME_DROP_UPDATES;
++	/*
++	 * We need to toggle update period to be valid on next frame. Toggle
++	 * only once per register update: a second toggle before the hardware
++	 * has taken the first would give it back the period it already has,
++	 * so it would keep counting the old drop period with the new pattern
++	 * and skip the rest of that period, up to VFE_FRAME_DROP_VAL frames.
++	 */
++	if (!output->gen1.drop_update_pending) {
++		output->drop_update_idx++;
++		output->drop_update_idx %= VFE_FRAME_DROP_UPDATES;
++		output->gen1.drop_update_pending = 1;
++	}
+ 	drop_period = VFE_FRAME_DROP_VAL + output->drop_update_idx;
+ 
+ 	for (i = 0; i < output->wm_num; i++) {
+@@ -322,6 +331,7 @@ static int vfe_get_output(struct vfe_line *line)
+ 	}
+ 
+ 	output->drop_update_idx = 0;
++	output->gen1.drop_update_pending = 0;
+ 
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+ 
+@@ -558,6 +568,7 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
+ 	vfe->res->hw_ops->reg_update_clear(vfe, line_id);
+ 
+ 	output = &line->output;
++	output->gen1.drop_update_pending = 0;
+ 
+ 	if (output->wait_reg_update) {
+ 		output->wait_reg_update = 0;
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.h b/drivers/media/platform/qcom/camss/camss-vfe.h
+index bddf40e..586a5d9 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe.h
+@@ -70,6 +70,7 @@ struct vfe_output {
+ 		struct {
+ 			int active_buf;
+ 			int wait_sof;
++			int drop_update_pending;
+ 		} gen1;
+ 		struct {
+ 			int active_num;
+-- 
+2.43.0

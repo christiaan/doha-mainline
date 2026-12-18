@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 18 Dec 2026 13:25:37 +0000
+Subject: [PATCH] software_isp: debayer_egl: import the input by folding rows,
+ time the stages
+
+On the Moto G8 Plus (doha_android#317) the GPU debayer never read the
+camera's buffers in place: "Importing input DMABuf failed, falling back
+to upload". freedreno takes a linear R8 dma-buf only with a pitch that
+is a multiple of 64 bytes (fdl6_layout_image()), and Qualcomm CAMSS
+writes 2880 RAW10 pixels as 3600-byte rows without padding; it ignores a
+bigger bytesperline on its raw (RDI) outputs. So every frame was mapped,
+cache-synced and copied with glTexSubImage2D, 7.8 MB per frame on the
+CPU plus a blit on the GPU, while the GPU waited.
+
+The rows lie back to back in memory, so give the texture several frame
+rows per row: 4 rows of 3600 bytes make a 14400-byte pitch, which is
+64-byte aligned and within the GPU's texture size. The packed shader
+(ROW_FOLD) turns each frame row into a texture row and an offset, and
+clamps columns and rows as CLAMP_TO_EDGE did on the unfolded texture.
+The upload fallback uses the same layout. Strides that are aligned
+already, or frames whose height doesn't divide, keep the old texture.
+
+On a PC (llvmpipe) the output of recorded phone frames is bit-identical
+with and without folding: full size RGB, 1920x1080 and binned NV12, two
+scenes.
+
+Also log, every 300 frames, where a frame's time goes (input, draw
+calls, CPU statistics, waiting for the GPU, output sync), so that the
+phone shows what limits the frame rate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/libcamera/shaders/bayer_1x_packed.frag |  45 ++++++++
+ src/libcamera/software_isp/debayer_egl.cpp | 113 ++++++++++++++++++++-
+ src/libcamera/software_isp/debayer_egl.h   |  25 ++++-
+ 3 files changed, 179 insertions(+), 4 deletions(-)
+
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index e613340..719cc9a 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -75,6 +75,15 @@ uniform float contrastExp;
+ uniform sampler2D lsc_tex;
+ #endif
+ 
++#if defined(ROW_FOLD)
++/*
++ * The texture holds ROW_FOLD frame rows per texture row (see
++ * DebayerEGL::inputRowFold()). fold.x is the frame's stride in bytes,
++ * fold.yz is 1 / the texture's size.
++ */
++uniform vec3 fold;
++#endif
++
+ float apply_contrast(float value)
+ {
+ 	// Apply simple S-curve
+@@ -129,6 +138,24 @@ void main(void)
+ 	 * of the group of the pixels.
+ 	 */
+ 	center_bytes.x = floor(center_bytes.x);
++
++#if defined(ROW_FOLD)
++	/*
++	 * Bytes and rows of the frame: the byte columns of the pixel and its
++	 * neighbours, clamped to the row as CLAMP_TO_EDGE does on a texture
++	 * of one frame row per row, and the frame rows above, at and below.
++	 * Each row becomes a texture row and an offset into it.
++	 */
++	vec3 fx = vec3(center_bytes.x - 1.0, center_bytes.x, center_bytes.x + 1.0);
++	fx.x -= (fract_x < THRESHOLD_L) ? 1.0 : 0.0;
++	fx.z += (fract_x > THRESHOLD_H) ? 1.0 : 0.0;
++	fx = clamp(fx, 0.0, fold.x - 1.0) * fold.y;
++
++	vec3 fy = clamp(center_bytes.y + vec3(-1.0, 0.0, 1.0), 0.0, tex_size.y - 1.0);
++	vec3 frow = floor((fy + 0.5) / ROW_FOLD);
++	vec3 fu = ((fy - frow * ROW_FOLD) * fold.x + 0.5) * fold.y;
++	vec3 fv = (frow + 0.5) * fold.z;
++#else
+ 	center_bytes *= tex_step;
+ 
+ 	xcoords = center_bytes.x + vec2(-tex_step.x, tex_step.x);
+@@ -147,6 +174,7 @@ void main(void)
+ 	 * byte forward.
+ 	 */
+ 	xcoords[1] += (fract_x > THRESHOLD_H) ? tex_step.x : 0.0;
++#endif
+ 
+ 	vec2 alternate = mod(center_pixel.xy + tex_bayer_first_red, 2.0);
+ 	bool even_col = alternate.x < 1.0;
+@@ -203,6 +231,22 @@ void main(void)
+ 	 *   patterns.z = (A0 + A1 + B0 + B1) / 4.0
+ 	 *   patterns.w = (D0 + D1 + D2 + D3) / 4.0
+ 	 */
++#if defined(ROW_FOLD)
++	/* i: byte column -1, 0, +1; j: frame row -1, 0, +1 */
++	#define fetchf(i, j) texture2D(tex_y, vec2(fx[i] + fu[j], fv[j])).r
++
++	float C = fetchf(1, 1);
++	vec4 patterns = vec4(
++		fetchf(1, 0),	/* A0: (0,-1) */
++		fetchf(0, 1),	/* B0: (-1,0) */
++		fetchf(0, 0),	/* D0: (-1,-1) */
++		fetchf(2, 0));	/* D1: (1,-1) */
++	vec4 temp = vec4(
++		fetchf(1, 2),	/* A1: (0,1) */
++		fetchf(2, 1),	/* B1: (1,0) */
++		fetchf(2, 2),	/* D3: (1,1) */
++		fetchf(0, 2));	/* D2: (-1,1) */
++#else
+ 	#define fetch(x, y) texture2D(tex_y, vec2(x, y)).r
+ 
+ 	float C = texture2D(tex_y, center_bytes).r;
+@@ -216,6 +260,7 @@ void main(void)
+ 		fetch(xcoords[1], center_bytes.y),	/* B1: (1,0) */
+ 		fetch(xcoords[1], ycoords[1]),		/* D3: (1,1) */
+ 		fetch(xcoords[0], ycoords[1]));		/* D2: (-1,1) */
++#endif
+ 	patterns = (patterns + temp) * 0.5;
+ 		/* .x = (A0 + A1) / 2.0, .y = (B0 + B1) / 2.0 */
+ 		/* .z = (D0 + D3) / 2.0, .w = (D1 + D2) / 2.0 */
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 41c0941..af343a6 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -12,6 +12,8 @@
+ #include <algorithm>
+ #include <assert.h>
+ #include <cmath>
++#include <numeric>
++#include <time.h>
+ #include <memory>
+ #include <span>
+ #include <stdlib.h>
+@@ -38,6 +40,17 @@ namespace libcamera {
+  * Implements an EGL shader based debayering solution.
+  */
+ 
++namespace {
++
++uint64_t nowNs()
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
++}
++
++} /* namespace */
++
+ /**
+  * \brief Construct a DebayerEGL object
+  * \param[in] stats Statistics processing object
+@@ -119,6 +132,7 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	textureUniformProjMatrix_ = glGetUniformLocation(programId_, "proj_matrix");
+ 
+ 	textureUniformLsc_ = glGetUniformLocation(programId_, "lsc_tex");
++	textureUniformFold_ = glGetUniformLocation(programId_, "fold");
+ 
+ 	LOG(Debayer, Debug) << "vertexIn " << attributeVertex_ << " textureIn " << attributeTexture_
+ 			    << " tex_y " << textureUniformBayerDataIn_
+@@ -136,6 +150,39 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	return 0;
+ }
+ 
++/*
++ * How many rows of the input frame to put in one row of the input texture.
++ *
++ * The GPU reads the input buffer in place (dma-buf import) only if its pitch
++ * suits the driver: freedreno (a5xx/a6xx) wants a linear R8 pitch that is a
++ * multiple of 64 bytes, others are similar. CSI-2 receivers that write the
++ * frame without row padding give e.g. 3600 bytes for 2880 RAW10 pixels
++ * (doha_android#317, Qualcomm CAMSS), so the import fails and every frame is
++ * copied with glTexSubImage2D instead. The rows lie back to back in memory,
++ * so a texture of 4 such rows per row has a pitch of 14400 bytes, which does
++ * import; the shader then finds each frame row in it (ROW_FOLD). The upload
++ * fallback uses the same layout, so the shader is the same either way.
++ */
++unsigned int DebayerEGL::inputRowFold() const
++{
++	constexpr unsigned int kPitchAlign = 64;
++	const unsigned int stride = inputConfig_.stride;
++
++	if (!stride || stride % kPitchAlign == 0)
++		return 1;
++
++	const unsigned int fold = kPitchAlign / std::gcd(stride, kPitchAlign);
++	GLint maxSize = 0;
++	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxSize);
++
++	if (height_ % fold || stride * fold > static_cast<unsigned int>(maxSize)) {
++		LOG(Debayer, Debug) << "Input stride " << stride << " can't be folded";
++		return 1;
++	}
++
++	return fold;
++}
++
+ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat)
+ {
+ 	std::span<const unsigned char> fragmentShaderData;
+@@ -228,6 +275,7 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 			fragmentShaderData = bayer_1x_packed_frag;
+ 			vertexShaderData = identity_vert;
+ 			shaderStridePixels_ = width_;
++			rowFold_ = inputRowFold();
+ 		}
+ 		break;
+ 	case libcamera::formats::SBGGR12_CSI2P:
+@@ -244,10 +292,18 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 			fragmentShaderData = bayer_1x_packed_frag;
+ 			vertexShaderData = identity_vert;
+ 			shaderStridePixels_ = width_;
++			rowFold_ = inputRowFold();
+ 		}
+ 		break;
+ 	};
+ 
++	if (rowFold_ > 1) {
++		egl_.pushEnv(shaderEnv, ("#define ROW_FOLD " + std::to_string(rowFold_) + ".0").c_str());
++		LOG(Debayer, Info)
++			<< "Input stride " << inputConfig_.stride << ": "
++			<< rowFold_ << " rows per texture row";
++	}
++
+ 	if (egl_.compileVertexShader(vertexShaderId_, vertexShaderData,
+ 				     shaderEnv)) {
+ 		LOG(Debayer, Error) << "Compile vertex shader fail";
+@@ -418,6 +474,10 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	GLfloat Step[] = { static_cast<float>(bytesPerPixel_) / (inputConfig_.stride - 1),
+ 			   1.0f / (height_ - 1) };
+ 	GLfloat Stride = (GLfloat)width_ / (shaderStridePixels_ / bytesPerPixel_);
++	/* Folded input texture: bytes per frame row, 1 / texture size */
++	GLfloat fold[] = { static_cast<GLfloat>(inputConfig_.stride),
++			   1.0f / (inputConfig_.stride * rowFold_),
++			   1.0f / (height_ / rowFold_) };
+ 	/*
+ 	 * Scale the whole input frame to the output (see viewScale()) and
+ 	 * centre it: the viewport is the input's size, the picture covers the
+@@ -478,6 +538,8 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	glUniform2fv(textureUniformStep_, 1, Step);
+ 	glUniform1f(textureUniformStrideFactor_, Stride);
+ 	glUniformMatrix4fv(textureUniformProjMatrix_, 1, GL_FALSE, projMatrix);
++	if (textureUniformFold_ != -1)
++		glUniform3fv(textureUniformFold_, 1, fold);
+ 
+ 	LOG(Debayer, Debug) << "vertexIn " << attributeVertex_ << " textureIn " << attributeTexture_
+ 			    << " tex_y " << textureUniformBayerDataIn_
+@@ -552,7 +614,8 @@ eGLImage *DebayerEGL::getCachedInputFrameBuffer(FrameBuffer *input, std::optiona
+ 			LOG(Debayer, Debug) << "Input cache " << inputBufferCount_ << " exceeded evicted entry";
+ 		}
+ 
+-		eglImageInCache_.emplace_back(fd, std::make_unique<eGLImage>(glFormat_, inputConfig_.stride / bytesPerPixel_, height_, inputConfig_.stride, GL_TEXTURE0, 0));
++		const unsigned int pitch = inputConfig_.stride * rowFold_;
++		eglImageInCache_.emplace_back(fd, std::make_unique<eGLImage>(glFormat_, pitch / bytesPerPixel_, height_ / rowFold_, pitch, GL_TEXTURE0, 0));
+ 		eglImageIn = eglImageInCache_.back().second.get();
+ 
+ 		if (egl_.createInputDMABufTexture2D(*eglImageIn, input->planes()[0].fd.get()) == 0)
+@@ -644,12 +707,13 @@ std::optional<Rectangle> DebayerEGL::scaledView() const
+ 	return Rectangle((width_ - size.width) / 2, (height_ - size.height) / 2, size);
+ }
+ 
+-int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer)
++int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer, uint64_t *inputDone)
+ {
+ 	eGLImage *eglImageIn;
+ 	eGLImage *eglImageOut;
+ 
+ 	eglImageIn = getCachedInputFrameBuffer(input, inMapped, inDmaSyncer);
++	*inputDone = nowNs();
+ 	if (!eglImageIn)
+ 		return -ENOMEM;
+ 	if (yuvOutput_) {
+@@ -850,6 +914,8 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ {
+ 	egl_.assertThread();
+ 	bench_.startFrame();
++	const uint64_t t0 = nowNs();
++	uint64_t t1, t2, t3, t4;
+ 
+ 	/* Copy metadata from the input buffer */
+ 	FrameMetadata &metadata = output->_d()->metadata();
+@@ -863,10 +929,13 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	half_ = output->_d()->halfSize() && !halfSize_.isNull();
+ 	output->_d()->setContentSize(half_ ? halfSize_ : outputSize_);
+ 
+-	if (debayerGPU(input, output, params, &inMapped, &inDmaSyncer)) {
++	if (debayerGPU(input, output, params, &inMapped, &inDmaSyncer, &t1)) {
+ 		LOG(Debayer, Error) << "debayerGPU failed";
+ 		goto error;
+ 	}
++	t2 = nowNs();
++	if (inMapped)
++		stageTimes_.uploads++;
+ 
+ 	for (unsigned int i = 0; i < output->planes().size(); i++)
+ 		metadata.planes()[i].bytesused = output->planes()[i].length;
+@@ -888,8 +957,10 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 		stats_->processFrame(frame, 0, inMapped.value());
+ 	}
+ 	inDmaSyncer.reset();
++	t3 = nowNs();
+ 
+ 	egl_.syncOutput();
++	t4 = nowNs();
+ 
+ 	/*
+ 	 * An NV12 picture goes to the CPU next (scaling, JPEG) in buffers that
+@@ -904,6 +975,7 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 		}
+ 	}
+ 
++	logStageTimes(t0, t1, t2, t3, t4, nowNs());
+ 	bench_.finishFrame();
+ 
+ 	outputBufferReady.emit(output);
+@@ -917,6 +989,39 @@ error:
+ 	return;
+ }
+ 
++/*
++ * Where the time of a frame goes, as a mean over 300 frames (about 10 s):
++ * the input (import, or mmap and upload when that fails), issuing the GL
++ * draws, the CPU statistics (every 4th frame, while the GPU runs), waiting
++ * for the GPU (glFinish), and the cache sync of the NV12 output.
++ */
++void DebayerEGL::logStageTimes(uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3,
++			       uint64_t t4, uint64_t t5)
++{
++	constexpr unsigned int kFrames = 300;
++	StageTimes &st = stageTimes_;
++
++	st.input += t1 - t0;
++	st.submit += t2 - t1;
++	st.stats += t3 - t2;
++	st.wait += t4 - t3;
++	st.outSync += t5 - t4;
++	st.total += t5 - t0;
++	if (++st.frames < kFrames)
++		return;
++
++	auto ms = [&](uint64_t ns) { return static_cast<double>(ns) / st.frames / 1e6; };
++	LOG(Debayer, Info)
++		<< "GPU ISP ms/frame over " << st.frames << " frames ("
++		<< st.uploads << " uploaded): input " << ms(st.input)
++		<< ", draw calls " << ms(st.submit)
++		<< ", stats " << ms(st.stats)
++		<< ", GPU wait " << ms(st.wait)
++		<< ", output sync " << ms(st.outSync)
++		<< ", total " << ms(st.total);
++	st = {};
++}
++
+ int DebayerEGL::start()
+ {
+ 	GLint maxTextureImageUnits;
+@@ -931,6 +1036,8 @@ int DebayerEGL::start()
+ 	if (yuvOutput_ && initYuvShaders())
+ 		return -ENODEV;
+ 
++	stageTimes_ = {};
++	rowFold_ = 1;
+ 	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+ 		return -EINVAL;
+ 
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 2121b56..96449fd 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -70,7 +70,10 @@ private:
+ 	int getShaderVariableLocations();
+ 	float viewScale(bool half) const;
+ 	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
+-	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
++	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer, uint64_t *inputDone);
++	unsigned int inputRowFold() const;
++	void logStageTimes(uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3,
++			   uint64_t t4, uint64_t t5);
+ 
+ 	eGLImage *getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer);
+ 	eGLImage *getCachedOutputFrameBuffer(FrameBuffer *output);
+@@ -157,6 +160,26 @@ private:
+ 	GLint glFormat_;
+ 	unsigned int bytesPerPixel_;
+ 	uint32_t shaderStridePixels_;
++
++	/*
++	 * The input texture: rowFold_ rows of the frame per texture row, so
++	 * that the texture's pitch suits the GPU's import rules (see start())
++	 */
++	unsigned int rowFold_ = 1;
++	GLint textureUniformFold_;
++
++	/* Where a frame's time goes, logged now and then */
++	struct StageTimes {
++		uint64_t input = 0;
++		uint64_t submit = 0;
++		uint64_t stats = 0;
++		uint64_t wait = 0;
++		uint64_t outSync = 0;
++		uint64_t total = 0;
++		unsigned int frames = 0;
++		unsigned int uploads = 0;
++	};
++	StageTimes stageTimes_;
+ };
+ 
+ } /* namespace libcamera */
+-- 
+2.53.0
+

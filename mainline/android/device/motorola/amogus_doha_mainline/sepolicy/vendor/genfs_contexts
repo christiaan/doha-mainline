@@ -56,3 +56,9 @@ genfscon sysfs /devices/platform/soc@0/6080000.remoteproc/wakeup u:object_r:sysf
 genfscon sysfs /devices/platform/soc@0/ab00000.remoteproc/wakeup u:object_r:sysfs_wakeup:s0
 genfscon sysfs /devices/platform/soc@0/b300000.remoteproc/wakeup u:object_r:sysfs_wakeup:s0
 genfscon sysfs /devices/platform/soc@0/c800000.wifi/wakeup u:object_r:sysfs_wakeup:s0
+
+# Camera (#239): CAMSS with its media and video nodes, the CCI with the sensor
+# and its subdevice, and the module that switches both on
+genfscon sysfs /devices/platform/soc@0/5c00020.camss u:object_r:sysfs_camera:s0
+genfscon sysfs /devices/platform/soc@0/5c0c000.cci u:object_r:sysfs_camera:s0
+genfscon sysfs /module/motorola_doha_camera u:object_r:sysfs_doha_camera:s0

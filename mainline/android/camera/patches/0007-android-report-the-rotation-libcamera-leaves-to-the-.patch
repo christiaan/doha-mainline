@@ -1,0 +1,205 @@
+From 7d4804155cf6986413fa0c27615c9c3a71b196c6 Mon Sep 17 00:00:00 2001
+From: Mateus Seiboth <mateusseiboth@gmail.com>
+Date: Wed, 9 Dec 2026 15:22:06 -0400
+Subject: [PATCH] android: report the rotation libcamera leaves to the
+ framework
+
+The HAL reports ANDROID_SENSOR_ORIENTATION from the sensor's mounting
+rotation, but libcamera already turns the images upright with the
+sensor flips when it can. A front OV5693 mounted upside down (Surface
+Pro 9) came out upside down: libcamera flipped it, then Android turned
+it by 180 degrees again.
+
+And when the sensor cannot flip (the rear OV13858 of the same tablet),
+the default request for upright images comes back Adjusted from
+validate(), which the HAL treats as an error in configureStreams() and
+while listing the stream resolutions.
+
+Ask libcamera at initialization which orientation it delivers for an
+upright request, report only that rotation, and ask for that same
+orientation in every configuration the HAL makes.
+
+Reported in issue #130 of android_device_pc_x86_64.
+
+(cherry picked from commit 677c739e5ac44bc7a5cf82f0a9351ad7bcad43c6)
+---
+ src/android/camera_capabilities.cpp |  8 ++++-
+ src/android/camera_capabilities.h   |  6 +++-
+ src/android/camera_device.cpp       | 52 ++++++++++++++++++++++++++++-
+ src/android/camera_device.h         |  2 ++
+ 4 files changed, 65 insertions(+), 3 deletions(-)
+
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index e8eb896e..c4aa99a3 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -402,10 +402,12 @@ void CameraCapabilities::computeHwLevel(
+ }
+ 
+ int CameraCapabilities::initialize(std::shared_ptr<Camera> camera,
+-				   int orientation, int facing)
++				   int orientation, int facing,
++				   Orientation imageOrientation)
+ {
+ 	camera_ = camera;
+ 	orientation_ = orientation;
++	imageOrientation_ = imageOrientation;
+ 	facing_ = facing;
+ 	rawStreamAvailable_ = false;
+ 	maxFrameDuration_ = 0;
+@@ -439,6 +441,7 @@ CameraCapabilities::initializeYUVResolutions(const PixelFormat &pixelFormat,
+ 		LOG(HAL, Error) << "Failed to get supported YUV resolutions";
+ 		return supportedResolutions;
+ 	}
++	cameraConfig->orientation = imageOrientation_;
+ 
+ 	StreamConfiguration &cfg = cameraConfig->at(0);
+ 
+@@ -470,6 +473,7 @@ CameraCapabilities::initializeRawResolutions(const PixelFormat &pixelFormat)
+ 		LOG(HAL, Error) << "Failed to get supported Raw resolutions";
+ 		return supportedResolutions;
+ 	}
++	cameraConfig->orientation = imageOrientation_;
+ 
+ 	StreamConfiguration &cfg = cameraConfig->at(0);
+ 	const StreamFormats &formats = cfg.formats();
+@@ -496,6 +500,7 @@ int CameraCapabilities::initializeStreamConfigurations()
+ 		LOG(HAL, Error) << "Failed to get maximum resolution";
+ 		return -EINVAL;
+ 	}
++	cameraConfig->orientation = imageOrientation_;
+ 	StreamConfiguration &cfg = cameraConfig->at(0);
+ 
+ 	/*
+@@ -781,6 +786,7 @@ int CameraCapabilities::initializeStaticMetadata()
+ 		staticMetadata_.reset();
+ 		return -ENODEV;
+ 	}
++	cameraConfig->orientation = imageOrientation_;
+ 
+ 	int ret = camera_->configure(cameraConfig.get());
+ 	if (ret) {
+diff --git a/src/android/camera_capabilities.h b/src/android/camera_capabilities.h
+index 56ac1efe..85789906 100644
+--- a/src/android/camera_capabilities.h
++++ b/src/android/camera_capabilities.h
+@@ -17,6 +17,7 @@
+ #include <libcamera/camera.h>
+ #include <libcamera/formats.h>
+ #include <libcamera/geometry.h>
++#include <libcamera/orientation.h>
+ 
+ #include "camera_metadata.h"
+ 
+@@ -26,10 +27,12 @@ public:
+ 	CameraCapabilities() = default;
+ 
+ 	int initialize(std::shared_ptr<libcamera::Camera> camera,
+-		       int orientation, int facing);
++		       int orientation, int facing,
++		       libcamera::Orientation imageOrientation);
+ 
+ 	CameraMetadata *staticMetadata() const { return staticMetadata_.get(); }
+ 	libcamera::PixelFormat toPixelFormat(int format) const;
++	libcamera::Orientation imageOrientation() const { return imageOrientation_; }
+ 	unsigned int maxJpegBufferSize() const { return maxJpegBufferSize_; }
+ 
+ 	std::unique_ptr<CameraMetadata> requestTemplateManual() const;
+@@ -70,6 +73,7 @@ private:
+ 
+ 	int facing_;
+ 	int orientation_;
++	libcamera::Orientation imageOrientation_ = libcamera::Orientation::Rotate0;
+ 	bool rawStreamAvailable_;
+ 	int64_t maxFrameDuration_;
+ 	camera_metadata_enum_android_info_supported_hardware_level hwLevel_;
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index f9b97d10..7532609c 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -25,6 +25,7 @@
+ #include <libcamera/color_space.h>
+ #include <libcamera/formats.h>
+ #include <libcamera/geometry.h>
++#include <libcamera/orientation.h>
+ #include <libcamera/property_ids.h>
+ 
+ #include "libcamera/internal/formats.h"
+@@ -381,7 +382,55 @@ int CameraDevice::initialize(const CameraConfigData *cameraConfigData)
+ 		orientation_ = 0;
+ 	}
+ 
+-	return capabilities_.initialize(camera_, orientation_, facing_);
++	/*
++	 * libcamera turns the images upright with the sensor flips when it
++	 * can, and Android turns them again by ANDROID_SENSOR_ORIENTATION.
++	 * Report only the rotation libcamera leaves to do, and ask for that
++	 * orientation in every configuration: a request for upright images
++	 * that libcamera cannot meet comes back Adjusted, which the HAL
++	 * treats as a failure.
++	 */
++	const Orientation imageOrientation = deliveredOrientation();
++	switch (imageOrientation) {
++	case Orientation::Rotate0:
++		orientation_ = 0;
++		break;
++	case Orientation::Rotate90:
++		orientation_ = 270;
++		break;
++	case Orientation::Rotate180:
++		orientation_ = 180;
++		break;
++	case Orientation::Rotate270:
++		orientation_ = 90;
++		break;
++	default:
++		LOG(HAL, Warning)
++			<< "Images come " << imageOrientation
++			<< ", reporting orientation " << orientation_;
++		break;
++	}
++
++	return capabilities_.initialize(camera_, orientation_, facing_,
++					imageOrientation);
++}
++
++/*
++ * The orientation of the images the camera delivers when asked for upright
++ * ones: what remains of the mounting rotation after the sensor flips.
++ */
++Orientation CameraDevice::deliveredOrientation() const
++{
++	std::unique_ptr<CameraConfiguration> config =
++		camera_->generateConfiguration({ StreamRole::Viewfinder });
++	if (!config)
++		return Orientation::Rotate0;
++
++	config->orientation = Orientation::Rotate0;
++	if (config->validate() == CameraConfiguration::Invalid)
++		return Orientation::Rotate0;
++
++	return config->orientation;
+ }
+ 
+ /*
+@@ -550,6 +599,7 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 		LOG(HAL, Error) << "Failed to generate camera configuration";
+ 		return -EINVAL;
+ 	}
++	config->orientation = capabilities_.imageOrientation();
+ 
+ 	/*
+ 	 * Clear and remove any existing configuration from previous calls, and
+diff --git a/src/android/camera_device.h b/src/android/camera_device.h
+index 194ca303..57bbcc45 100644
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -84,6 +84,8 @@ private:
+ 
+ 	void stop() LIBCAMERA_TSA_EXCLUDES(stateMutex_);
+ 
++	libcamera::Orientation deliveredOrientation() const;
++
+ 	std::unique_ptr<HALFrameBuffer>
+ 	createFrameBuffer(const buffer_handle_t camera3buffer,
+ 			  libcamera::PixelFormat pixelFormat,

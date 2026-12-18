@@ -1,0 +1,4887 @@
+From ffb24709a49dad0813a724ab872016ecc0f02910 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 20:20:31 +0000
+Subject: [PATCH] Update to upstream libcamera 8b48f906
+
+The software ISP path was measured on the Moto G8 Plus with this version,
+8b48f906ecdd66c3e00b24394856163a17320510, 73
+commits after 0.8.0. Those commits also make the AGC respect the frame
+duration limits, which Android's frame rate ranges need.
+
+Only the directories that are built for the phone; the rest stays at 0.8.0.
+---
+ README.rst                                    |   2 +-
+ include/libcamera/geometry.h                  |   8 +-
+ include/libcamera/ipa/meson.build             |   1 +
+ include/libcamera/ipa/rppx1.mojom             |  40 +
+ include/libcamera/meson.build                 |   3 +-
+ include/linux/README                          |   4 -
+ include/linux/local/linux/drm_fourcc.h        | 123 +++
+ include/linux/local/linux/media-bus-format.h  |  12 +
+ include/linux/local/linux/media.h             |  10 +
+ include/linux/local/linux/v4l2-controls.h     |  12 +
+ include/linux/local/linux/v4l2-subdev.h       |  14 +
+ include/linux/local/linux/videodev2.h         |  23 +
+ include/linux/upstream/linux/README           |   4 +
+ .../linux/{ => upstream/linux}/bcm2835-isp.h  |   0
+ include/linux/{ => upstream/linux}/bits.h     |   0
+ include/linux/{ => upstream/linux}/dma-buf.h  |   0
+ include/linux/{ => upstream/linux}/dma-heap.h |   0
+ include/linux/{ => upstream/linux}/drm.h      |   7 +
+ .../linux/{ => upstream/linux}/drm_fourcc.h   | 359 ++++++---
+ include/linux/{ => upstream/linux}/drm_mode.h |  13 +
+ include/linux/{ => upstream/linux}/dw100.h    |   0
+ .../linux/{ => upstream/linux}/intel-ipu3.h   |   0
+ .../{ => upstream/linux}/media-bus-format.h   |   4 -
+ include/linux/{ => upstream/linux}/media.h    |   1 -
+ .../linux}/media/arm/mali-c55-config.h        |   2 +
+ .../linux/media/dreamchip/rppx1-config.h      | 730 ++++++++++++++++++
+ .../{ => upstream/linux}/media/v4l2-isp.h     |   0
+ .../{ => upstream/linux}/rkisp1-config.h      | 113 ++-
+ include/linux/{ => upstream/linux}/stddef.h   |   0
+ include/linux/{ => upstream/linux}/udmabuf.h  |   0
+ .../linux/{ => upstream/linux}/v4l2-common.h  |   0
+ .../{ => upstream/linux}/v4l2-controls.h      |  27 +-
+ .../{ => upstream/linux}/v4l2-mediabus.h      |   0
+ .../linux/{ => upstream/linux}/v4l2-subdev.h  |   5 -
+ .../linux/{ => upstream/linux}/videodev2.h    |  17 +-
+ meson.build                                   |   7 +-
+ meson_options.txt                             |   7 +-
+ src/ipa/libipa/agc.cpp                        | 304 +++++---
+ src/ipa/libipa/agc.h                          |  19 +-
+ src/ipa/libipa/agc_mean_luminance.cpp         | 243 +++---
+ src/ipa/libipa/agc_mean_luminance.h           |  26 +-
+ src/ipa/libipa/awb.cpp                        |  12 +-
+ src/ipa/libipa/awb_bayes.cpp                  |   2 +-
+ src/ipa/libipa/camera_sensor_helper.cpp       | 189 +++--
+ src/ipa/libipa/camera_sensor_helper.h         |  14 +-
+ src/ipa/libipa/ccm.cpp                        |   2 +-
+ src/ipa/libipa/ccm.h                          |   4 +-
+ src/ipa/libipa/exposure_mode_helper.cpp       |  85 +-
+ src/ipa/libipa/exposure_mode_helper.h         |  18 +-
+ src/ipa/libipa/fixedpoint.cpp                 |   7 +-
+ src/ipa/libipa/fixedpoint.h                   |  28 +-
+ src/ipa/libipa/gamma.cpp                      |  85 +-
+ src/ipa/libipa/gamma.h                        |  17 +-
+ src/ipa/libipa/histogram.cpp                  |  10 +
+ src/ipa/libipa/histogram.h                    |   1 +
+ src/ipa/libipa/lux.cpp                        | 136 +++-
+ src/ipa/libipa/lux.h                          |  36 +-
+ src/ipa/libipa/quantized.cpp                  |  10 +-
+ src/ipa/libipa/quantized.h                    |  14 +-
+ src/ipa/meson.build                           |   1 +
+ src/ipa/softisp/ipa_context.h                 |   1 -
+ src/ipa/softisp/softisp.cpp                   |   3 +-
+ src/libcamera/control_ids_core.yaml           |   2 +-
+ src/libcamera/pipeline/simple/simple.cpp      |   1 +
+ src/libcamera/sensor/camera_sensor_legacy.cpp |   4 +-
+ .../sensor/camera_sensor_properties.cpp       |  40 +
+ src/libcamera/sensor/camera_sensor_raw.cpp    |   4 +-
+ 67 files changed, 2213 insertions(+), 653 deletions(-)
+ create mode 100644 include/libcamera/ipa/rppx1.mojom
+ delete mode 100644 include/linux/README
+ create mode 100644 include/linux/local/linux/drm_fourcc.h
+ create mode 100644 include/linux/local/linux/media-bus-format.h
+ create mode 100644 include/linux/local/linux/media.h
+ create mode 100644 include/linux/local/linux/v4l2-controls.h
+ create mode 100644 include/linux/local/linux/v4l2-subdev.h
+ create mode 100644 include/linux/local/linux/videodev2.h
+ create mode 100644 include/linux/upstream/linux/README
+ rename include/linux/{ => upstream/linux}/bcm2835-isp.h (100%)
+ rename include/linux/{ => upstream/linux}/bits.h (100%)
+ rename include/linux/{ => upstream/linux}/dma-buf.h (100%)
+ rename include/linux/{ => upstream/linux}/dma-heap.h (100%)
+ rename include/linux/{ => upstream/linux}/drm.h (99%)
+ rename include/linux/{ => upstream/linux}/drm_fourcc.h (88%)
+ rename include/linux/{ => upstream/linux}/drm_mode.h (99%)
+ rename include/linux/{ => upstream/linux}/dw100.h (100%)
+ rename include/linux/{ => upstream/linux}/intel-ipu3.h (100%)
+ rename include/linux/{ => upstream/linux}/media-bus-format.h (98%)
+ rename include/linux/{ => upstream/linux}/media.h (99%)
+ rename include/linux/{ => upstream/linux}/media/arm/mali-c55-config.h (99%)
+ create mode 100644 include/linux/upstream/linux/media/dreamchip/rppx1-config.h
+ rename include/linux/{ => upstream/linux}/media/v4l2-isp.h (100%)
+ rename include/linux/{ => upstream/linux}/rkisp1-config.h (93%)
+ rename include/linux/{ => upstream/linux}/stddef.h (100%)
+ rename include/linux/{ => upstream/linux}/udmabuf.h (100%)
+ rename include/linux/{ => upstream/linux}/v4l2-common.h (100%)
+ rename include/linux/{ => upstream/linux}/v4l2-controls.h (99%)
+ rename include/linux/{ => upstream/linux}/v4l2-mediabus.h (100%)
+ rename include/linux/{ => upstream/linux}/v4l2-subdev.h (98%)
+ rename include/linux/{ => upstream/linux}/videodev2.h (98%)
+
+diff --git a/README.rst b/README.rst
+index 72bae182..69a91ed6 100644
+--- a/README.rst
++++ b/README.rst
+@@ -83,7 +83,7 @@ for cam: [optional]
+ 
+         - libdrm-dev: Enables the KMS sink
+         - libjpeg-dev: Enables MJPEG on the SDL sink
+-        - libsdl2-dev: Enables the SDL sink
++        - libsdl3-dev: Enables the SDL sink
+         - libtiff-dev: Enables writing DNG
+ 
+ for qcam: [optional]
+diff --git a/include/libcamera/geometry.h b/include/libcamera/geometry.h
+index 572a07e2..d2034838 100644
+--- a/include/libcamera/geometry.h
++++ b/include/libcamera/geometry.h
+@@ -204,22 +204,22 @@ std::ostream &operator<<(std::ostream &out, const Size &s);
+ class SizeRange
+ {
+ public:
+-	SizeRange()
++	constexpr SizeRange()
+ 		: hStep(0), vStep(0)
+ 	{
+ 	}
+ 
+-	SizeRange(const Size &size)
++	constexpr SizeRange(const Size &size)
+ 		: min(size), max(size), hStep(1), vStep(1)
+ 	{
+ 	}
+ 
+-	SizeRange(const Size &minSize, const Size &maxSize)
++	constexpr SizeRange(const Size &minSize, const Size &maxSize)
+ 		: min(minSize), max(maxSize), hStep(1), vStep(1)
+ 	{
+ 	}
+ 
+-	SizeRange(const Size &minSize, const Size &maxSize,
++	constexpr SizeRange(const Size &minSize, const Size &maxSize,
+ 		  unsigned int hstep, unsigned int vstep)
+ 		: min(minSize), max(maxSize), hStep(hstep), vStep(vstep)
+ 	{
+diff --git a/include/libcamera/ipa/meson.build b/include/libcamera/ipa/meson.build
+index fb518526..7dcefc8b 100644
+--- a/include/libcamera/ipa/meson.build
++++ b/include/libcamera/ipa/meson.build
+@@ -65,6 +65,7 @@ libcamera_ipa_headers += custom_target('core_ipa_serializer_h',
+ pipeline_ipa_mojom_mapping = {
+     'ipu3': 'ipu3.mojom',
+     'mali-c55': 'mali-c55.mojom',
++    'rcar-gen4': 'rppx1.mojom',
+     'rkisp1': 'rkisp1.mojom',
+     'rpi/pisp': 'raspberrypi.mojom',
+     'rpi/vc4': 'raspberrypi.mojom',
+diff --git a/include/libcamera/ipa/rppx1.mojom b/include/libcamera/ipa/rppx1.mojom
+new file mode 100644
+index 00000000..6d280b9e
+--- /dev/null
++++ b/include/libcamera/ipa/rppx1.mojom
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++
++/*
++ * \todo Document the interface and remove the related EXCLUDE_PATTERNS entry.
++ */
++
++module ipa.rppx1;
++
++import "include/libcamera/ipa/core.mojom";
++
++struct IPAConfigInfo {
++	libcamera.IPACameraSensorInfo sensorInfo;
++	libcamera.ControlInfoMap sensorControls;
++};
++
++interface IPARppX1Interface {
++	init(libcamera.IPASettings settings,
++	     libcamera.IPACameraSensorInfo sensorInfo,
++	     libcamera.ControlInfoMap sensorControls)
++		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
++	start() => (int32 ret);
++	stop();
++
++	configure(IPAConfigInfo configInfo)
++		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
++
++	mapBuffers(array<libcamera.IPABuffer> buffers);
++	unmapBuffers(array<uint32> ids);
++
++	[async] queueRequest(uint32 frame, libcamera.ControlList reqControls);
++	[async] computeParams(uint32 frame, uint32 bufferId);
++	[async] processStats(uint32 frame, uint32 bufferId,
++			     libcamera.ControlList sensorControls);
++};
++
++interface IPARppX1EventInterface {
++	paramsComputed(uint32 frame, uint32 bytesused);
++	setSensorControls(uint32 frame, libcamera.ControlList sensorControls);
++	metadataReady(uint32 frame, libcamera.ControlList metadata);
++};
+diff --git a/include/libcamera/meson.build b/include/libcamera/meson.build
+index 30ea76f9..5d1e3488 100644
+--- a/include/libcamera/meson.build
++++ b/include/libcamera/meson.build
+@@ -103,7 +103,8 @@ formats_h = custom_target('formats_h',
+                           input : files(
+                               '../../src/libcamera/formats.yaml',
+                               'formats.h.in',
+-                              '../linux/drm_fourcc.h'
++                              '../linux/upstream/linux/drm_fourcc.h',
++                              '../linux/local/linux/drm_fourcc.h',
+                           ),
+                           output : 'formats.h',
+                           command : [gen_formats, '-o', '@OUTPUT@', '@INPUT@'],
+diff --git a/include/linux/README b/include/linux/README
+deleted file mode 100644
+index 9303e0f1..00000000
+--- a/include/linux/README
++++ /dev/null
+@@ -1,4 +0,0 @@
+-# SPDX-License-Identifier: CC0-1.0
+-
+-Files in this directory are imported from v7.1 of the Linux kernel. Do not
+-modify them manually.
+diff --git a/include/linux/local/linux/drm_fourcc.h b/include/linux/local/linux/drm_fourcc.h
+new file mode 100644
+index 00000000..e8a3cb43
+--- /dev/null
++++ b/include/linux/local/linux/drm_fourcc.h
+@@ -0,0 +1,123 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Copyright (C) 2026, Ideas on Board Oy
++ */
++
++#pragma once
++
++#include_next <linux/drm_fourcc.h>
++
++/* ========================================================================== */
++/* DRM formats */
++
++/* Compressed formats */
++#define DRM_FORMAT_MJPEG	fourcc_code('M', 'J', 'P', 'G') /* Motion-JPEG */
++
++/*
++ * Bayer formats
++ *
++ * Bayer formats contain green, red and blue components, with alternating lines
++ * of red and green, and blue and green pixels in different orders. For each
++ * block of 2x2 pixels there is one pixel with a red filter, two with a green
++ * filter, and one with a blue filter. The filters can be arranged in different
++ * patterns.
++ *
++ * For example, RGGB:
++ *     row0: RGRGRGRG...
++ *     row1: GBGBGBGB...
++ *     row3: RGRGRGRG...
++ *     row4: GBGBGBGB...
++ *     ...
++ *
++ * Vendors have different methods to pack the sampling formats to increase data
++ * density. For this reason the fourcc only describes pixel sample size and the
++ * filter pattern for each block of 2x2 pixels. A modifier is needed to
++ * describe the memory layout.
++ *
++ * In addition to vendor modifiers for memory layout DRM_FORMAT_MOD_LINEAR may
++ * be used to describe a layout where all samples are placed consecutively in
++ * memory. If the sample does not fit inside a single byte, the sample storage
++ * is extended to the minimum number of (little endian) bytes that can hold the
++ * sample and any unused most-significant bits are defined as padding.
++ *
++ * For example, SRGGB10:
++ * Each 10-bit sample is contained in 2 consecutive little endian bytes, where
++ * the 6 most-significant bits are unused.
++ */
++
++/* 8-bit Bayer formats */
++#define DRM_FORMAT_SRGGB8	fourcc_code('R', 'G', 'G', 'B')
++#define DRM_FORMAT_SGRBG8	fourcc_code('G', 'R', 'B', 'G')
++#define DRM_FORMAT_SGBRG8	fourcc_code('G', 'B', 'R', 'G')
++#define DRM_FORMAT_SBGGR8	fourcc_code('B', 'A', '8', '1')
++
++/* 10-bit Bayer formats */
++#define DRM_FORMAT_SRGGB10	fourcc_code('R', 'G', '1', '0')
++#define DRM_FORMAT_SGRBG10	fourcc_code('B', 'A', '1', '0')
++#define DRM_FORMAT_SGBRG10	fourcc_code('G', 'B', '1', '0')
++#define DRM_FORMAT_SBGGR10	fourcc_code('B', 'G', '1', '0')
++
++/* 12-bit Bayer formats */
++#define DRM_FORMAT_SRGGB12	fourcc_code('R', 'G', '1', '2')
++#define DRM_FORMAT_SGRBG12	fourcc_code('B', 'A', '1', '2')
++#define DRM_FORMAT_SGBRG12	fourcc_code('G', 'B', '1', '2')
++#define DRM_FORMAT_SBGGR12	fourcc_code('B', 'G', '1', '2')
++
++/* 14-bit Bayer formats */
++#define DRM_FORMAT_SRGGB14	fourcc_code('R', 'G', '1', '4')
++#define DRM_FORMAT_SGRBG14	fourcc_code('B', 'A', '1', '4')
++#define DRM_FORMAT_SGBRG14	fourcc_code('G', 'B', '1', '4')
++#define DRM_FORMAT_SBGGR14	fourcc_code('B', 'G', '1', '4')
++
++/* 16-bit Bayer formats */
++#define DRM_FORMAT_SRGGB16	fourcc_code('R', 'G', 'B', '6')
++#define DRM_FORMAT_SGRBG16	fourcc_code('G', 'R', '1', '6')
++#define DRM_FORMAT_SGBRG16	fourcc_code('G', 'B', '1', '6')
++#define DRM_FORMAT_SBGGR16	fourcc_code('B', 'Y', 'R', '2')
++
++
++/* ========================================================================== */
++/* DRM format modifiers */
++
++#define DRM_FORMAT_MOD_VENDOR_MIPI 0x0b
++#define DRM_FORMAT_MOD_VENDOR_RPI 0x0c
++
++/*
++ * IPU3 Bayer packing layout
++ *
++ * The IPU3 raw Bayer formats use a custom packing layout where there are no
++ * gaps between each 10-bit sample. It packs 25 pixels into 32 bytes leaving
++ * the 6 most significant bits in the last byte unused. The format is little
++ * endian.
++ */
++#define IPU3_FORMAT_MOD_PACKED fourcc_mod_code(INTEL, 13)
++
++/* Mobile Industry Processor Interface (MIPI) modifiers */
++
++/*
++ * MIPI CSI-2 packing layout
++ *
++ * The CSI-2 RAW formats (for example Bayer) use a different packing layout
++ * depenindg on the sample size.
++ *
++ * - 10-bits per sample
++ *   Every four consecutive samples are packed into 5 bytes. Each of the first 4
++ *   bytes contain the 8 high order bits of the pixels, and the 5th byte
++ *   contains the 2 least-significant bits of each pixel, in the same order.
++ *
++ * - 12-bits per sample
++ *   Every two consecutive samples are packed into three bytes. Each of the
++ *   first two bytes contain the 8 high order bits of the pixels, and the third
++ *   byte contains the four least-significant bits of each pixel, in the same
++ *   order.
++ *
++ * - 14-bits per sample
++ *   Every four consecutive samples are packed into seven bytes. Each of the
++ *   first four bytes contain the eight high order bits of the pixels, and the
++ *   three following bytes contains the six least-significant bits of each
++ *   pixel, in the same order.
++ */
++#define MIPI_FORMAT_MOD_CSI2_PACKED fourcc_mod_code(MIPI, 1)
++
++#define PISP_FORMAT_MOD_COMPRESS_MODE1 fourcc_mod_code(RPI, 1)
++#define PISP_FORMAT_MOD_COMPRESS_MODE2 fourcc_mod_code(RPI, 2)
+diff --git a/include/linux/local/linux/media-bus-format.h b/include/linux/local/linux/media-bus-format.h
+new file mode 100644
+index 00000000..13b993c4
+--- /dev/null
++++ b/include/linux/local/linux/media-bus-format.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Copyright (C) 2026, Ideas on Board Oy
++ */
++
++#pragma once
++
++#include_next <linux/media-bus-format.h>
++
++/* Specific metadata formats. Next is 0x9003. */
++#define MEDIA_BUS_FMT_CCS_EMBEDDED		0x9001
++#define MEDIA_BUS_FMT_OV2740_EMBEDDED		0x9002
+diff --git a/include/linux/local/linux/media.h b/include/linux/local/linux/media.h
+new file mode 100644
+index 00000000..42659a9e
+--- /dev/null
++++ b/include/linux/local/linux/media.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Copyright (C) 2026, Ideas on Board Oy
++ */
++
++#pragma once
++
++#include_next <linux/media.h>
++
++#define MEDIA_PAD_FL_INTERNAL			(1U << 3)
+diff --git a/include/linux/local/linux/v4l2-controls.h b/include/linux/local/linux/v4l2-controls.h
+new file mode 100644
+index 00000000..1ffc0b74
+--- /dev/null
++++ b/include/linux/local/linux/v4l2-controls.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: ((GPL-2.0+ WITH Linux-syscall-note) OR BSD-3-Clause) */
++/*
++ * Copyright (C) 2026, Ideas on Board Oy
++ */
++
++#pragma once
++
++#include_next <linux/v4l2-controls.h>
++
++/* The base for the bcm2835-isp driver controls.
++ * We reserve 16 controls for this driver. */
++#define V4L2_CID_USER_BCM2835_ISP_BASE		(V4L2_CID_USER_BASE + 0x10e0)
+diff --git a/include/linux/local/linux/v4l2-subdev.h b/include/linux/local/linux/v4l2-subdev.h
+new file mode 100644
+index 00000000..4e7274a9
+--- /dev/null
++++ b/include/linux/local/linux/v4l2-subdev.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Copyright (C) 2026, Ideas on Board Oy
++ */
++
++#pragma once
++
++#include_next <linux/v4l2-subdev.h>
++
++/*
++ * Is the route immutable? The ACTIVE flag of an immutable route may not be
++ * unset.
++ */
++#define V4L2_SUBDEV_ROUTE_FL_IMMUTABLE		(1U << 1)
+diff --git a/include/linux/local/linux/videodev2.h b/include/linux/local/linux/videodev2.h
+new file mode 100644
+index 00000000..aaa335e2
+--- /dev/null
++++ b/include/linux/local/linux/videodev2.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: ((GPL-2.0+ WITH Linux-syscall-note) OR BSD-3-Clause) */
++/*
++ * Copyright (C) 2026, Ideas on Board Oy
++ */
++
++#pragma once
++
++#include_next <linux/videodev2.h>
++
++#define V4L2_META_FMT_SENSOR_DATA v4l2_fourcc('S', 'E', 'N', 'S') /* Sensor Ancillary metadata */
++#define V4L2_META_FMT_BCM2835_ISP_STATS v4l2_fourcc('B', 'S', 'T', 'A') /* BCM2835 ISP image statistics output */
++
++/*
++ * Line-based metadata formats. Remember to update v4l_fill_fmtdesc() when
++ * adding new ones!
++ */
++#define V4L2_META_FMT_GENERIC_8		v4l2_fourcc('M', 'E', 'T', '8') /* Generic 8-bit metadata */
++#define V4L2_META_FMT_GENERIC_CSI2_10	v4l2_fourcc('M', 'C', '1', 'A') /* 10-bit CSI-2 packed 8-bit metadata */
++#define V4L2_META_FMT_GENERIC_CSI2_12	v4l2_fourcc('M', 'C', '1', 'C') /* 12-bit CSI-2 packed 8-bit metadata */
++#define V4L2_META_FMT_GENERIC_CSI2_14	v4l2_fourcc('M', 'C', '1', 'E') /* 14-bit CSI-2 packed 8-bit metadata */
++#define V4L2_META_FMT_GENERIC_CSI2_16	v4l2_fourcc('M', 'C', '1', 'G') /* 16-bit CSI-2 packed 8-bit metadata */
++#define V4L2_META_FMT_GENERIC_CSI2_20	v4l2_fourcc('M', 'C', '1', 'K') /* 20-bit CSI-2 packed 8-bit metadata */
++#define V4L2_META_FMT_GENERIC_CSI2_24	v4l2_fourcc('M', 'C', '1', 'O') /* 24-bit CSI-2 packed 8-bit metadata */
+diff --git a/include/linux/upstream/linux/README b/include/linux/upstream/linux/README
+new file mode 100644
+index 00000000..b086e009
+--- /dev/null
++++ b/include/linux/upstream/linux/README
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: CC0-1.0
++
++Files in this directory are imported from v7.4-rc3 of the Linux kernel. Do not
++modify them manually.
+diff --git a/include/linux/bcm2835-isp.h b/include/linux/upstream/linux/bcm2835-isp.h
+similarity index 100%
+rename from include/linux/bcm2835-isp.h
+rename to include/linux/upstream/linux/bcm2835-isp.h
+diff --git a/include/linux/bits.h b/include/linux/upstream/linux/bits.h
+similarity index 100%
+rename from include/linux/bits.h
+rename to include/linux/upstream/linux/bits.h
+diff --git a/include/linux/dma-buf.h b/include/linux/upstream/linux/dma-buf.h
+similarity index 100%
+rename from include/linux/dma-buf.h
+rename to include/linux/upstream/linux/dma-buf.h
+diff --git a/include/linux/dma-heap.h b/include/linux/upstream/linux/dma-heap.h
+similarity index 100%
+rename from include/linux/dma-heap.h
+rename to include/linux/upstream/linux/dma-heap.h
+diff --git a/include/linux/drm.h b/include/linux/upstream/linux/drm.h
+similarity index 99%
+rename from include/linux/drm.h
+rename to include/linux/upstream/linux/drm.h
+index 5eecc8be..b051d2da 100644
+--- a/include/linux/drm.h
++++ b/include/linux/upstream/linux/drm.h
+@@ -1299,6 +1299,13 @@ extern "C" {
+  */
+ #define DRM_IOCTL_MODE_GETFB2		DRM_IOWR(0xCE, struct drm_mode_fb_cmd2)
+ 
++/**
++ * DRM_IOCTL_SYNCOBJ_EVENTFD - Register an eventfd to be signalled by a syncobj.
++ *
++ * This can be used to integrate a syncobj in an event loop.
++ *
++ * The IOCTL argument is a struct drm_syncobj_eventfd.
++ */
+ #define DRM_IOCTL_SYNCOBJ_EVENTFD	DRM_IOWR(0xCF, struct drm_syncobj_eventfd)
+ 
+ /**
+diff --git a/include/linux/drm_fourcc.h b/include/linux/upstream/linux/drm_fourcc.h
+similarity index 88%
+rename from include/linux/drm_fourcc.h
+rename to include/linux/upstream/linux/drm_fourcc.h
+index 8e2a6aba..07188f21 100644
+--- a/include/linux/drm_fourcc.h
++++ b/include/linux/upstream/linux/drm_fourcc.h
+@@ -224,9 +224,9 @@ extern "C" {
+  * [31:0] sign:exponent:mantissa 1:8:23
+  */
+ #define DRM_FORMAT_R32F          fourcc_code('R', ' ', ' ', 'F') /* [31:0] R 32 little endian */
+-#define DRM_FORMAT_GR3232F       fourcc_code('G', 'R', ' ', 'F') /* [63:0] R:G 32:32 little endian */
+-#define DRM_FORMAT_BGR323232F    fourcc_code('B', 'G', 'R', 'F') /* [95:0] R:G:B 32:32:32 little endian */
+-#define DRM_FORMAT_ABGR32323232F fourcc_code('A', 'B', '8', 'F') /* [127:0] R:G:B:A 32:32:32:32 little endian */
++#define DRM_FORMAT_GR3232F       fourcc_code('G', 'R', ' ', 'F') /* [63:0] G:R 32:32 little endian */
++#define DRM_FORMAT_BGR323232F    fourcc_code('B', 'G', 'R', 'F') /* [95:0] B:G:R 32:32:32 little endian */
++#define DRM_FORMAT_ABGR32323232F fourcc_code('A', 'B', '8', 'F') /* [127:0] A:B:G:R 32:32:32:32 little endian */
+ 
+ /*
+  * RGBA format with 10-bit components packed in 64-bit per pixel, with 6 bits
+@@ -246,6 +246,7 @@ extern "C" {
+ #define DRM_FORMAT_XVUY8888	fourcc_code('X', 'V', 'U', 'Y') /* [31:0] X:Cr:Cb:Y 8:8:8:8 little endian */
+ #define DRM_FORMAT_VUY888	fourcc_code('V', 'U', '2', '4') /* [23:0] Cr:Cb:Y 8:8:8 little endian */
+ #define DRM_FORMAT_VUY101010	fourcc_code('V', 'U', '3', '0') /* Y followed by U then V, 10:10:10. Non-linear modifier only */
++#define DRM_FORMAT_XVUY2101010	fourcc_code('X', 'Y', '3', '0') /* [31:0] x:Cr:Cb:Y 2:10:10:10 little endian */
+ 
+ /*
+  * packed Y2xx indicate for each component, xx valid data occupy msb
+@@ -361,6 +362,14 @@ extern "C" {
+  */
+ #define DRM_FORMAT_P030		fourcc_code('P', '0', '3', '0') /* 2x2 subsampled Cr:Cb plane 10 bits per channel packed */
+ 
++/*
++ * 2 plane YCbCr422.
++ * 3 10 bit components and 2 padding bits packed into 4 bytes.
++ * index 0 = Y plane, [31:0] x:Y2:Y1:Y0 2:10:10:10 little endian
++ * index 1 = Cr:Cb plane, [63:0] x:Cr2:Cb2:Cr1:x:Cb1:Cr0:Cb0 [2:10:10:10:2:10:10:10] little endian
++ */
++#define DRM_FORMAT_P230		fourcc_code('P', '2', '3', '0') /* 2x1 subsampled Cr:Cb plane 10 bits per channel packed */
++
+ /* 3 plane non-subsampled (444) YCbCr
+  * 16 bits per component, but only 10 bits are used and 6 bits are padded
+  * index 0: Y plane, [15:0] Y:x [10:6] little endian
+@@ -377,6 +386,15 @@ extern "C" {
+  */
+ #define DRM_FORMAT_Q401		fourcc_code('Q', '4', '0', '1')
+ 
++/*
++ * 3 plane non-subsampled (444) YCbCr LSB aligned
++ * 10 bpc, 30 bits per sample image data in a single contiguous buffer.
++ * index 0: Y plane,  [31:0] x:Y2:Y1:Y0    [2:10:10:10] little endian
++ * index 1: Cb plane, [31:0] x:Cb2:Cb1:Cb0 [2:10:10:10] little endian
++ * index 2: Cr plane, [31:0] x:Cr2:Cr1:Cr0 [2:10:10:10] little endian
++ */
++#define DRM_FORMAT_T430		fourcc_code('T', '4', '3', '0')
++
+ /*
+  * 3 plane YCbCr LSB aligned
+  * In order to use these formats in a similar fashion to MSB aligned ones
+@@ -433,70 +451,16 @@ extern "C" {
+ #define DRM_FORMAT_YUV444	fourcc_code('Y', 'U', '2', '4') /* non-subsampled Cb (1) and Cr (2) planes */
+ #define DRM_FORMAT_YVU444	fourcc_code('Y', 'V', '2', '4') /* non-subsampled Cr (1) and Cb (2) planes */
+ 
+-/* Compressed formats */
+-#define DRM_FORMAT_MJPEG	fourcc_code('M', 'J', 'P', 'G') /* Motion-JPEG */
+-
+ /*
+- * Bayer formats
+- *
+- * Bayer formats contain green, red and blue components, with alternating lines
+- * of red and green, and blue and green pixels in different orders. For each
+- * block of 2x2 pixels there is one pixel with a red filter, two with a green
+- * filter, and one with a blue filter. The filters can be arranged in different
+- * patterns.
+- *
+- * For example, RGGB:
+- *	row0: RGRGRGRG...
+- *	row1: GBGBGBGB...
+- *	row3: RGRGRGRG...
+- *	row4: GBGBGBGB...
+- *	...
+- *
+- * Vendors have different methods to pack the sampling formats to increase data
+- * density. For this reason the fourcc only describes pixel sample size and the
+- * filter pattern for each block of 2x2 pixels. A modifier is needed to
+- * describe the memory layout.
++ * Y-only (greyscale) formats
+  *
+- * In addition to vendor modifiers for memory layout DRM_FORMAT_MOD_LINEAR may
+- * be used to describe a layout where all samples are placed consecutively in
+- * memory. If the sample does not fit inside a single byte, the sample storage
+- * is extended to the minimum number of (little endian) bytes that can hold the
+- * sample and any unused most-significant bits are defined as padding.
+- *
+- * For example, SRGGB10:
+- * Each 10-bit sample is contained in 2 consecutive little endian bytes, where
+- * the 6 most-significant bits are unused.
++ * The Y-only formats are handled similarly to the YCbCr formats in the display
++ * pipeline, with the Cb and Cr implicitly neutral (0.0 in nominal values). This
++ * also means that COLOR_RANGE property applies to the Y-only formats.
+  */
+ 
+-/* 8-bit Bayer formats */
+-#define DRM_FORMAT_SRGGB8	fourcc_code('R', 'G', 'G', 'B')
+-#define DRM_FORMAT_SGRBG8	fourcc_code('G', 'R', 'B', 'G')
+-#define DRM_FORMAT_SGBRG8	fourcc_code('G', 'B', 'R', 'G')
+-#define DRM_FORMAT_SBGGR8	fourcc_code('B', 'A', '8', '1')
+-
+-/* 10-bit Bayer formats */
+-#define DRM_FORMAT_SRGGB10	fourcc_code('R', 'G', '1', '0')
+-#define DRM_FORMAT_SGRBG10	fourcc_code('B', 'A', '1', '0')
+-#define DRM_FORMAT_SGBRG10	fourcc_code('G', 'B', '1', '0')
+-#define DRM_FORMAT_SBGGR10	fourcc_code('B', 'G', '1', '0')
+-
+-/* 12-bit Bayer formats */
+-#define DRM_FORMAT_SRGGB12	fourcc_code('R', 'G', '1', '2')
+-#define DRM_FORMAT_SGRBG12	fourcc_code('B', 'A', '1', '2')
+-#define DRM_FORMAT_SGBRG12	fourcc_code('G', 'B', '1', '2')
+-#define DRM_FORMAT_SBGGR12	fourcc_code('B', 'G', '1', '2')
+-
+-/* 14-bit Bayer formats */
+-#define DRM_FORMAT_SRGGB14	fourcc_code('R', 'G', '1', '4')
+-#define DRM_FORMAT_SGRBG14	fourcc_code('B', 'A', '1', '4')
+-#define DRM_FORMAT_SGBRG14	fourcc_code('G', 'B', '1', '4')
+-#define DRM_FORMAT_SBGGR14	fourcc_code('B', 'G', '1', '4')
+-
+-/* 16-bit Bayer formats */
+-#define DRM_FORMAT_SRGGB16	fourcc_code('R', 'G', 'B', '6')
+-#define DRM_FORMAT_SGRBG16	fourcc_code('G', 'R', '1', '6')
+-#define DRM_FORMAT_SGBRG16	fourcc_code('G', 'B', '1', '6')
+-#define DRM_FORMAT_SBGGR16	fourcc_code('B', 'Y', 'R', '2')
++#define DRM_FORMAT_Y8		fourcc_code('G', 'R', 'E', 'Y')  /* 8-bit Y-only */
++#define DRM_FORMAT_XYYY2101010	fourcc_code('Y', 'P', 'A', '4')  /* [31:0] x:Y2:Y1:Y0 2:10:10:10 little endian */
+ 
+ /*
+  * Format Modifiers:
+@@ -523,8 +487,6 @@ extern "C" {
+ #define DRM_FORMAT_MOD_VENDOR_AMLOGIC 0x0a
+ #define DRM_FORMAT_MOD_VENDOR_MTK     0x0b
+ #define DRM_FORMAT_MOD_VENDOR_APPLE   0x0c
+-#define DRM_FORMAT_MOD_VENDOR_MIPI 0x0b
+-#define DRM_FORMAT_MOD_VENDOR_RPI 0x0c
+ 
+ /* add more to the end as needed */
+ 
+@@ -831,16 +793,6 @@ extern "C" {
+  */
+ #define I915_FORMAT_MOD_4_TILED_BMG_CCS fourcc_mod_code(INTEL, 17)
+ 
+-/*
+- * IPU3 Bayer packing layout
+- *
+- * The IPU3 raw Bayer formats use a custom packing layout where there are no
+- * gaps between each 10-bit sample. It packs 25 pixels into 32 bytes leaving
+- * the 6 most significant bits in the last byte unused. The format is little
+- * endian.
+- */
+-#define IPU3_FORMAT_MOD_PACKED fourcc_mod_code(INTEL, 13)
+-
+ /*
+  * Tiled, NV12MT, grouped in 64 (pixels) x 32 (lines) -sized macroblocks
+  *
+@@ -1674,6 +1626,30 @@ drm_fourcc_canonicalize_nvidia_format_mod(__u64 modifier)
+ #define DRM_FORMAT_MOD_APPLE_GPU_TILED fourcc_mod_code(APPLE, 1)
+ #define DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED fourcc_mod_code(APPLE, 2)
+ 
++/*
++ * Apple Interchange layout
++ *
++ * Apple Interchange is a compressed framebuffer format used exclusively for
++ * sharing buffers between hardware blocks (GPU, display controller, video
++ * codecs) on Apple platforms. It is similar to and uses the same compression
++ * scheme as GPU_TILED_COMPRESSED. There is no known uncompressed variant
++ * of Apple Interchange.
++ *
++ * Unlike the GPU layouts, tile size is not dependent on bit depth. RGB
++ * images and the chroma components of YUV images use 16x16 tiles. The
++ * luma component of YUV images uses 32x32 tiles. Compression tiles
++ * are once again 16x16 with 8 bytes of metadata per compression subtile.
++ *
++ * Following the example set by GPU_TILED_{,COMPRESSED}, Interchange images
++ * are treated as a single plane by software and do not have a meaningful
++ * stride.
++ *
++ * AGX has limited support for Apple Interchange. It cannot be used for Z/S
++ * buffers or array images, for example. It is intended for scanout buffer
++ * sharing only.
++ */
++#define DRM_FORMAT_MOD_APPLE_INTERCHANGE fourcc_mod_code(APPLE, 3)
++
+ /*
+  * AMD modifiers
+  *
+@@ -1694,36 +1670,69 @@ drm_fourcc_canonicalize_nvidia_format_mod(__u64 modifier)
+  * For multi-plane formats the above surfaces get merged into one plane for
+  * each format plane, based on the required alignment only.
+  *
+- * Bits  Parameter                Notes
+- * ----- ------------------------ ---------------------------------------------
++ * Bits    Parameter                Notes
++ * ------- ------------------------ ---------------------------------------------
++ *
++ * DRM format modifier fields on AMD GPUs:
++ *     7:0 TILE_VERSION             Values are AMD_FMT_MOD_TILE_VER_*
++ *    12:8 TILE                     Values are AMD_FMT_MOD_TILE_<version>_*
++ *      13 DCC                      Delta Color Compression, supported on GFX8 and newer
++ *   55:14 (chip specific)          See below for details, depends on GFX block version
++ *   63:56 Vendor                   Value is DRM_FORMAT_MOD_VENDOR_AMD
++ *
++ * Chip specific fields on Gfx9 and newer:
++ *      14 DCC_RETILE
++ *      15 DCC_PIPE_ALIGN
++ *      16 DCC_INDEPENDENT_64B
++ *      17 DCC_INDEPENDENT_128B
++ *   19:18 DCC_MAX_COMPRESSED_BLOCK Values are AMD_FMT_MOD_DCC_BLOCK_*
++ *      20 DCC_CONSTANT_ENCODE
++ *   23:21 PIPE_XOR_BITS            Only for some chips
++ *   26:24 BANK_XOR_BITS            Only for some chips
++ *   29:27 PACKERS                  Only for some chips
++ *   32:30 RB                       Only for some chips
++ *   35:33 PIPE                     Only for some chips
++ *   55:36 -                        Reserved for future use, must be zero
++ *
++ * Chip specific fields on Gfx6-8:
++ *   16:14 MICROTILE                Micro tile format
++ *   21:17 PIPE_CONFIG              Number of pipes and how pipes are interleaved
++ *   24:22 TILE_SPLIT               Tile split size
++ *   26:25 BANK_WIDTH               Number of tiles in the X direction in the same bank
++ *   28:27 BANK_HEIGHT              Number of tiles in the Y direction in the same bank
++ *   30:29 MACRO_TILE_ASPECT        Macro tile aspect ratio
++ *   32:31 NUM_BANKS                Number of banks
++ *   55:33 -                        Reserved for future use, must be zero
+  *
+- *   7:0 TILE_VERSION             Values are AMD_FMT_MOD_TILE_VER_*
+- *  12:8 TILE                     Values are AMD_FMT_MOD_TILE_<version>_*
+- *    13 DCC
+- *    14 DCC_RETILE
+- *    15 DCC_PIPE_ALIGN
+- *    16 DCC_INDEPENDENT_64B
+- *    17 DCC_INDEPENDENT_128B
+- * 19:18 DCC_MAX_COMPRESSED_BLOCK Values are AMD_FMT_MOD_DCC_BLOCK_*
+- *    20 DCC_CONSTANT_ENCODE
+- * 23:21 PIPE_XOR_BITS            Only for some chips
+- * 26:24 BANK_XOR_BITS            Only for some chips
+- * 29:27 PACKERS                  Only for some chips
+- * 32:30 RB                       Only for some chips
+- * 35:33 PIPE                     Only for some chips
+- * 55:36 -                        Reserved for future use, must be zero
+  */
+ #define AMD_FMT_MOD fourcc_mod_code(AMD, 0)
+ 
+ #define IS_AMD_FMT_MOD(val) (((val) >> 56) == DRM_FORMAT_MOD_VENDOR_AMD)
+ 
+-/* Reserve 0 for GFX8 and older */
++#define AMD_FMT_MOD_TILE_VER_GFX6 0
+ #define AMD_FMT_MOD_TILE_VER_GFX9 1
+ #define AMD_FMT_MOD_TILE_VER_GFX10 2
+ #define AMD_FMT_MOD_TILE_VER_GFX10_RBPLUS 3
+ #define AMD_FMT_MOD_TILE_VER_GFX11 4
+ #define AMD_FMT_MOD_TILE_VER_GFX12 5
+ 
++/*
++ * Gfx6-8 tiling modes.
++ * A complete reference implementation is found in addrlib in the Mesa code base.
++ *
++ * - Microtiled modes (1D):
++ *   Pixel data is organized into micro tiles of 8x8 pixels.
++ *
++ * - Macrotiled modes (2D):
++ *   Micro tiles are further organized into macro tiles.
++ *   These are optimized for even load distribution among memory channels.
++ *
++ * Note that only THIN1 modes are exposed here.
++ * THICK and XTHICK are for 3D images and not relevant to DRM format modifiers.
++ */
++#define AMD_FMT_MOD_TILE_GFX6_1D_TILED_THIN1 0x2
++#define AMD_FMT_MOD_TILE_GFX6_2D_TILED_THIN1 0x4
++
+ /*
+  * 64K_S is the same for GFX9/GFX10/GFX10_RBPLUS and hence has GFX9 as canonical
+  * version.
+@@ -1822,42 +1831,152 @@ drm_fourcc_canonicalize_nvidia_format_mod(__u64 modifier)
+ #define AMD_FMT_MOD_PIPE_SHIFT 33
+ #define AMD_FMT_MOD_PIPE_MASK 0x7
+ 
+-#define AMD_FMT_MOD_SET(field, value) \
+-	((__u64)(value) << AMD_FMT_MOD_##field##_SHIFT)
+-#define AMD_FMT_MOD_GET(field, value) \
+-	(((value) >> AMD_FMT_MOD_##field##_SHIFT) & AMD_FMT_MOD_##field##_MASK)
+-#define AMD_FMT_MOD_CLEAR(field) \
+-	(~((__u64)AMD_FMT_MOD_##field##_MASK << AMD_FMT_MOD_##field##_SHIFT))
++/*
++ * MICRO_TILE_MODE, 3 bits. Determines the micro tile format.
++ * Only relevant to Gfx6-8.
++ *
++ * DISPLAY - Displayable tiling
++ * THIN - Non-displayable tiling, a.k.a thin micro tiling
++ * DEPTH, THICK - not exposed, not relevant to DRM format modifier use cases
++ * ROTATED - not exposed, not implemented in Linux or Mesa
++ */
++#define AMD_FMT_MOD_MICROTILE_SHIFT 14ULL
++#define AMD_FMT_MOD_MICROTILE_MASK 0x7
++
++#define AMD_FMT_MOD_MICROTILE_DISPLAY 0x0
++#define AMD_FMT_MOD_MICROTILE_THIN 0x1
++
++/*
++ * PIPE_CONFIG, 5 bits. Number of pipes and how pipes are interleaved on the surface,
++ * which means the shader engine tile size and packer tile size.
++ * Typically matches the number of memory channels, or number of RBs.
++ * Only relevant to Gfx6-8 macro tiled modes.
++ *
++ * P<n>_<a>x<b>_<c>x<d>
++ * where:
++ * <n> - number of pipes
++ * <a>x<b> - shader engine tile size
++ * <c>x<d> - packer tile size
++ */
++#define AMD_FMT_MOD_PIPE_CONFIG_SHIFT 17ULL
++#define AMD_FMT_MOD_PIPE_CONFIG_MASK 0x1f
+ 
+-/* Mobile Industry Processor Interface (MIPI) modifiers */
++#define AMD_FMT_MOD_PIPE_CONFIG_P2 0x0
++#define AMD_FMT_MOD_PIPE_CONFIG_P4_8x16 0x4
++#define AMD_FMT_MOD_PIPE_CONFIG_P4_16x16 0x5
++#define AMD_FMT_MOD_PIPE_CONFIG_P4_16x32 0x6
++#define AMD_FMT_MOD_PIPE_CONFIG_P4_32x32 0x7
++#define AMD_FMT_MOD_PIPE_CONFIG_P8_16x16_8x16 0x8
++#define AMD_FMT_MOD_PIPE_CONFIG_P8_16x32_8x16 0x9
++#define AMD_FMT_MOD_PIPE_CONFIG_P8_32x32_8x16 0xa
++#define AMD_FMT_MOD_PIPE_CONFIG_P8_16x32_16x16 0xb
++#define AMD_FMT_MOD_PIPE_CONFIG_P8_32x32_16x16 0xc
++#define AMD_FMT_MOD_PIPE_CONFIG_P8_32x32_16x32 0xd
++#define AMD_FMT_MOD_PIPE_CONFIG_P8_32x64_32x32 0xe
++#define AMD_FMT_MOD_PIPE_CONFIG_P16_32x32_8x16 0x10
++#define AMD_FMT_MOD_PIPE_CONFIG_P16_32x32_16x16 0x11
+ 
+ /*
+- * MIPI CSI-2 packing layout
++ * TILE_SPLIT, 3 bits.
++ * Only relevant to Gfx6-8 macro tiled modes.
++ *
++ * On GFX6 (or with depth tiling modes on GFX7 and newer),
++ * the GFX block uses the GB_TILE_MODE.TILE_SPLIT field directly.
+  *
+- * The CSI-2 RAW formats (for example Bayer) use a different packing layout
+- * depenindg on the sample size.
++ * On GFX7 and newer with non-depth tiling modes, the GFX block uses a
++ * split factor which is stored in the GB_TILE_MODE.SAMPLE_SPLIT field.
++ * SAMPLE_SPLIT may be: 0 - 1 byte; 1 - 2 bytes; 2 - 4 bytes; 3 - 8 bytes.
++ * The actual tile size and tile split bytes are calculated as follows:
+  *
+- * - 10-bits per sample
+- *   Every four consecutive samples are packed into 5 bytes. Each of the first 4
+- *   bytes contain the 8 high order bits of the pixels, and the 5th byte
+- *   contains the 2 least-significant bits of each pixel, in the same order.
++ *    bpp = ... <- bits per pixel in the current image
++ *    thickness = ... <- depends on array mode; may be: 1, 4, 8
++ *    num_samples = ... <- number of samples in the current image
++ *    tile_size_pixels = 8 * 8
++ *    tile_bytes_1x = thickness * tile_size_pixels * bpp / 8
++ *    sample_split_factor = 1 << SAMPLE_SPLIT
++ *    tile_split_bytes = clamp(tile_bytes_1x * sample_split_factor, 256, dram_row_size_bytes)
++ *    tile_bytes = clamp(tile_bytes_1x * num_samples, 64, tile_split_bytes)
+  *
+- * - 12-bits per sample
+- *   Every two consecutive samples are packed into three bytes. Each of the
+- *   first two bytes contain the 8 high order bits of the pixels, and the third
+- *   byte contains the four least-significant bits of each pixel, in the same
+- *   order.
++ * In both cases, the display block (DCE) has no SAMPLE_SPLIT
++ * and just needs the tile split bytes in the GRPH_CONTROL.GRPH_TILE_SPLIT field.
++ * To maximize compatibility between GFX6-7, we don't include the SAMPLE_SPLIT
++ * in the format modifiers.
+  *
+- * - 14-bits per sample
+- *   Every four consecutive samples are packed into seven bytes. Each of the
+- *   first four bytes contain the eight high order bits of the pixels, and the
+- *   three following bytes contains the six least-significant bits of each
+- *   pixel, in the same order.
++ * The actual tile split in bytes is: 64 << field value
++ * Possible values of this field:
++ *
++ * 0 - Tile split is 64 bytes
++ * 1 - Tile split is 128 bytes
++ * 2 - Tile split is 256 bytes
++ * 3 - Tile split is 512 bytes
++ * 4 - Tile split is 1 KiB
++ * 5 - Tile split is 2 KiB
++ * 6 - Tile split is 4 KiB
+  */
+-#define MIPI_FORMAT_MOD_CSI2_PACKED fourcc_mod_code(MIPI, 1)
++#define AMD_FMT_MOD_TILE_SPLIT_SHIFT 22ULL
++#define AMD_FMT_MOD_TILE_SPLIT_MASK 0x7
+ 
+-#define PISP_FORMAT_MOD_COMPRESS_MODE1 fourcc_mod_code(RPI, 1)
+-#define PISP_FORMAT_MOD_COMPRESS_MODE2 fourcc_mod_code(RPI, 2)
++/*
++ * BANK_WIDTH, 2 bits. Number of tiles in the X direction in the same bank.
++ * Only relevant to Gfx6-8 macro tiled modes.
++ * The actual bank width is: 1 << field value
++ * Possible values:
++ *
++ * 0 - bank width is 1
++ * 1 - bank width is 2
++ * 2 - bank width is 4
++ * 3 - bank width is 8
++ */
++#define AMD_FMT_MOD_BANK_WIDTH_SHIFT 25ULL
++#define AMD_FMT_MOD_BANK_WIDTH_MASK 0x3
++
++/*
++ * BANK_HEIGHT, 2 bits. Number of tiles in the Y direction in the same bank.
++ * Only relevant to Gfx6-8 macro tiled modes.
++ * The actual bank height is: 1 << field value
++ * Possible values:
++ *
++ * 0 - bank height is 1
++ * 1 - bank height is 2
++ * 2 - bank height is 4
++ * 3 - bank height is 8
++ */
++#define AMD_FMT_MOD_BANK_HEIGHT_SHIFT 27ULL
++#define AMD_FMT_MOD_BANK_HEIGHT_MASK 0x3
++
++/*
++ * MACRO_TILE_ASPECT, 2 bits. Macro tile aspect ratio.
++ * Only relevant to Gfx6-8 macro tiled modes.
++ * Possible values:
++ *
++ * 0 - aspect ratio is 1:1
++ * 1 - aspect ratio is 4:1
++ * 2 - aspect ratio is 16:1
++ * 3 - aspect ratio is 64:1
++ */
++#define AMD_FMT_MOD_MACRO_TILE_ASPECT_SHIFT 29ULL
++#define AMD_FMT_MOD_MACRO_TILE_ASPECT_MASK 0x3
++
++/*
++ * NUM_BANKS, 2 bits. Number of banks.
++ * Only relevant to Gfx6-8 macro tiled modes.
++ * The actual number of banks is: 2 << field value
++ * Possible values:
++ *
++ * 0 - number of banks is 2
++ * 1 - number of banks is 4
++ * 2 - number of banks is 8
++ * 3 - number of banks is 16
++ */
++#define AMD_FMT_MOD_NUM_BANKS_SHIFT 31ULL
++#define AMD_FMT_MOD_NUM_BANKS_MASK 0x3
++
++#define AMD_FMT_MOD_SET(field, value) \
++	((__u64)(value) << AMD_FMT_MOD_##field##_SHIFT)
++#define AMD_FMT_MOD_GET(field, value) \
++	(((value) >> AMD_FMT_MOD_##field##_SHIFT) & AMD_FMT_MOD_##field##_MASK)
++#define AMD_FMT_MOD_CLEAR(field) \
++	(~((__u64)AMD_FMT_MOD_##field##_MASK << AMD_FMT_MOD_##field##_SHIFT))
+ 
+ #if defined(__cplusplus)
+ }
+diff --git a/include/linux/drm_mode.h b/include/linux/upstream/linux/drm_mode.h
+similarity index 99%
+rename from include/linux/drm_mode.h
+rename to include/linux/upstream/linux/drm_mode.h
+index 381a3e85..ed1a660a 100644
+--- a/include/linux/drm_mode.h
++++ b/include/linux/upstream/linux/drm_mode.h
+@@ -155,6 +155,7 @@ extern "C" {
+ /* Panel type property */
+ #define DRM_MODE_PANEL_TYPE_UNKNOWN	0
+ #define DRM_MODE_PANEL_TYPE_OLED	1
++#define DRM_MODE_PANEL_TYPE_LCD		2
+ 
+ /*
+  * DRM_MODE_ROTATE_<degrees>
+@@ -954,6 +955,18 @@ enum drm_colorop_type {
+ 	 *         color = lut3d[index]
+ 	 */
+ 	DRM_COLOROP_3D_LUT,
++
++	/**
++	 * @DRM_COLOROP_FIXED_MATRIX:
++	 *
++	 * enum string "Fixed Matrix"
++	 *
++	 * A Colorop block that performs a pre-defined matrix operation selected
++	 * via the FIXED_MATRIX_TYPE enum property. The driver advertises the supported
++	 * operations through this property.
++	 */
++	DRM_COLOROP_FIXED_MATRIX,
++
+ };
+ 
+ /**
+diff --git a/include/linux/dw100.h b/include/linux/upstream/linux/dw100.h
+similarity index 100%
+rename from include/linux/dw100.h
+rename to include/linux/upstream/linux/dw100.h
+diff --git a/include/linux/intel-ipu3.h b/include/linux/upstream/linux/intel-ipu3.h
+similarity index 100%
+rename from include/linux/intel-ipu3.h
+rename to include/linux/upstream/linux/intel-ipu3.h
+diff --git a/include/linux/media-bus-format.h b/include/linux/upstream/linux/media-bus-format.h
+similarity index 98%
+rename from include/linux/media-bus-format.h
+rename to include/linux/upstream/linux/media-bus-format.h
+index 3e1c867e..6005f033 100644
+--- a/include/linux/media-bus-format.h
++++ b/include/linux/upstream/linux/media-bus-format.h
+@@ -190,8 +190,4 @@
+ #define MEDIA_BUS_FMT_META_20			0x8006
+ #define MEDIA_BUS_FMT_META_24			0x8007
+ 
+-/* Specific metadata formats. Next is 0x9003. */
+-#define MEDIA_BUS_FMT_CCS_EMBEDDED		0x9001
+-#define MEDIA_BUS_FMT_OV2740_EMBEDDED		0x9002
+-
+ #endif /* __LINUX_MEDIA_BUS_FORMAT_H */
+diff --git a/include/linux/media.h b/include/linux/upstream/linux/media.h
+similarity index 99%
+rename from include/linux/media.h
+rename to include/linux/upstream/linux/media.h
+index 4a733b9b..b5a77bbf 100644
+--- a/include/linux/media.h
++++ b/include/linux/upstream/linux/media.h
+@@ -206,7 +206,6 @@ struct media_entity_desc {
+ #define MEDIA_PAD_FL_SINK			(1U << 0)
+ #define MEDIA_PAD_FL_SOURCE			(1U << 1)
+ #define MEDIA_PAD_FL_MUST_CONNECT		(1U << 2)
+-#define MEDIA_PAD_FL_INTERNAL			(1U << 3)
+ 
+ struct media_pad_desc {
+ 	__u32 entity;		/* entity ID */
+diff --git a/include/linux/media/arm/mali-c55-config.h b/include/linux/upstream/linux/media/arm/mali-c55-config.h
+similarity index 99%
+rename from include/linux/media/arm/mali-c55-config.h
+rename to include/linux/upstream/linux/media/arm/mali-c55-config.h
+index ef0fe17d..3ba416d8 100644
+--- a/include/linux/media/arm/mali-c55-config.h
++++ b/include/linux/upstream/linux/media/arm/mali-c55-config.h
+@@ -794,12 +794,14 @@ struct mali_c55_params_mesh_shading_selection {
+  *		Q4.8 format
+  * @gains:	Gains for red, green and blue channels in unsigned Q4.8 format
+  * @offs:	Offsets for red, green and blue channels
++ * @__pad:	Reserved bytes
+  */
+ struct mali_c55_params_ccm {
+ 	struct v4l2_isp_params_block_header header;
+ 	__u16 coeffs[3][3];
+ 	__u16 gains[3];
+ 	__u16 offs[3];
++	__u16 __pad;
+ };
+ 
+ /**
+diff --git a/include/linux/upstream/linux/media/dreamchip/rppx1-config.h b/include/linux/upstream/linux/media/dreamchip/rppx1-config.h
+new file mode 100644
+index 00000000..3507a9ab
+--- /dev/null
++++ b/include/linux/upstream/linux/media/dreamchip/rppx1-config.h
+@@ -0,0 +1,730 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Dreamchip RPP-X1 ISP Driver - Userspace API
++ *
++ * Copyright (C) 2026 Renesas Electronics Corp.
++ * Copyright (C) 2026 Ideas on Board Oy
++ * Copyright (C) 2026 Ragnatech AB
++ */
++
++#ifndef __UAPI_RPP_X1_CONFIG_H
++#define __UAPI_RPP_X1_CONFIG_H
++
++#include <linux/media/v4l2-isp.h>
++
++/**
++ * struct rppx1_window - Measurement window
++ *
++ * RPP-X1 measurement window. Different blocks use a window or multiple
++ * windows for measurement purposes. This defines a common type for all of
++ * them. The number of relevant bits depends on the block where the window is
++ * used and is specified in the per-block description
++ *
++ * @h_offs: horizontal offset from the left of the frame in pixels
++ * @v_offs: vertical offset from the top of the frame in pixels
++ * @h_size: horizontal size of the window in pixels
++ * @v_size: vertical size of the window in pixels
++ */
++struct rppx1_window {
++	__u16 h_offs;
++	__u16 v_offs;
++	__u16 h_size;
++	__u16 v_size;
++};
++
++/**
++ * enum rppx1_meas_chan - Measurement point for the Histogram and EXM Modules
++ *
++ * Measurement points for the RPP-X1 Histogram measurement module and Exposure
++ * measurement module.
++ *
++ * All tap points are available for the PRE1/PRE2 pipes. Only
++ * RPPX1_MEAS_CHAN_SEL4 and RPPX1_MEAS_CHAN_SEL7 are available for the
++ * MAIN_POST pipe.
++ *
++ * @RPPX1_MEAS_CHAN_SEL0: after input acquisition
++ * @RPPX1_MEAS_CHAN_SEL1: after black level subtraction
++ * @RPPX1_MEAS_CHAN_SEL2: after sensor gamma linearization
++ * @RPPX1_MEAS_CHAN_SEL3: after lens shading correction
++ * @RPPX1_MEAS_CHAN_SEL4: after auto white balance gains
++ * @RPPX1_MEAS_CHAN_SEL5: after defect pixel correction
++ * @RPPX1_MEAS_CHAN_SEL6: after denoise pre-filter
++ * @RPPX1_MEAS_CHAN_SEL7: after demosaicing
++ */
++enum rppx1_meas_chan {
++	RPPX1_MEAS_CHAN_SEL0,
++	RPPX1_MEAS_CHAN_SEL1,
++	RPPX1_MEAS_CHAN_SEL2,
++	RPPX1_MEAS_CHAN_SEL3,
++	RPPX1_MEAS_CHAN_SEL4,
++	RPPX1_MEAS_CHAN_SEL5,
++	RPPX1_MEAS_CHAN_SEL6,
++	RPPX1_MEAS_CHAN_SEL7,
++};
++
++/* ---------------------------------------------------------------------------
++ * Parameter Structures
++ *
++ * The same ISP block might be instantiated in multiple pipeliness and operate
++ * on a different bitdepth/precision. For fields of varying length among
++ * different instances of the same block, use a data type that can accommodate
++ * the larger bitdepth/precision.
++ */
++
++/**
++ * enum rppx1_params_block_type - RPP-X1 extensible params block types
++ *
++ * NOTE: Only append to the enumeration as the numbers are uAPI.
++ *
++ * @RPPX1_PARAMS_BLOCK_TYPE_WBMEAS_POST: AWB Measurement Configuration
++ * @RPPX1_PARAMS_BLOCK_TYPE_AWBG_PRE1: PRE1 pipe White Balance Gains
++ * @RPPX1_PARAMS_BLOCK_TYPE_AWBG_PRE2: PRE2 White Balance Gains
++ * @RPPX1_PARAMS_BLOCK_TYPE_AWBG_POST: MAIN_POST White Balance Gains
++ * @RPPX1_PARAMS_BLOCK_TYPE_EXM_PRE1: PRE1 pipe Exposure Measurement
++ * @RPPX1_PARAMS_BLOCK_TYPE_EXM_PRE2: PRE2 pipe Exposure Measurement
++ * @RPPX1_PARAMS_BLOCK_TYPE_HIST_PRE1: PRE1 pipe Histogram Measurement
++ * @RPPX1_PARAMS_BLOCK_TYPE_HIST_PRE2: PRE2 pipe Histogram Measurement
++ * @RPPX1_PARAMS_BLOCK_TYPE_HIST_POST: POST pipe Histogram Measurement
++ * @RPPX1_PARAMS_BLOCK_TYPE_BLS_PRE1: PRE1 pipe Black Level Subtraction
++ * @RPPX1_PARAMS_BLOCK_TYPE_BLS_PRE2: PRE2 pipe Black Level Subtraction
++ * @RPPX1_PARAMS_BLOCK_TYPE_CCOR_POST: POST pipe Color Correction
++ * @RPPX1_PARAMS_BLOCK_TYPE_LSC_PRE1: PRE1 pipe Lens Shading Correction
++ * @RPPX1_PARAMS_BLOCK_TYPE_LSC_PRE2: PRE2 pipe Lens Shading Correction
++ * @RPPX1_PARAMS_BLOCK_TYPE_GA_HV: Human Vision Pipe Gamma Out Correction
++ * @RPPX1_PARAMS_BLOCK_TYPE_GA_MV: Machine Vision Gamma Out Correction
++ * @RPPX1_PARAMS_BLOCK_TYPE_LIN_PRE1: PRE1 pipe Linearization (Sensor De-gamma)
++ * @RPPX1_PARAMS_BLOCK_TYPE_LIN_PRE2: PRE2 pipe Linearization (Sensor De-gamma)
++ */
++enum rppx1_params_block_type {
++	RPPX1_PARAMS_BLOCK_TYPE_WBMEAS_POST,
++	RPPX1_PARAMS_BLOCK_TYPE_AWBG_PRE1,
++	RPPX1_PARAMS_BLOCK_TYPE_AWBG_PRE2,
++	RPPX1_PARAMS_BLOCK_TYPE_AWBG_POST,
++	RPPX1_PARAMS_BLOCK_TYPE_EXM_PRE1,
++	RPPX1_PARAMS_BLOCK_TYPE_EXM_PRE2,
++	RPPX1_PARAMS_BLOCK_TYPE_HIST_PRE1,
++	RPPX1_PARAMS_BLOCK_TYPE_HIST_PRE2,
++	RPPX1_PARAMS_BLOCK_TYPE_HIST_POST,
++	RPPX1_PARAMS_BLOCK_TYPE_BLS_PRE1,
++	RPPX1_PARAMS_BLOCK_TYPE_BLS_PRE2,
++	RPPX1_PARAMS_BLOCK_TYPE_CCOR_POST,
++	RPPX1_PARAMS_BLOCK_TYPE_LSC_PRE1,
++	RPPX1_PARAMS_BLOCK_TYPE_LSC_PRE2,
++	RPPX1_PARAMS_BLOCK_TYPE_GA_HV,
++	RPPX1_PARAMS_BLOCK_TYPE_GA_MV,
++	RPPX1_PARAMS_BLOCK_TYPE_LIN_PRE1,
++	RPPX1_PARAMS_BLOCK_TYPE_LIN_PRE2,
++};
++
++/**
++ * enum rppx1_wbmeas_mode - AWB measurement mode
++ *
++ * @RPPX1_WBMEAS_MODE_YCBCR: YCbCr measurement mode
++ * @RPPX1_WBMEAS_MODE_RGB: RGB measurement mode
++ */
++enum rppx1_wbmeas_mode {
++	RPPX1_WBMEAS_MODE_YCBCR,
++	RPPX1_WBMEAS_MODE_RGB,
++};
++
++/**
++ * struct rppx1_wbmeas_params - AWB measurement configuration
++ *
++ * The Auto-White Balance measurement module is available on the MAIN_POST pipe.
++ * It supports two measurement modes, selected by the @mode field. The
++ * measurement window is programmed through the @wnd field.
++ *
++ * To support measurement in YCbCr mode a color conversion matrix with
++ * programmable offset is available in the @ccor_coeff and @ccor_offs fields.
++ * The color conversion matrix coefficients are represented as 16 bits signed
++ * Q4.12 numbers ranging from -8 to +7.99. The per-color channel offsets are
++ * represented as 25 bits 2's complement integer numbers ranging from -16777216
++ * to +16777215.
++ *
++ * @header: block header (type = RPPX1_PARAMS_BLOCK_TYPE_WBMEAS_POST)
++ * @wnd: measurement window
++ * @mode: measurement mode (from enum rppx1_wbmeas_mode)
++ * @ymax_cmp: enable Y_MAX compare using @max_y
++ * @frames: number of frames for mean value calculation (0 = 1 frame)
++ * @reserved: padding
++ * @ref_cr_max_r: reference Cr or max red value in RGB mode, 24 bits
++ * @ref_cb_max_b: reference Cb or max blue value in RGB mode, 24 bits
++ * @min_y_max_g: luminance minimum value or max green value in RGB mode, 24 bits
++ * @max_y: luminance maximum value, only valid if @mode is set to YCbCr and
++ *	   @ymax_cmp is set to enabled, 24 bits
++ * @max_csum: chrominance sum maximum value, 24 bits
++ * @min_c: chrominance minimum value, 24 bits
++ * @ccor_coeff: coefficients for color conversion matrix, signed 16 bits Q4.6
++ * @reserved2: padding
++ * @ccor_offs: R-G-B color conversion coefficients, signed 25 bits 2's complement
++ * @reserved3: padding
++ */
++struct rppx1_wbmeas_params {
++	struct v4l2_isp_params_block_header header;
++	struct rppx1_window wnd;
++	__u8 mode;
++	__u8 ymax_cmp;
++	__u8 frames;
++	__u8 reserved;
++	__u32 ref_cr_max_r;
++	__u32 ref_cb_max_b;
++	__u32 min_y_max_g;
++	__u32 max_y;
++	__u32 max_csum;
++	__u32 min_c;
++	__u16 ccor_coeff[3][3];
++	__u16 reserved2;
++	__u32 ccor_offs[3];
++	__u32 reserved3;
++};
++
++/**
++ * struct rppx1_awbg_params  - WB gain configuration
++ *
++ * The RPP-X1 White Balance Gain module is available in the PRE1 and PRE2
++ * pre-fusion pipes and in the MAIN_POST post-fusion pipe. Userspace selects
++ * which pipe to operate by setting the @header.type field to
++ * RPPX1_PARAMS_BLOCK_TYPE_AWBG_PRE1, RPPX1_PARAMS_BLOCK_TYPE_AWBG_PRE2
++ * or RPPX1_PARAMS_BLOCK_TYPE_AWBG_POST.
++ *
++ * The White Balance module allows to specify per-color channel gains, expressed
++ * as unsigned fixed-point values as 18 bits unsigned integers in Q6.12 format
++ * with a maximum of 63.999.
++ *
++ * @header: block header (type = RPPX1_PARAMS_BLOCK_TYPE_AWBG_PRE1 or
++ *	    type = RPPX1_PARAMS_BLOCK_TYPE_AWBG_PRE2 or
++ *	    type = RPPX1_PARAMS_BLOCK_TYPE_AWBG_POST)
++ * @gain_red: gain for red component, 18-bit (unsigned Q6.12)
++ * @gain_green_r: gain for green component in red lines, 18-bit (unsigned Q6.12)
++ * @gain_blue: gain for blue component, 18-bit (unsigned Q6.12)
++ * @gain_green_b: gain for green component in blue lines, 18-bit (unsigned Q6.12)
++ */
++struct rppx1_awbg_params {
++	struct v4l2_isp_params_block_header header;
++	__u32 gain_red;
++	__u32 gain_green_r;
++	__u32 gain_blue;
++	__u32 gain_green_b;
++};
++
++/**
++ * enum rppx1_exm_mode - Exposure measurement mode
++ *
++ * Exaposure measurement mode selection (RGB/Bayer).
++ *
++ * @RPPX1_EXP_MEASURING_MODE_DISABLED: no measurement
++ * @RPPX1_EXP_MEASURING_MODE_RGB: Y/R/G/B measurement
++ * @RPPX1_EXP_MEASURING_MODE_BAYER: Bayer RGB measurement
++ */
++enum rppx1_exm_mode {
++	RPPX1_EXP_MEASURING_MODE_DISABLED,
++	RPPX1_EXP_MEASURING_MODE_RGB,
++	RPPX1_EXP_MEASURING_MODE_BAYER,
++};
++
++/**
++ * struct rppx1_exm_params - Exposure measurement configuration
++ *
++ * The RPP-X1 Exposure measurement unit is available on the PRE1 and PRE2
++ * pre-fusion pipes. Userspace selects which pipe to operate by setting
++ * the @header.type field to RPPX1_PARAMS_BLOCK_TYPE_EXM_PRE1 or
++ * RPPX1_PARAMS_BLOCK_TYPE_EXM_PRE2.
++ *
++ * Exposure measurement is performed in the RGB or Bayer domain, according to
++ * the setting of the @mode field. The exposure measurement tap point is
++ * selected according to the value of @channel_sel.
++ *
++ * The exposure measurement is performed on an input window specified in @wnd.
++ * To each color component a programmable weight coefficient is associated.
++ * Coefficients are represented as unsigned 8 bits integer values in Q1.7 format
++ * ranging from 0 to 1.992.
++ *
++ * The @last_line fields controls when the exposure measurement completes. It
++ * is usually programmed to the value of (@wnd.v_offs + @wnd.v_size + 1).
++ *
++ * @header: block header (type = RPPX1_PARAMS_BLOCK_TYPE_EXM_PRE1 or
++ *	    type = RPPX1_PARAMS_BLOCK_TYPE_EXM_PRE2)
++ * @wnd: measurement window coordinates
++ * @mode: exposure measure mode (from enum rppx1_exm_mode)
++ * @last_line: line number for which the exposure measurement completes
++ * @channel_sel: exposure measurement point (see enum rppx1_meas_chan)
++ * @coeff_r: coefficient for the red Bayer sample or red color channel, Q1.7
++ * @coeff_g_gr: coefficient for the green/red Bayer sample or green color channel, Q1.7
++ * @coeff_b: coefficient for the blue Bayer sample or blue color channel, Q1.7
++ * @coeff_gb: coefficient for the green/blue Bayer sample, unused in RGB mode, Q1.7
++ * @reserved: padding
++ */
++struct rppx1_exm_params {
++	struct v4l2_isp_params_block_header header;
++	struct rppx1_window wnd;
++	__u32 mode;
++	__u32 last_line;
++	__u8 channel_sel;
++	__u8 coeff_r;
++	__u8 coeff_g_gr;
++	__u8 coeff_b;
++	__u8 coeff_gb;
++	__u8 reserved[3];
++};
++
++/* Histogram */
++#define RPPX1_HIST_WEIGHT_GRIDS_SIZE 25
++
++/**
++ * enum rppx1_hist_mode - Histogram measurement mode
++ *
++ * Histogram measurement mode. Select which channel or combination of channels
++ * the histogram measurement is performed on.
++ *
++ * @RPPX1_HIST_MODE_DISABLE: histogram disabled
++ * @RPPX1_HIST_MODE_RGB_COMBINED: combined RGB histogram
++ * @RPPX1_HIST_MODE_R_HISTOGRAM: red channel histogram
++ * @RPPX1_HIST_MODE_GR_HISTOGRAM: green/red channel histogram
++ * @RPPX1_HIST_MODE_B_HISTOGRAM: blue channel histogram
++ * @RPPX1_HIST_MODE_GB_HISTOGRAM: green/blue histogram
++ */
++enum rppx1_hist_mode {
++	RPPX1_HIST_MODE_DISABLE,
++	RPPX1_HIST_MODE_RGB_COMBINED,
++	RPPX1_HIST_MODE_R_HISTOGRAM,
++	RPPX1_HIST_MODE_GR_HISTOGRAM,
++	RPPX1_HIST_MODE_B_HISTOGRAM,
++	RPPX1_HIST_MODE_GB_HISTOGRAM,
++};
++
++/**
++ * struct rppx1_hist_params - Histogram measurement configuration
++ *
++ * The RPP-X1 Histogram measurement unit is available on the PRE1, PRE2 and
++ * MAIN_POST pipes. Userspace selects which pipe to operate by setting the
++ * @header.type field to RPPX1_PARAMS_BLOCK_TYPE_HIST_PRE1,
++ * RPPX1_PARAMS_BLOCK_TYPE_HIST_PRE2 or
++ * RPPX1_PARAMS_BLOCK_TYPE_HIST_POST.
++ *
++ * The histogram measurement point is selected using the @channel field while
++ * histogram measurement mode is selected using the @mode field.
++ *
++ * Histogram measurement is performed by programming subsampling factors using
++ * the @v_stepsize and @h_step_inc fields and by weighted windowing, by
++ * programming the size of the measurement window @wnd with @weights associated
++ * to each cell of the 5x5 measurement grid. Weights are represented as 5 bits
++ * integer values ranging from 0 to 16.
++ *
++ * The @last_line fields controls when the histogram measurement completes. It
++ * is usually programmed to the value of (@wnd.v_offs + @wnd.v_size - 1).
++ *
++ * Histogram values are calculated by applying a per-color channel coefficient
++ * represented as an 8 bits unsigned Q1.7 integer value. The @sample_offs and
++ * @sample_shift fields allow to reduce the color dynamic range on which
++ * histogram data are produced.
++ *
++ * @header: block header (type = RPPX1_PARAMS_BLOCK_TYPE_HIST_PRE1,
++ *	    type = RPPX1_PARAMS_BLOCK_TYPE_HIST_PRE2 or
++ *	    type = RPPX1_PARAMS_BLOCK_TYPE_HIST_POST)
++ * @wnd: measurement window coordinates
++ * @last_line: line number for which the histogram measurement completes
++ * @v_stepsize: vertical subsampling divider, 7 bits
++ * @h_step_inc: horizontal subsampling step counter, 17 bits
++ * @sample_offs: sample offset, 24 bits
++ * @mode: histogram measurement mode (from enum rppx1_hist_mode)
++ * @channel_sel: histogram measurement point (see enum rppx1_meas_chan)
++ * @weights: weighting factors for each sub-window (5x5 grid)
++ * @coeff: R-G-B coefficients, 8 bits unsigned Q1.7
++ * @sample_shift: sample shift, 4 bits
++ * @reserved: padding
++ */
++struct rppx1_hist_params {
++	struct v4l2_isp_params_block_header header;
++	struct rppx1_window wnd;
++	__u32 last_line;
++	__u32 v_stepsize;
++	__u32 h_step_inc;
++	__u32 sample_offs;
++	__u8 mode;
++	__u8 channel_sel;
++	__u8 weights[RPPX1_HIST_WEIGHT_GRIDS_SIZE];
++	__u8 coeff[3];
++	__u8 sample_shift;
++	__u8 reserved;
++};
++
++/**
++ * struct rppx1_bls_fixed - BLS fixed subtraction values
++ *
++ * Fixed black level values subtracted from sensor data per Bayer channel.
++ * Negative values result in addition.
++ *
++ * The PRE1 pipe BLS module operates on a 24-bits input data and fixed black
++ * levels are stored as a signed 2's complement representation ranging from
++ * -2^24 to 2^24-1.
++ *
++ * The PRE2 pipe BLS module operates on a 12-bits input data and fixed black
++ * levels are stored as a signed 2's complement representation ranging from
++ * -2^12 to 2^12-1.
++ *
++ * Userspace is expected to provide fixed black level values with a bit-depth
++ * matching the one of pipe in use.
++ *
++ * These subtraction values are matched with the sensor native Bayer components
++ * ordering according to the cropping configuration on the input port.
++ *
++ * @a: subtraction value for channel A
++ * @b: subtraction value for channel B
++ * @c: subtraction value for channel C
++ * @d: subtraction value for channel D
++ */
++struct rppx1_bls_fixed {
++	__u32 a;
++	__u32 b;
++	__u32 c;
++	__u32 d;
++};
++
++/**
++ * enum rppx1_bls_mode - BLS subtraction mode
++ *
++ * Select if subtracted black level come from fixed or measured values.
++ *
++ * @RPPX1_BLS_MODE_FIXED: subtract fixed values
++ * @RPPX1_BLS_MODE_MEAS: subtract measured values
++ */
++enum rppx1_bls_mode {
++	RPPX1_BLS_MODE_FIXED,
++	RPPX1_BLS_MODE_MEAS,
++};
++
++/**
++ * enum rppx1_bls_win_en: BLS measurement configuration
++ *
++ * Select the measurement window to use for measured black level values.
++ *
++ * @RPPX1_BLS_WIN_EN_OFF: disable measurement
++ * @RPPX1_BLS_WIN_EN_WIN1: Enable measurement from window 1
++ * @RPPX1_BLS_WIN_EN_WIN2: enable measurement from window 2
++ * @RPPX1_BLS_WIN_EN_WIN12: enable measurement from window 1 and window 2
++ */
++enum rppx1_bls_win_en {
++	RPPX1_BLS_WIN_EN_OFF,
++	RPPX1_BLS_WIN_EN_WIN1,
++	RPPX1_BLS_WIN_EN_WIN2,
++	RPPX1_BLS_WIN_EN_WIN12,
++};
++
++/**
++ * struct rppx1_bls_params - RPP-X1 Black Level Subtraction Module
++ *
++ * The RPP-X1 Black Level Subtraction module is available on the PRE1 and PRE2
++ * pre-fusion pipes. Userspace selects which pipe to operate by setting the
++ * @header.type field to RPPX1_PARAMS_BLOCK_TYPE_BLS_PRE1 or
++ * RPPX1_PARAMS_BLOCK_TYPE_BLS_PRE2.
++ *
++ * The BLS module operates on fixed or measured data according to the setting of
++ * the @mode field. When RPPX1_BLS_MODE_FIXED is used userspace shall provide
++ * the per-channel black levels in @fixed. When RPPX1_BLS_MODE_MEAS is used
++ * userspace shall configure the measurement windows @window1 and optionally
++ * @window2 to select the optically black pixels region in the input frame. The
++ * @samples fields controls how many measure samples are used for averaging the
++ * measured black levels.
++ *
++ * @header: block header (type = RPPX1_PARAMS_BLOCK_TYPE_BLS_PRE1 or
++ *	    type == RPPX1_PARAMS_BLOCK_TYPE_BLS_PRE2)
++ * @window1: BLS measurement window 1 (14 bits)
++ * @window2: BLS measurement window 2 (14 bits)
++ * @fixed: fixed subtraction values (see enum rppx1_bls_fixed)
++ * @mode: BLS subtraction mode (see enum rppx1_bls_mode)
++ * @en_windows: BLS measurement mode (see rppx1_bls_win_en)
++ * @samples: log2 of the number of measured pixels per Bayer position
++ * @reserved: padding
++ */
++struct rppx1_bls_params {
++	struct v4l2_isp_params_block_header header;
++	struct rppx1_window window1;
++	struct rppx1_window window2;
++	struct rppx1_bls_fixed fixed;
++	__u8 mode;
++	__u8 en_windows;
++	__u8 samples;
++	__u8 reserved[5];
++};
++
++/**
++ * struct rppx1_ccor_params - Color CORrection configuration
++ *
++ * The CCOR (Color Correction) module is available on the MAIN_POST pipe. It
++ * performs color space correction on a pixel-per-pixel basis using a 3x3 matrix
++ * of coefficients and per-color channel offsets.
++ *
++ * The matrix coefficients are represented as 16 bits signed fixed point values
++ * in Q4.12 format ranging from -8 to +7.999.
++ *
++ * The per-channel color offsets are represented as 2's complement values
++ * stored in 25 bits ranging from -16777216 to 16777215.
++ *
++ * @header: block header (type = RPPX1_PARAMS_BLOCK_TYPE_CCOR_POST)
++ * @coeff: color correction matrix coefficients, 16 bits signed Q4.12
++ * @reserved: padding
++ * @offset: R, G, B offsets, 2's complement 25 bits
++ */
++struct rppx1_ccor_params {
++	struct v4l2_isp_params_block_header header;
++	__u16 coeff[3][3];
++	__u16 reserved;
++	__u32 offset[3];
++};
++
++/* Lens Shade Correction */
++#define RPPX1_LSC_SAMPLES_MAX 17
++#define RPPX1_LSC_NUM_SECTORS 16
++
++/**
++ * struct rppx1_lsc_params - Lens Shading Correction configuration
++ *
++ * The RPP-X1 Lens shading correction module is available on the PRE1 and PRE2
++ * pre-fusion pipes. Userspace selects which pipe to operate by setting the
++ * @header.type field to RPPX1_PARAMS_BLOCK_TYPE_LSC_PRE1 or
++ * RPPX1_PARAMS_BLOCK_TYPE_LSC_PRE2.
++ *
++ * The module applies per-color channel correction factors @r_data, @gr_data,
++ * @gb_data and @b_data as a 16x16 grid mapped on the image. The size of each
++ * grid segment is expressed by the @x_sect_size and @y_sect_size arrays.  Each
++ * segment shall be at least 8 pixels in size and the sum of all horizontal
++ * segments @x_sect_size shall match the input frame size width.
++ *
++ * The correction factors values are expressed as unsigned Q2.10 integers
++ * ranging from 1 to 3.999.
++ *
++ * Pre-calculated interpolation factors shall be provided in the @x_grad
++ * and @y_grad fields, expressed as 12 bits integer values.
++ *
++ * @header: block header (type = RPPX1_PARAMS_BLOCK_TYPE_LSC)
++ * @r_data: correction factors for the red channel in Q2.10 format
++ * @gr_data: correction factors for the green (red) channel in Q2.10 format
++ * @gb_data: correction factors for the green (blue) channel in Q2.10 format
++ * @b_data: correction factors for the blue channel in Q2.10 format
++ * @x_grad: Interpolation gradients for each horizontal sector (12 bits)
++ * @y_grad: Interpolation gradients for each vertical sector (12 bits)
++ * @x_sect_size: Horizontal sectors sizes
++ * @y_sect_size: Vertical sectors sizes
++ */
++struct rppx1_lsc_params {
++	struct v4l2_isp_params_block_header header;
++	__u16 r_data[RPPX1_LSC_SAMPLES_MAX][RPPX1_LSC_SAMPLES_MAX];
++	__u16 gr_data[RPPX1_LSC_SAMPLES_MAX][RPPX1_LSC_SAMPLES_MAX];
++	__u16 gb_data[RPPX1_LSC_SAMPLES_MAX][RPPX1_LSC_SAMPLES_MAX];
++	__u16 b_data[RPPX1_LSC_SAMPLES_MAX][RPPX1_LSC_SAMPLES_MAX];
++	__u16 x_grad[RPPX1_LSC_NUM_SECTORS];
++	__u16 y_grad[RPPX1_LSC_NUM_SECTORS];
++	__u16 x_sect_size[RPPX1_LSC_NUM_SECTORS];
++	__u16 y_sect_size[RPPX1_LSC_NUM_SECTORS];
++};
++
++/* Gamma Out */
++#define RPPX1_GA_MAX_SAMPLES 17
++
++/**
++ * enum rppx1_ga_seg_mode - Gamma out curve segmentation mode
++ *
++ * Segmentation mode of the 16 input sampling points for the Gamma Out
++ * Correction module.
++ *
++ * @RPPX1_GA_SEG_MODE_LOGARITHMIC: logarithmic-like segmentation mode
++ * @RPPX1_GA_SEG_MODE_EQUIDISTANT: equidistant segmentation mode
++ */
++enum rppx1_ga_seg_mode {
++	RPPX1_GA_SEG_MODE_LOGARITHMIC,
++	RPPX1_GA_SEG_MODE_EQUIDISTANT
++};
++
++/**
++ * struct rppx1_ga_params - Gamma Out Correction configuration
++ *
++ * The Gamma Out Correction module is available on the Human Vision Output
++ * Pipe (HV) and the Machine Vision Output Pipe (MV). Userspace selects
++ * which pipe to operate by setting the @header.type field to
++ * RPPX1_PARAMS_BLOCK_TYPE_GA_HV or RPPX1_PARAMS_BLOCK_TYPE_GA_MV.
++ *
++ * The module allows to apply a @gamma_y gamma correction curve to RGB data
++ * represented as a table of 16 entries. The 16 input sampling points can be
++ * equidistant or segmented using a logarithmic scale according to the value of
++ * @mode.
++ *
++ * The gamma curve values are 12 bits on the HV output pipe and 24 bits on the
++ * MV output pipe. Userspace is expected to provide the curve values with a
++ * bit-depth matching the one of pipe in use.
++ *
++ * @header: block header (type = RPPX1_PARAMS_BLOCK_TYPE_GA_HV or
++ *	    type = RPPX1_PARAMS_BLOCK_TYPE_GA_MV)
++ * @gamma_y: gamma out curve y-axis values
++ * @mode: gamma curve input segmentation mode (see rppx1_ga_seg_mode)
++ * @reserved: padding
++ */
++struct rppx1_ga_params {
++	struct v4l2_isp_params_block_header header;
++	__u32 gamma_y[RPPX1_GA_MAX_SAMPLES];
++	__u8 mode;
++	__u8 reserved[3];
++};
++
++/* Linearization (Sensor De-gamma) */
++#define RPPX1_LIN_SAMPLE_POINTS_NUM 16
++#define RPPX1_LIN_DEGAMMA_CURVE_NUM 17
++
++/**
++ * struct rppx1_lin_params - Linearization (Sensor De-gamma) configuration
++ *
++ * The RPP-X1 linearization module is available on the PRE1 and PRE2 pre-fusion
++ * pipes. Userspace selects which pipe to operate by setting the @header.type
++ * field to RPPX1_PARAMS_BLOCK_TYPE_LIN_PRE1 or
++ * RPPX1_PARAMS_BLOCK_TYPE_LIN_PRE2.
++ *
++ * The LIN module applies the per-color channel de-gamma linearization curves
++ * @curve_r, @curve_g and @curve_b defined on the input sampling points @dx.
++ *
++ * For the PRE1 pipe the de-gamma curves values are 24-bits, for the PRE2 pipe
++ * the de-gamma curve values are 12-bits.
++ *
++ * For the PRE1 pipe de-gamma module sampling points @dx values are in the range
++ * [0, 15] (4 bits). For the PRE2 pipe de-gamma module sampling points values
++ * are in the range [0, 7] (3 bits).
++ *
++ * Userspace is expected to provide the curve values and sampling points with a
++ * bit-depth matching the one of pipe in use.
++ *
++ * @header: block header (type = RPPX1_PARAMS_BLOCK_TYPE_LIN_PRE1 or
++ *	    RPPX1_PARAMS_BLOCK_TYPE_LIN_PRE2)
++ * @curve_r: de-gamma linearization curve for red channel
++ * @curve_g: de-gamma linearization curve for green channel
++ * @curve_b: de-gamma linearization curve for blue channel
++ * @dx: input sampling points
++ * @reserved: padding
++ */
++struct rppx1_lin_params {
++	struct v4l2_isp_params_block_header header;
++	__u32 curve_r[RPPX1_LIN_DEGAMMA_CURVE_NUM];
++	__u32 curve_g[RPPX1_LIN_DEGAMMA_CURVE_NUM];
++	__u32 curve_b[RPPX1_LIN_DEGAMMA_CURVE_NUM];
++	__u8 dx[RPPX1_LIN_SAMPLE_POINTS_NUM];
++	__u32 reserved;
++};
++
++/**
++ * RPPX1_PARAMS_MAX_SIZE - Maximum size of all RPP-X1 parameter blocks
++ *
++ * Some types are reported twice as the same block might be instantiated in
++ * multiple pipes.
++ */
++#define RPPX1_PARAMS_MAX_SIZE						\
++	(sizeof(struct rppx1_wbmeas_params)			+	\
++	sizeof(struct rppx1_awbg_params)			+	\
++	sizeof(struct rppx1_awbg_params)			+	\
++	sizeof(struct rppx1_awbg_params)			+	\
++	sizeof(struct rppx1_exm_params)				+	\
++	sizeof(struct rppx1_exm_params)				+	\
++	sizeof(struct rppx1_hist_params)			+	\
++	sizeof(struct rppx1_hist_params)			+	\
++	sizeof(struct rppx1_hist_params)			+	\
++	sizeof(struct rppx1_bls_params)				+	\
++	sizeof(struct rppx1_bls_params)				+	\
++	sizeof(struct rppx1_ccor_params)			+	\
++	sizeof(struct rppx1_lsc_params)				+	\
++	sizeof(struct rppx1_lsc_params)				+	\
++	sizeof(struct rppx1_ga_params)				+	\
++	sizeof(struct rppx1_ga_params)				+	\
++	sizeof(struct rppx1_lin_params)				+	\
++	sizeof(struct rppx1_lin_params))
++
++/* ---------------------------------------------------------------------------
++ * Statistics Structures
++ *
++ * The same ISP block might be instantiated in multiple pipeliness and operate
++ * on a different bitdepth/precision. For fields of varying length among
++ * different instances of the same block, use a data type that can accommodate
++ * the larger bitdepth/precision.
++ */
++
++/**
++ * enum rppx1_stats_block_type - RPP-X1 extensible stats block types
++ *
++ * NOTE: Only append to the enumeration as the numbers are uAPI.
++ *
++ * @RPPX1_STATS_BLOCK_TYPE_WBMEAS_POST: post-fusion white-balance measurement
++ * @RPPX1_STATS_BLOCK_TYPE_EXM_PRE1: pre-fusion pipe1 exposure measurement
++ * @RPPX1_STATS_BLOCK_TYPE_EXM_PRE2: pre-fusion pipe2 exposure measurement
++ * @RPPX1_STATS_BLOCK_TYPE_HIST_PRE1: pre-fusion pipe1 histogram
++ * @RPPX1_STATS_BLOCK_TYPE_HIST_PRE2: pre-fusion pipe2 histogram
++ * @RPPX1_STATS_BLOCK_TYPE_HIST_POST: post-fusion histogram
++ */
++enum rppx1_stats_block_type {
++	RPPX1_STATS_BLOCK_TYPE_WBMEAS_POST,
++	RPPX1_STATS_BLOCK_TYPE_EXM_PRE1,
++	RPPX1_STATS_BLOCK_TYPE_EXM_PRE2,
++	RPPX1_STATS_BLOCK_TYPE_HIST_PRE1,
++	RPPX1_STATS_BLOCK_TYPE_HIST_PRE2,
++	RPPX1_STATS_BLOCK_TYPE_HIST_POST,
++};
++
++/**
++ * struct rppx1_wbmeas_stats - AWB statistics
++ *
++ * @header: block header (type = RPPX1_STATS_BLOCK_TYPE_WBMEAS_POST)
++ * @cnt: Number of pixels matched
++ * @mean_y_or_g: mean Y (or G in RGB mode) value, 24-bit
++ * @mean_cb_or_b: mean Cb (or B in RGB mode) value, 24-bit
++ * @mean_cr_or_r: mean Cr (or R in RGB mode) value, 24-bit
++ */
++struct rppx1_wbmeas_stats {
++	struct v4l2_isp_block_header header;
++	__u32 cnt;
++	__u32 mean_y_or_g;
++	__u32 mean_cb_or_b;
++	__u32 mean_cr_or_r;
++};
++
++/* Exposure Measurement */
++#define RPPX1_EXM_NUM_WIN 25
++
++/**
++ * struct rppx1_exm_stats - Exposure measurement
++ *
++ * RPP-X1 exposure measurement calculates the mean value on 25 programmable
++ * windows on the input picture.
++ *
++ * @header: block header (type = RPPX1_STATS_BLOCK_TYPE_EXM_PRE1)
++ * @exp_mean: mean luminance values per block, up to 20-bit
++ * @reserved: padding
++ */
++struct rppx1_exm_stats {
++	struct v4l2_isp_block_header header;
++	__u32 exp_mean[RPPX1_EXM_NUM_WIN];
++	__u32 reserved;
++};
++
++/* Histogram */
++#define RPPX1_HIST_NUM_BINS 32
++
++/**
++ * struct rppx1_hist_stats - Histogram statistics
++ *
++ * @header: block header (type = RPPX1_STATS_BLOCK_TYPE_HIST_POST)
++ * @hist_bins: accumulation histogram results in unsigned 20-bit Q16.4 format
++ */
++struct rppx1_hist_stats {
++	struct v4l2_isp_block_header header;
++	__u32 hist_bins[RPPX1_HIST_NUM_BINS];
++};
++
++/**
++ * RPPX1_STATS_MAX_SIZE - Maximum size of all RPP-X1 statistics
++ *
++ * Some types are reported twice as the same block might be instantiated in
++ * multiple pipes.
++ */
++#define RPPX1_STATS_MAX_SIZE						\
++	(sizeof(struct rppx1_wbmeas_stats)			+	\
++	sizeof(struct rppx1_exm_stats)				+	\
++	sizeof(struct rppx1_exm_stats)				+	\
++	sizeof(struct rppx1_hist_stats)				+	\
++	sizeof(struct rppx1_hist_stats)				+	\
++	sizeof(struct rppx1_hist_stats))
++
++#endif /* __UAPI_RPP_X1_CONFIG_H */
+diff --git a/include/linux/media/v4l2-isp.h b/include/linux/upstream/linux/media/v4l2-isp.h
+similarity index 100%
+rename from include/linux/media/v4l2-isp.h
+rename to include/linux/upstream/linux/media/v4l2-isp.h
+diff --git a/include/linux/rkisp1-config.h b/include/linux/upstream/linux/rkisp1-config.h
+similarity index 93%
+rename from include/linux/rkisp1-config.h
+rename to include/linux/upstream/linux/rkisp1-config.h
+index 3e8aa77f..e2c755e1 100644
+--- a/include/linux/rkisp1-config.h
++++ b/include/linux/upstream/linux/rkisp1-config.h
+@@ -964,6 +964,92 @@ struct rkisp1_cif_isp_wdr_config {
+ 	__u8 use_iref;
+ };
+ 
++/*
++ * enum rkisp1_cif_isp_cac_h_clip_mode - horizontal clipping mode
++ *
++ * @RKISP1_CIF_ISP_CAC_H_CLIP_MODE_4PX: +/- 4 pixels
++ * @RKISP1_CIF_ISP_CAC_H_CLIP_MODE_4_5PX: +/- 4/5 pixels depending on bayer position
++ */
++enum rkisp1_cif_isp_cac_h_clip_mode {
++	RKISP1_CIF_ISP_CAC_H_CLIP_MODE_4PX = 0,
++	RKISP1_CIF_ISP_CAC_H_CLIP_MODE_4_5PX = 1,
++};
++
++/**
++ * enum rkisp1_cif_isp_cac_v_clip_mode - vertical clipping mode
++ *
++ * @RKISP1_CIF_ISP_CAC_V_CLIP_MODE_2PX: +/- 2 pixels
++ * @RKISP1_CIF_ISP_CAC_V_CLIP_MODE_3PX: +/- 3 pixels
++ * @RKISP1_CIF_ISP_CAC_V_CLIP_MODE_3_4PX: +/- 3/4 pixels depending on bayer position
++ */
++enum rkisp1_cif_isp_cac_v_clip_mode {
++	RKISP1_CIF_ISP_CAC_V_CLIP_MODE_2PX = 0,
++	RKISP1_CIF_ISP_CAC_V_CLIP_MODE_3PX = 1,
++	RKISP1_CIF_ISP_CAC_V_CLIP_MODE_3_4PX = 2,
++};
++
++/**
++ * struct rkisp1_cif_isp_cac_config - chromatic aberration correction configuration
++ *
++ * The correction is carried out by shifting the red and blue pixels relative
++ * to the green ones, depending on the distance from the optical center:
++ *
++ * @h_count_start: horizontal coordinate of the optical center (13-bit unsigned integer; [1,8191])
++ * @v_count_start: vertical coordinate of the optical center (13-bit unsigned integer; [1,8191])
++ *
++ * For each pixel, the x/y distances from the optical center are calculated and
++ * then transformed into the [0,255] range based on the following formula:
++ *
++ *   (((d << 4) >> ns) * nf) >> 5
++ *
++ * where `d` is the distance, `ns` and `nf` are the normalization parameters:
++ *
++ * @x_nf: horizontal normalization scale parameter (5-bit unsigned integer; [0,31])
++ * @x_ns: horizontal normalization shift parameter (4-bit unsigned integer; [0,15])
++ *
++ * @y_nf: vertical normalization scale parameter (5-bit unsigned integer; [0,31])
++ * @y_ns: vertical normalization shift parameter (4-bit unsigned integer; [0,15])
++ *
++ * These parameters should be chosen based on the image resolution, the position
++ * of the optical center, and the shape of pixels, so that no normalized distance
++ * is larger than 255. If the pixels have square shape, the two sets of parameters
++ * should be equal.
++ *
++ * The actual amount of correction is calculated with a third degree polynomial:
++ *
++ *   c[0] * r + c[1] * r^2 + c[2] * r^3
++ *
++ * where `c` is the set of coefficients for the given color, and `r` is distance:
++ *
++ * @red: red coefficients (5.4 two's complement; [-16,15.9375])
++ * @blue: blue coefficients (5.4 two's complement; [-16,15.9375])
++ *
++ * Finally, the amount is clipped as requested:
++ *
++ * @h_clip_mode: maximum horizontal shift (from enum rkisp1_cif_isp_cac_h_clip_mode)
++ * @v_clip_mode: maximum vertical shift (from enum rkisp1_cif_isp_cac_v_clip_mode)
++ *
++ * A positive result will shift away from the optical center, while a negative
++ * one will shift towards the optical center. In the latter case, the pixel
++ * values at the edges are duplicated.
++ */
++struct rkisp1_cif_isp_cac_config {
++	__u8 h_clip_mode;
++	__u8 v_clip_mode;
++
++	__u16 h_count_start;
++	__u16 v_count_start;
++
++	__u16 red[3];
++	__u16 blue[3];
++
++	__u8 x_nf;
++	__u8 x_ns;
++
++	__u8 y_nf;
++	__u8 y_ns;
++};
++
+ /*---------- PART2: Measurement Statistics ------------*/
+ 
+ /**
+@@ -1135,6 +1221,7 @@ struct rkisp1_stat_buffer {
+  * @RKISP1_EXT_PARAMS_BLOCK_TYPE_COMPAND_EXPAND: Companding expand curve
+  * @RKISP1_EXT_PARAMS_BLOCK_TYPE_COMPAND_COMPRESS: Companding compress curve
+  * @RKISP1_EXT_PARAMS_BLOCK_TYPE_WDR: Wide dynamic range
++ * @RKISP1_EXT_PARAMS_BLOCK_TYPE_CAC: Chromatic aberration correction
+  */
+ enum rkisp1_ext_params_block_type {
+ 	RKISP1_EXT_PARAMS_BLOCK_TYPE_BLS,
+@@ -1158,6 +1245,7 @@ enum rkisp1_ext_params_block_type {
+ 	RKISP1_EXT_PARAMS_BLOCK_TYPE_COMPAND_EXPAND,
+ 	RKISP1_EXT_PARAMS_BLOCK_TYPE_COMPAND_COMPRESS,
+ 	RKISP1_EXT_PARAMS_BLOCK_TYPE_WDR,
++	RKISP1_EXT_PARAMS_BLOCK_TYPE_CAC,
+ };
+ 
+ /* For backward compatibility */
+@@ -1504,6 +1592,22 @@ struct rkisp1_ext_params_wdr_config {
+ 	struct rkisp1_cif_isp_wdr_config config;
+ } __attribute__((aligned(8)));
+ 
++/**
++ * struct rkisp1_ext_params_cac_config - RkISP1 extensible params CAC config
++ *
++ * RkISP1 extensible parameters CAC block.
++ * Identified by :c:type:`RKISP1_EXT_PARAMS_BLOCK_TYPE_CAC`.
++ *
++ * @header: The RkISP1 extensible parameters header, see
++ *	    :c:type:`rkisp1_ext_params_block_header`
++ * @config: CAC configuration, see
++ *	    :c:type:`rkisp1_cif_isp_cac_config`
++ */
++struct rkisp1_ext_params_cac_config {
++	struct rkisp1_ext_params_block_header header;
++	struct rkisp1_cif_isp_cac_config config;
++} __attribute__((aligned(8)));
++
+ /*
+  * The rkisp1_ext_params_compand_curve_config structure is counted twice as it
+  * is used for both the COMPAND_EXPAND and COMPAND_COMPRESS block types.
+@@ -1529,14 +1633,15 @@ struct rkisp1_ext_params_wdr_config {
+ 	sizeof(struct rkisp1_ext_params_compand_bls_config)		+\
+ 	sizeof(struct rkisp1_ext_params_compand_curve_config)		+\
+ 	sizeof(struct rkisp1_ext_params_compand_curve_config)		+\
+-	sizeof(struct rkisp1_ext_params_wdr_config))
++	sizeof(struct rkisp1_ext_params_wdr_config)			+\
++	sizeof(struct rkisp1_ext_params_cac_config))
+ 
+ /**
+- * enum rksip1_ext_param_buffer_version - RkISP1 extensible parameters version
++ * enum rkisp1_ext_param_buffer_version - RkISP1 extensible parameters version
+  *
+  * @RKISP1_EXT_PARAM_BUFFER_V1: First version of RkISP1 extensible parameters
+  */
+-enum rksip1_ext_param_buffer_version {
++enum rkisp1_ext_param_buffer_version {
+ 	RKISP1_EXT_PARAM_BUFFER_V1 = V4L2_ISP_PARAMS_VERSION_V1,
+ };
+ 
+@@ -1598,7 +1703,7 @@ enum rksip1_ext_param_buffer_version {
+  *	+---------------------------------------------------------------------+
+  *
+  * @version: The RkISP1 extensible parameters buffer version, see
+- *	     :c:type:`rksip1_ext_param_buffer_version`
++ *	     :c:type:`rkisp1_ext_param_buffer_version`
+  * @data_size: The RkISP1 configuration data effective size, excluding this
+  *	       header
+  * @data: The RkISP1 extensible configuration data blocks
+diff --git a/include/linux/stddef.h b/include/linux/upstream/linux/stddef.h
+similarity index 100%
+rename from include/linux/stddef.h
+rename to include/linux/upstream/linux/stddef.h
+diff --git a/include/linux/udmabuf.h b/include/linux/upstream/linux/udmabuf.h
+similarity index 100%
+rename from include/linux/udmabuf.h
+rename to include/linux/upstream/linux/udmabuf.h
+diff --git a/include/linux/v4l2-common.h b/include/linux/upstream/linux/v4l2-common.h
+similarity index 100%
+rename from include/linux/v4l2-common.h
+rename to include/linux/upstream/linux/v4l2-common.h
+diff --git a/include/linux/v4l2-controls.h b/include/linux/upstream/linux/v4l2-controls.h
+similarity index 99%
+rename from include/linux/v4l2-controls.h
+rename to include/linux/upstream/linux/v4l2-controls.h
+index c0d9cab3..c12f5ff8 100644
+--- a/include/linux/v4l2-controls.h
++++ b/include/linux/upstream/linux/v4l2-controls.h
+@@ -121,6 +121,15 @@ enum v4l2_colorfx {
+  */
+ #define V4L2_CID_USER_MEYE_BASE			(V4L2_CID_USER_BASE + 0x1000)
+ 
++/*
++ * The base for the vim2m driver controls.
++ * We reserve 16 controls for this driver.
++ * The vim2m control range clashed with the meye control range, which was not
++ * intended, but since the meye driver has been removed, we can just keep the
++ * vim2m control range.
++ */
++#define V4L2_CID_USER_VIM2M_BASE		(V4L2_CID_USER_BASE + 0x1000)
++
+ /* The base for the bttv driver controls.
+  * We reserve 32 controls for this driver. */
+ #define V4L2_CID_USER_BTTV_BASE			(V4L2_CID_USER_BASE + 0x1010)
+@@ -177,10 +186,6 @@ enum v4l2_colorfx {
+  * We reserve 128 controls for this driver.
+  */
+ #define V4L2_CID_USER_CCS_BASE			(V4L2_CID_USER_BASE + 0x10f0)
+-
+-/* The base for the bcm2835-isp driver controls.
+- * We reserve 16 controls for this driver. */
+-#define V4L2_CID_USER_BCM2835_ISP_BASE		(V4L2_CID_USER_BASE + 0x10e0)
+ /*
+  * The base for Allegro driver controls.
+  * We reserve 16 controls for this driver.
+@@ -236,6 +241,18 @@ enum v4l2_colorfx {
+  */
+ #define V4L2_CID_USER_MALI_C55_BASE		(V4L2_CID_USER_BASE + 0x1230)
+ 
++/*
++ * The base for the ST DCMIPP driver controls.
++ * We reserve 16 controls for this driver
++ */
++#define V4L2_CID_USER_DCMIPP_BASE		(V4L2_CID_USER_BASE + 0x1240)
++
++/*
++ * The base for IT6625/IT6626 driver controls.
++ * We reserve 16 controls for this driver.
++ */
++#define V4L2_CID_USER_IT6625_BASE		(V4L2_CID_USER_BASE + 0x1250)
++
+ /* MPEG-class control IDs */
+ /* The MPEG controls are applicable to all codec controls
+  * and the 'MPEG' part of the define is historical */
+@@ -464,6 +481,8 @@ enum v4l2_mpeg_video_intra_refresh_period_type {
+ 	V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE_CYCLIC	= 1,
+ };
+ 
++#define V4L2_CID_MPEG_VIDEO_BACKGROUND_DETECTION	(V4L2_CID_CODEC_BASE + 238)
++
+ /* CIDs for the MPEG-2 Part 2 (H.262) codec */
+ #define V4L2_CID_MPEG_VIDEO_MPEG2_LEVEL			(V4L2_CID_CODEC_BASE+270)
+ enum v4l2_mpeg_video_mpeg2_level {
+diff --git a/include/linux/v4l2-mediabus.h b/include/linux/upstream/linux/v4l2-mediabus.h
+similarity index 100%
+rename from include/linux/v4l2-mediabus.h
+rename to include/linux/upstream/linux/v4l2-mediabus.h
+diff --git a/include/linux/v4l2-subdev.h b/include/linux/upstream/linux/v4l2-subdev.h
+similarity index 98%
+rename from include/linux/v4l2-subdev.h
+rename to include/linux/upstream/linux/v4l2-subdev.h
+index 839b1329..2347e266 100644
+--- a/include/linux/v4l2-subdev.h
++++ b/include/linux/upstream/linux/v4l2-subdev.h
+@@ -204,11 +204,6 @@ struct v4l2_subdev_capability {
+  * on a video node.
+  */
+ #define V4L2_SUBDEV_ROUTE_FL_ACTIVE		(1U << 0)
+-/*
+- * Is the route immutable? The ACTIVE flag of an immutable route may not be
+- * unset.
+- */
+-#define V4L2_SUBDEV_ROUTE_FL_IMMUTABLE		(1U << 1)
+ 
+ /**
+  * struct v4l2_subdev_route - A route inside a subdev
+diff --git a/include/linux/videodev2.h b/include/linux/upstream/linux/videodev2.h
+similarity index 98%
+rename from include/linux/videodev2.h
+rename to include/linux/upstream/linux/videodev2.h
+index 8bccad84..211a681b 100644
+--- a/include/linux/videodev2.h
++++ b/include/linux/upstream/linux/videodev2.h
+@@ -843,8 +843,6 @@ struct v4l2_pix_format {
+ #define V4L2_META_FMT_D4XX        v4l2_fourcc('D', '4', 'X', 'X') /* D4XX Payload Header metadata */
+ #define V4L2_META_FMT_UVC_MSXU_1_5  v4l2_fourcc('U', 'V', 'C', 'M') /* UVC MSXU metadata */
+ #define V4L2_META_FMT_VIVID	  v4l2_fourcc('V', 'I', 'V', 'D') /* Vivid Metadata */
+-#define V4L2_META_FMT_SENSOR_DATA v4l2_fourcc('S', 'E', 'N', 'S') /* Sensor Ancillary metadata */
+-#define V4L2_META_FMT_BCM2835_ISP_STATS v4l2_fourcc('B', 'S', 'T', 'A') /* BCM2835 ISP image statistics output */
+ 
+ /* Vendor specific - used for RK_ISP1 camera sub-system */
+ #define V4L2_META_FMT_RK_ISP1_PARAMS	v4l2_fourcc('R', 'K', '1', 'P') /* Rockchip ISP1 3A Parameters */
+@@ -864,17 +862,10 @@ struct v4l2_pix_format {
+ #define V4L2_META_FMT_MALI_C55_PARAMS	v4l2_fourcc('C', '5', '5', 'P') /* ARM Mali-C55 Parameters */
+ #define V4L2_META_FMT_MALI_C55_STATS	v4l2_fourcc('C', '5', '5', 'S') /* ARM Mali-C55 3A Statistics */
+ 
+-/*
+- * Line-based metadata formats. Remember to update v4l_fill_fmtdesc() when
+- * adding new ones!
+- */
+-#define V4L2_META_FMT_GENERIC_8		v4l2_fourcc('M', 'E', 'T', '8') /* Generic 8-bit metadata */
+-#define V4L2_META_FMT_GENERIC_CSI2_10	v4l2_fourcc('M', 'C', '1', 'A') /* 10-bit CSI-2 packed 8-bit metadata */
+-#define V4L2_META_FMT_GENERIC_CSI2_12	v4l2_fourcc('M', 'C', '1', 'C') /* 12-bit CSI-2 packed 8-bit metadata */
+-#define V4L2_META_FMT_GENERIC_CSI2_14	v4l2_fourcc('M', 'C', '1', 'E') /* 14-bit CSI-2 packed 8-bit metadata */
+-#define V4L2_META_FMT_GENERIC_CSI2_16	v4l2_fourcc('M', 'C', '1', 'G') /* 16-bit CSI-2 packed 8-bit metadata */
+-#define V4L2_META_FMT_GENERIC_CSI2_20	v4l2_fourcc('M', 'C', '1', 'K') /* 20-bit CSI-2 packed 8-bit metadata */
+-#define V4L2_META_FMT_GENERIC_CSI2_24	v4l2_fourcc('M', 'C', '1', 'O') /* 24-bit CSI-2 packed 8-bit metadata */
++/* Vendor specific - used for Dreamchip RPP-X1 ISP */
++#define V4L2_META_FMT_RPPX1_PARAMS	v4l2_fourcc('D', 'R', '1', 'P') /* Dreamchip RPP-X1 Parameters */
++#define V4L2_META_FMT_RPPX1_STATS	v4l2_fourcc('D', 'R', '1', 'S') /* Dreamchip RPP-X1 Statistics */
++
+ 
+ /* priv field value to indicates that subsequent fields are valid. */
+ #define V4L2_PIX_FMT_PRIV_MAGIC		0xfeedcafe
+diff --git a/meson.build b/meson.build
+index 6d54fc7a..d6f0e0ed 100644
+--- a/meson.build
++++ b/meson.build
+@@ -200,7 +200,11 @@ add_project_arguments(c_arguments, language : 'c')
+ add_project_arguments(cpp_arguments, language : 'cpp')
+ add_project_link_arguments(cpp_arguments, language : 'cpp')
+ 
+-libcamera_includes = include_directories('include')
++libcamera_includes = include_directories(
++    'include',
++    'include/linux/local',
++    'include/linux/upstream',
++)
+ 
+ # Sub-directories fill py_modules with their dependencies.
+ py_modules = []
+@@ -218,6 +222,7 @@ pipelines_support = {
+     'imx8-isi':     arch_arm,
+     'ipu3':         arch_x86,
+     'mali-c55':     arch_arm,
++    'rcar-gen4':    arch_arm,
+     'rkisp1':       arch_arm,
+     'rpi/pisp':     arch_arm,
+     'rpi/vc4':      arch_arm,
+diff --git a/meson_options.txt b/meson_options.txt
+index e829ebe6..283a56ad 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -21,10 +21,10 @@ option('cam-output-kms',
+         value : 'auto',
+         description : 'Enable KMS output in the cam application')
+ 
+-option('cam-output-sdl2',
++option('cam-output-sdl3',
+         type : 'feature',
+         value : 'auto',
+-        description : 'Enable SDL2 output in the cam application')
++        description : 'Enable SDL3 output in the cam application')
+ 
+ option('cam-jpeg',
+         type : 'feature',
+@@ -49,7 +49,7 @@ option('gstreamer',
+ option('ipas',
+         type : 'array',
+         choices : ['ipu3', 'mali-c55', 'rkisp1', 'rpi/pisp', 'rpi/vc4',
+-                   'softisp', 'vimc'],
++                   'rppx1', 'softisp', 'vimc'],
+         description : 'Select which IPA modules to build')
+ 
+ option('lc-compliance',
+@@ -81,6 +81,7 @@ option('pipelines',
+             'imx8-isi',
+             'ipu3',
+             'mali-c55',
++            'rcar-gen4',
+             'rkisp1',
+             'rpi/pisp',
+             'rpi/vc4',
+diff --git a/src/ipa/libipa/agc.cpp b/src/ipa/libipa/agc.cpp
+index 182dd738..4b2e65f3 100644
+--- a/src/ipa/libipa/agc.cpp
++++ b/src/ipa/libipa/agc.cpp
+@@ -56,27 +56,26 @@ namespace agc {
+ 
+ /**
+  * \fn prepareControls(ControlList &controls, const CameraSensorHelper *sensor,
+- *                     uint32_t exposure, double gain)
++ *                     const FrameContext &frameContext)
+  * \param[out] controls The controls list to populate
+  * \param[in] sensor The CameraSensorHelper
+- * \param[in] exposure The exposure (in lines)
+- * \param[in] gain The analogue gain
++ * \param[in] frameContext The agc frame context
+  *
+- * This function sets \a V4L2_CID_EXPOSURE and \a V4L2_CID_ANALOGUE_GAIN
+- * in \a controls. The gain is mapped to the gain code if \a sensor is provided,
+- * otherwise the gain value will be used directly.
++ * This function sets \a V4L2_CID_EXPOSURE, \a V4L2_CID_ANALOGUE_GAIN, and
++ * \a V4L2_CID_VBLANK in \a controls. The gain is mapped to the gain code
++ * if \a sensor is provided, otherwise the gain value will be used directly.
+  */
+ 
+ /**
+  * \struct Session
+  * \brief Session configuration for AgcAlgorithm
+  *
++ * \var Session::minExposure
++ * \brief Minimum exposure (in lines) for the streaming session
++ *
+  * \var Session::minExposureTime
+  * \brief Minimum exposure time for the streaming session
+  *
+- * \var Session::maxExposureTime
+- * \brief Maximum exposure time for the streaming session
+- *
+  * \var Session::minAnalogueGain
+  * \brief Minimum analogue gain for the streaming session
+  *
+@@ -101,6 +100,11 @@ namespace agc {
+  * \var Session::sensor.outputSize
+  * \brief Configured output size of the sensor
+  *
++ * \var Session::sensor.exposureMargin
++ * \brief Exposure margin of the sensor
++ *
++ * \sa CameraSensorHelper::exposureMargin()
++ *
+  * \var Session::autoAllowed
+  * \copybrief AgcAlgorithm::ConfigurationParams::autoAllowed
+  * \sa AgcAlgorithm::ConfigurationParams::autoAllowed
+@@ -222,6 +226,20 @@ namespace agc {
+ 
+ } /* namespace agc */
+ 
++namespace {
++
++[[nodiscard]]
++uint32_t clampExposure(const agc::Session &session, const agc::FrameContext &frameContext,
++		       uint32_t exposure)
++{
++	const uint32_t maxFrame = frameContext.maxFrameDuration / session.lineDuration;
++	const uint32_t maxExposure = maxFrame - session.sensor.exposureMargin;
++
++	return std::clamp(exposure, session.minExposure, maxExposure);
++}
++
++} /* namespace */
++
+ /**
+  * \class AgcAlgorithm
+  * \brief libIPA LSC algorithm algorithm
+@@ -299,7 +317,7 @@ namespace agc {
+  *
+  * If a CameraSensorHelper is provided in \a sensor, an instance of
+  * AgcMeanLuminance is instantiated and the tuning data is loaded by
+- * calling AgcMeanLuminance::parseTuningData(). Otherwise an instance
++ * calling AgcMeanLuminance::Configuration::parse(). Otherwise an instance
+  * of AgcMSV is instantiated, and in this case the tuning data is ignored.
+  *
+  * \return 0 on success, or a negative error code
+@@ -310,10 +328,12 @@ int AgcAlgorithm::init(const ValueNode &tuningData, CameraSensorHelper *sensor,
+ 		       const ConfigurationParams &config)
+ {
+ 	if (sensor) {
+-		auto &impl = impl_.emplace<AgcMeanLuminance>();
+-		int ret = impl.parseTuningData(tuningData);
+-		if (ret)
+-			return ret;
++		auto agcConfig = AgcMeanLuminance::Configuration::parse(tuningData);
++		if (!agcConfig)
++			return -EINVAL;
++
++		tuning_.hasExposureModes = !agcConfig->exposureModeHelpers.empty();
++		impl_.emplace<AgcMeanLuminance>(std::move(*agcConfig));
+ 	} else {
+ 		impl_.emplace<AgcMSV>();
+ 	}
+@@ -361,7 +381,12 @@ int AgcAlgorithm::configure(agc::Session &session, agc::ActiveState &state,
+ 	session.lineDuration = lineLength * 1.0s / config.sensorInfo.pixelRate;
+ 	session.sensor.outputSize = config.sensorInfo.outputSize;
+ 
+-	const double lineDurationUs = session.lineDuration.get<std::micro>();
++	auto exposureMargin = sensor_ ? sensor_->exposureMargin() : std::nullopt;
++	session.sensor.exposureMargin = exposureMargin.value_or(4);
++	if (!exposureMargin)
++		LOG(Agc, Warning)
++			<< "Sensor exposure margin not available, using "
++			<< session.sensor.exposureMargin;
+ 
+ 	/*
+ 	 * Compute exposure time limits from the V4L2_CID_EXPOSURE control
+@@ -370,7 +395,6 @@ int AgcAlgorithm::configure(agc::Session &session, agc::ActiveState &state,
+ 
+ 	const ControlInfo &v4l2Exposure = config.sensorControls.find(V4L2_CID_EXPOSURE)->second;
+ 	int32_t minExposure = v4l2Exposure.min().get<int32_t>();
+-	int32_t maxExposure = v4l2Exposure.max().get<int32_t>();
+ 	int32_t defExposure = v4l2Exposure.def().get<int32_t>();
+ 
+ 	/* Compute the analogue gain limits. */
+@@ -383,46 +407,45 @@ int AgcAlgorithm::configure(agc::Session &session, agc::ActiveState &state,
+ 	float maxGain = extractGain(v4l2Gain.max());
+ 	float defGain = extractGain(v4l2Gain.def());
+ 
+-	LOG(Agc, Debug)
+-		<< "exposure: [" << minExposure << ',' << maxExposure << "], "
+-		<< "gain: [" << minGain << ',' << maxGain << "], "
+-		<< "line-duration: " << session.lineDuration << ", "
+-		<< "sensor-output: " << session.sensor.outputSize;
+-
+-	/*
+-	 * Compute the frame duration limits.
+-	 *
+-	 * The frame length is computed assuming a fixed line length combined
+-	 * with the vertical frame sizes.
+-	 */
+-
+-	const ControlInfo &v4l2VBlank = config.sensorControls.find(V4L2_CID_VBLANK)->second;
+-	std::array<uint32_t, 3> frameHeights{
+-		v4l2VBlank.min().get<int32_t>() + config.sensorInfo.outputSize.height,
+-		v4l2VBlank.max().get<int32_t>() + config.sensorInfo.outputSize.height,
+-		v4l2VBlank.def().get<int32_t>() + config.sensorInfo.outputSize.height,
+-	};
+-
+-	std::array<int64_t, 3> frameDurations;
+-	for (unsigned int i = 0; i < frameHeights.size(); ++i) {
+-		uint64_t frameSize = static_cast<uint64_t>(lineLength) * frameHeights[i];
+-		frameDurations[i] = frameSize * 1000000U / config.sensorInfo.pixelRate;
+-	}
+-
+ 	/*
+ 	 * When the AGC computes the new exposure values for a frame, it needs
+ 	 * to know the limits for exposure time and analogue gain. As it depends
+ 	 * on the sensor, update it with the controls.
+-	 *
+-	 * \todo take VBLANK into account for maximum exposure time
+ 	 */
++	session.minExposure = minExposure;
+ 	session.minExposureTime = minExposure * session.lineDuration;
+-	session.maxExposureTime = maxExposure * session.lineDuration;
+ 	session.minAnalogueGain = minGain;
+ 	session.maxAnalogueGain = maxGain;
+ 	session.defAnalogueGain = defGain;
+-	session.minFrameDuration = std::chrono::microseconds(frameDurations[0]);
+-	session.maxFrameDuration = std::chrono::microseconds(frameDurations[1]);
++	session.minFrameDuration = config.sensorInfo.minFrameLength * session.lineDuration;
++	session.maxFrameDuration = config.sensorInfo.maxFrameLength * session.lineDuration;
++
++	/*
++	 * The assumption is that the minimum exposure time is independent of vblank,
++	 * only the maximum exposure time is affected by it.
++	 */
++	const uint32_t maxExposure = config.sensorInfo.maxFrameLength - session.sensor.exposureMargin;
++	const utils::Duration maxExposureTime = maxExposure * session.lineDuration;
++
++	LOG(Agc, Debug)
++		<< "exposure: [" << session.minExposure << ',' << maxExposure << "], "
++		<< "exposure-time: [" << session.minExposureTime << ',' << maxExposureTime << "], "
++		<< "gain: [" << session.minAnalogueGain << ',' << session.maxAnalogueGain << "], "
++		<< "line-length: " << lineLength << ", "
++		<< "line-duration: " << session.lineDuration << ", "
++		<< "frame-height: [" << config.sensorInfo.minFrameLength << ',' << config.sensorInfo.maxFrameLength << "], "
++		<< "sensor-output: " << session.sensor.outputSize << ", "
++		<< "sensor-exposure-margin: " << session.sensor.exposureMargin;
++
++	/*
++	 * This is a sanity check. If this fails, something is very likely off.
++	 * Equality could theoretically be allowed, but it is not so that
++	 * `(frameDuration / lineDuration) - exposureMargin` is no less
++	 * than the minimum exposure time even if the division is slightly
++	 * inaccurate.
++	 */
++	if (session.minExposure + session.sensor.exposureMargin >= config.sensorInfo.minFrameLength)
++		return -EINVAL;
+ 
+ 	/* Configure the default exposure and gain. */
+ 	state = {};
+@@ -448,43 +471,6 @@ int AgcAlgorithm::configure(agc::Session &session, agc::ActiveState &state,
+ 	config.ctrlMap.erase(&controls::AeConstraintMode);
+ 	config.ctrlMap.erase(&controls::AeExposureMode);
+ 
+-	/* \todo Move this to the `Camera` class. */
+-	config.ctrlMap[&controls::AeEnable] = ControlInfo{
+-		false, session.autoAllowed, session.autoAllowed
+-	};
+-	config.ctrlMap[&controls::AnalogueGain] = ControlInfo{
+-		minGain, maxGain, defGain
+-	};
+-	config.ctrlMap[&controls::ExposureTime] = ControlInfo{
+-		static_cast<int32_t>(minExposure * lineDurationUs),
+-		static_cast<int32_t>(maxExposure * lineDurationUs),
+-		static_cast<int32_t>(defExposure * lineDurationUs),
+-	};
+-	config.ctrlMap[&controls::FrameDurationLimits] = ControlInfo{
+-		frameDurations[0], frameDurations[1],
+-		std::span<const int64_t, 2>{ { frameDurations[0], frameDurations[1] } },
+-	};
+-
+-	const auto add = [&](const ControlId &cid, const auto &automatic, const auto &manual) {
+-		std::array<ControlValue, 2> values;
+-		size_t count = 0;
+-
+-		if (session.autoAllowed)
+-			values[count++] = ControlValue(automatic);
+-
+-		values[count++] = ControlValue(manual);
+-
+-		config.ctrlMap[&cid] = ControlInfo{
+-			{ values.data(), count },
+-			ControlValue(session.autoAllowed ? automatic : manual),
+-		};
+-	};
+-
+-	add(controls::ExposureTimeMode,
+-	    controls::ExposureTimeModeAuto, controls::ExposureTimeModeManual);
+-	add(controls::AnalogueGainMode,
+-	    controls::AnalogueGainModeAuto, controls::AnalogueGainModeManual);
+-
+ 	std::visit(utils::overloaded{
+ 		[&](AgcMSV &) {
+ 			/* No constraint/exposure mode support. */
+@@ -531,6 +517,65 @@ int AgcAlgorithm::configure(agc::Session &session, agc::ActiveState &state,
+ 		},
+ 	}, impl_);
+ 
++	if (session.autoAllowed) {
++		/* By default do not run faster than 30fps. */
++		state.minFrameDuration = std::clamp(
++			utils::Duration(1.0s / 30),
++			session.minFrameDuration, session.maxFrameDuration);
++
++		if (!tuning_.hasExposureModes) {
++			/*
++			 * By default do not run slower than 15fps
++			 * if no exposure modes are defined.
++			 */
++			state.maxFrameDuration = std::clamp(
++				utils::Duration(1.0s / 15),
++				state.minFrameDuration, session.maxFrameDuration);
++		}
++	}
++
++	/* \todo Move this to the `Camera` class. */
++	config.ctrlMap[&controls::AeEnable] = ControlInfo{
++		false, session.autoAllowed, session.autoAllowed
++	};
++	config.ctrlMap[&controls::AnalogueGain] = ControlInfo{
++		minGain, maxGain, defGain
++	};
++	config.ctrlMap[&controls::ExposureTime] = ControlInfo{
++		static_cast<int32_t>(session.minExposureTime.get<std::micro>()),
++		static_cast<int32_t>(maxExposureTime.get<std::micro>()),
++		static_cast<int32_t>(state.automatic.exposure *
++				     session.lineDuration.get<std::micro>()),
++	};
++	config.ctrlMap[&controls::FrameDurationLimits] = ControlInfo{
++		static_cast<int64_t>(session.minFrameDuration.get<std::micro>()),
++		static_cast<int64_t>(session.maxFrameDuration.get<std::micro>()),
++		std::span<const int64_t, 2>{ {
++			static_cast<int64_t>(state.minFrameDuration.get<std::micro>()),
++			static_cast<int64_t>(state.maxFrameDuration.get<std::micro>()),
++		} },
++	};
++
++	const auto add = [&](const ControlId &cid, const auto &automatic, const auto &manual) {
++		std::array<ControlValue, 2> values;
++		size_t count = 0;
++
++		if (session.autoAllowed)
++			values[count++] = ControlValue(automatic);
++
++		values[count++] = ControlValue(manual);
++
++		config.ctrlMap[&cid] = ControlInfo{
++			{ values.data(), count },
++			ControlValue(session.autoAllowed ? automatic : manual),
++		};
++	};
++
++	add(controls::ExposureTimeMode,
++	    controls::ExposureTimeModeAuto, controls::ExposureTimeModeManual);
++	add(controls::AnalogueGainMode,
++	    controls::AnalogueGainModeAuto, controls::AnalogueGainModeManual);
++
+ 	return 0;
+ }
+ 
+@@ -591,6 +636,20 @@ void AgcAlgorithm::queueRequest(const agc::Session &session, agc::ActiveState &s
+ 		}
+ 	}
+ 
++	const auto &frameDurationLimits = controls.get(controls::FrameDurationLimits);
++	if (frameDurationLimits) {
++		/* Limit the control value to the limits in ControlInfo */
++		state.minFrameDuration = std::clamp<utils::Duration>(
++			std::chrono::microseconds((*frameDurationLimits).front()),
++			session.minFrameDuration, session.maxFrameDuration);
++
++		state.maxFrameDuration = std::clamp<utils::Duration>(
++			std::chrono::microseconds((*frameDurationLimits).back()),
++			state.minFrameDuration, session.maxFrameDuration);
++	}
++	frameContext.minFrameDuration = state.minFrameDuration;
++	frameContext.maxFrameDuration = state.maxFrameDuration;
++
+ 	const auto &exposure = controls.get(controls::ExposureTime);
+ 	if (exposure && !state.autoExposureEnabled) {
+ 		state.manual.exposure = *exposure * 1.0us / session.lineDuration;
+@@ -609,7 +668,7 @@ void AgcAlgorithm::queueRequest(const agc::Session &session, agc::ActiveState &s
+ 	frameContext.autoGainEnabled = state.autoGainEnabled;
+ 
+ 	if (!frameContext.autoExposureEnabled)
+-		frameContext.exposure = state.manual.exposure;
++		frameContext.exposure = clampExposure(session, frameContext, state.manual.exposure);
+ 	if (!frameContext.autoGainEnabled)
+ 		frameContext.gain = state.manual.gain;
+ 
+@@ -632,20 +691,6 @@ void AgcAlgorithm::queueRequest(const agc::Session &session, agc::ActiveState &s
+ 	if (exposureValue)
+ 		state.exposureValue = *exposureValue;
+ 	frameContext.exposureValue = state.exposureValue;
+-
+-	const auto &frameDurationLimits = controls.get(controls::FrameDurationLimits);
+-	if (frameDurationLimits) {
+-		/* Limit the control value to the limits in ControlInfo */
+-		state.minFrameDuration = std::clamp<utils::Duration>(
+-			std::chrono::microseconds((*frameDurationLimits).front()),
+-			session.minFrameDuration, session.maxFrameDuration);
+-
+-		state.maxFrameDuration = std::clamp<utils::Duration>(
+-			std::chrono::microseconds((*frameDurationLimits).back()),
+-			session.minFrameDuration, session.maxFrameDuration);
+-	}
+-	frameContext.minFrameDuration = state.minFrameDuration;
+-	frameContext.maxFrameDuration = state.maxFrameDuration;
+ }
+ 
+ /**
+@@ -724,7 +769,7 @@ void AgcAlgorithm::process(const agc::Session &session, agc::ActiveState &state,
+ 			   ControlList &metadata)
+ {
+ 	if (!params) {
+-		processFrameDuration(session, frameContext, frameContext.minFrameDuration);
++		processFrameDuration(session, frameContext);
+ 		fillMetadata(session, frameContext, metadata);
+ 		return;
+ 	}
+@@ -736,21 +781,19 @@ void AgcAlgorithm::process(const agc::Session &session, agc::ActiveState &state,
+ 	/*
+ 	 * Set the AGC limits using the fixed exposure time and/or gain in
+ 	 * manual mode, or the sensor limits in auto mode.
++	 *
++	 * \todo This uses the configuration from an already completed frame.
+ 	 */
+-	utils::Duration minExposureTime;
+-	utils::Duration maxExposureTime;
++	utils::Duration minExposureTime = session.minExposureTime;
++	utils::Duration maxExposureTime = frameContext.maxFrameDuration -
++					  session.sensor.exposureMargin * lineDuration;
+ 	double minAnalogueGain;
+ 	double maxAnalogueGain;
+ 
+-	/* \todo This uses the configuration from an already completed frame. */
+-
+-	if (frameContext.autoExposureEnabled) {
+-		minExposureTime = session.minExposureTime;
+-		maxExposureTime = std::clamp(frameContext.maxFrameDuration,
+-					     session.minExposureTime,
+-					     session.maxExposureTime);
+-	} else {
+-		minExposureTime = lineDuration * frameContext.exposure;
++	if (!frameContext.autoExposureEnabled) {
++		minExposureTime = std::clamp<utils::Duration>(
++			frameContext.exposure * lineDuration,
++			minExposureTime, maxExposureTime);
+ 		maxExposureTime = minExposureTime;
+ 	}
+ 
+@@ -820,6 +863,8 @@ void AgcAlgorithm::process(const agc::Session &session, agc::ActiveState &state,
+ 		},
+ 	}, impl_);
+ 
++	state.automatic.exposure = clampExposure(session, frameContext, state.automatic.exposure);
++
+ 	const utils::Duration newExposureTime = state.automatic.exposure * lineDuration;
+ 
+ 	LOG(Agc, Debug)
+@@ -828,12 +873,7 @@ void AgcAlgorithm::process(const agc::Session &session, agc::ActiveState &state,
+ 		<< "quantization-gain: " << state.automatic.quantizationGain << ", "
+ 		<< "digital-gain: " << state.automatic.digitalGain;
+ 
+-	/*
+-	 * Expand the target frame duration so that we do not run faster than
+-	 * the minimum frame duration when we have short exposures.
+-	 */
+-	processFrameDuration(session, frameContext,
+-			     std::max(frameContext.minFrameDuration, newExposureTime));
++	processFrameDuration(session, frameContext);
+ 
+ 	fillMetadata(session, frameContext, metadata);
+ }
+@@ -842,22 +882,27 @@ void AgcAlgorithm::process(const agc::Session &session, agc::ActiveState &state,
+  * \brief Process frame duration and compute vblank
+  * \param[in] session The session parameters
+  * \param[in] frameContext The current frame context
+- * \param[in] frameDuration The target frame duration
+  *
+  * Compute and populate vblank from the target frame duration.
+  */
+ void AgcAlgorithm::processFrameDuration(const agc::Session &session,
+-					agc::FrameContext &frameContext,
+-					utils::Duration frameDuration)
++					agc::FrameContext &frameContext)
+ {
+ 	const utils::Duration &lineDuration = session.lineDuration;
+ 
+-	frameContext.vblank =
+-		(frameDuration / lineDuration) - session.sensor.outputSize.height;
++	/*
++	 * Expand the target frame duration so that we do not run faster than
++	 * the minimum frame duration when we have short exposures.
++	 */
++	const auto frameLength = std::max<uint32_t>(
++		std::min(std::ceil(frameContext.minFrameDuration / lineDuration),
++			 frameContext.maxFrameDuration / lineDuration),
++		frameContext.exposure + session.sensor.exposureMargin);
++
++	frameContext.vblank = frameLength - session.sensor.outputSize.height;
+ 
+ 	/* Update frame duration accounting for line length quantization. */
+-	frameContext.frameDuration =
+-		(session.sensor.outputSize.height + frameContext.vblank) * lineDuration;
++	frameContext.frameDuration = frameLength * lineDuration;
+ }
+ 
+ void AgcAlgorithm::fillMetadata(const agc::Session &session,
+@@ -869,6 +914,9 @@ void AgcAlgorithm::fillMetadata(const agc::Session &session,
+ 	metadata.set(controls::ExposureTime,
+ 		     utils::Duration(session.lineDuration * frameContext.exposure).get<std::micro>());
+ 	metadata.set(controls::FrameDuration, frameContext.frameDuration.get<std::micro>());
++	metadata.set(controls::FrameDurationLimits,
++		     { static_cast<int64_t>(frameContext.minFrameDuration.get<std::micro>()),
++		       static_cast<int64_t>(frameContext.maxFrameDuration.get<std::micro>()) });
+ 	metadata.set(controls::ExposureTimeMode, frameContext.autoExposureEnabled
+ 						 ? controls::ExposureTimeModeAuto
+ 						 : controls::ExposureTimeModeManual);
+@@ -876,9 +924,11 @@ void AgcAlgorithm::fillMetadata(const agc::Session &session,
+ 						 ? controls::AnalogueGainModeAuto
+ 						 : controls::AnalogueGainModeManual);
+ 
+-	metadata.set(controls::AeExposureMode, frameContext.exposureMode);
+-	metadata.set(controls::AeConstraintMode, frameContext.constraintMode);
+-	metadata.set(controls::ExposureValue, frameContext.exposureValue);
++	if (session.autoAllowed) {
++		metadata.set(controls::AeExposureMode, frameContext.exposureMode);
++		metadata.set(controls::AeConstraintMode, frameContext.constraintMode);
++		metadata.set(controls::ExposureValue, frameContext.exposureValue);
++	}
+ }
+ 
+ } /* namespace ipa */
+diff --git a/src/ipa/libipa/agc.h b/src/ipa/libipa/agc.h
+index a5700d26..bcd42f62 100644
+--- a/src/ipa/libipa/agc.h
++++ b/src/ipa/libipa/agc.h
+@@ -36,8 +36,8 @@ class Histogram;
+ namespace agc {
+ 
+ struct Session {
++	uint32_t minExposure;
+ 	utils::Duration minExposureTime;
+-	utils::Duration maxExposureTime;
+ 	double minAnalogueGain;
+ 	double maxAnalogueGain;
+ 	double defAnalogueGain;
+@@ -47,6 +47,7 @@ struct Session {
+ 
+ 	struct {
+ 		Size outputSize;
++		uint32_t exposureMargin;
+ 	} sensor;
+ 
+ 	bool autoAllowed;
+@@ -107,13 +108,14 @@ extractControls(const ControlList &controls, const CameraSensorHelper *sensor)
+ 
+ inline void
+ prepareControls(ControlList &controls, const CameraSensorHelper *sensor,
+-		uint32_t exposure, double gain)
++		const FrameContext &frameContext)
+ {
+-	controls.set(V4L2_CID_EXPOSURE, static_cast<int32_t>(exposure));
++	controls.set(V4L2_CID_EXPOSURE, static_cast<int32_t>(frameContext.exposure));
+ 	controls.set(V4L2_CID_ANALOGUE_GAIN,
+ 		     static_cast<int32_t>(sensor
+-					  ? sensor->gainCode(gain)
+-					  : static_cast<uint32_t>(gain)));
++					  ? sensor->gainCode(frameContext.gain)
++					  : static_cast<uint32_t>(frameContext.gain)));
++	controls.set(V4L2_CID_VBLANK, static_cast<int32_t>(frameContext.vblank));
+ }
+ 
+ } /* namespace agc */
+@@ -154,14 +156,17 @@ public:
+ 
+ private:
+ 	void processFrameDuration(const agc::Session &session,
+-				  agc::FrameContext &frameContext,
+-				  utils::Duration frameDuration);
++				  agc::FrameContext &frameContext);
+ 	void fillMetadata(const agc::Session &session,
+ 			  const agc::FrameContext &frameContext,
+ 			  ControlList &metadata);
+ 
+ 	std::variant<AgcMSV, AgcMeanLuminance> impl_;
+ 	CameraSensorHelper *sensor_ = nullptr;
++
++	struct {
++		bool hasExposureModes = false;
++	} tuning_;
+ };
+ 
+ } /* namespace ipa */
+diff --git a/src/ipa/libipa/agc_mean_luminance.cpp b/src/ipa/libipa/agc_mean_luminance.cpp
+index cdfca47a..0c5ad469 100644
+--- a/src/ipa/libipa/agc_mean_luminance.cpp
++++ b/src/ipa/libipa/agc_mean_luminance.cpp
+@@ -9,7 +9,8 @@
+ 
+ #include <algorithm>
+ #include <cmath>
+-#include <span>
++#include <limits>
++#include <optional>
+ 
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/utils.h>
+@@ -106,6 +107,29 @@ static constexpr unsigned int kDefaultLuxLevel = 500;
+  * \brief The luminance target for the constraint
+  */
+ 
++/**
++ * \class AgcMeanLuminance::Configuration
++ * \brief A collection of parameters
++ *
++ * This type contains various configuration parameters for the algorithm
++ * that are generally parsed from a tuning file.
++ */
++
++/**
++ * \var AgcMeanLuminance::Configuration::relativeLuminanceTarget
++ * \brief The relative mean luminance target by lux value
++ */
++
++/**
++ * \var AgcMeanLuminance::Configuration::constraintModes
++ * \brief The available constraint modes
++ */
++
++/**
++ * \var AgcMeanLuminance::Configuration::exposureModeHelpers
++ * \brief The available exposure modes
++ */
++
+ /**
+  * \class AgcMeanLuminance::Traits
+  * \brief A collection of callbacks
+@@ -148,17 +172,14 @@ static constexpr unsigned int kDefaultLuxLevel = 500;
+  * section of a histogram to a target value, where the target and the boundaries
+  * of the section of the histogram used in the calculation are taken from the
+  * values defined for the currently configured AeConstraintMode within the
+- * tuning data. This class provides a helper function to parse those tuning data
+- * to discover the constraints, and so requires a specific format for those
+- * data which is described in \ref parseTuningData(). The gain from the first
+- * stage is then clamped to the gain from this stage.
++ * configuration. The gain from the first stage is then clamped to the gain from
++ * this stage.
+  *
+  * The final gain is used to adjust the effective exposure value of the image,
+  * and that new exposure value is divided into exposure time, analogue gain and
+  * digital gain according to the selected AeExposureMode. This class uses the
+- * \ref ExposureModeHelper class to assist in that division, and expects the
+- * data needed to initialise that class to be present in tuning data in a
+- * format described in \ref parseTuningData().
++ * \ref ExposureModeHelper class to assist in that division, as provided by the
++ * configuration.
+  *
+  * In order to be able to use this algorithm an IPA module needs to be able to
+  * do the following:
+@@ -170,27 +191,21 @@ static constexpr unsigned int kDefaultLuxLevel = 500;
+  *
+  * IPA modules that want to use this class to implement their AEGC algorithm
+  * should derive AgcMeanLuminance::Traits and override the necessary functions.
+- * The users must call parseTuningData() in init(), and must also call configure()
+- * and setLimits() in configure(). They may then use calculateNewEv() in process().
+- * If the limits passed to setLimits() change for any reason (for example, in
+- * response to a FrameDurationLimit control being passed in queueRequest()) then
+- * setLimits() must be called again with the new values.
++ * The users can use AgcMeanLuminance::Configuration::parse() to parse the
++ * configuration from tuning data to pass to the constructor. Furthermore, they
++ * must call configure() and setLimits() in configure(). They may then use
++ * calculateNewEv() in process(). If the limits passed to setLimits() change
++ * for any reason (for example, in response to a FrameDurationLimit control
++ * being passed in queueRequest()) then setLimits() must be called again with
++ * the new values.
+  */
+ 
+-AgcMeanLuminance::AgcMeanLuminance()
+-	: filteredExposure_(0s), luxWarningEnabled_(true), frameCount_(0)
+-{
+-}
++namespace {
+ 
+-AgcMeanLuminance::~AgcMeanLuminance() = default;
+-
+-int AgcMeanLuminance::parseRelativeLuminanceTarget(const ValueNode &tuningData)
++int parseRelativeLuminanceTarget(AgcMeanLuminance::Configuration &config, const ValueNode &target)
+ {
+-	auto &target = tuningData["relativeLuminanceTarget"];
+-	if (!target) {
+-		relativeLuminanceTarget_ = { { { { 0.0, kDefaultRelativeLuminanceTarget } } } };
++	if (!target)
+ 		return 0;
+-	}
+ 
+ 	auto pwl = target.get<Pwl>();
+ 	if (!pwl) {
+@@ -199,11 +214,11 @@ int AgcMeanLuminance::parseRelativeLuminanceTarget(const ValueNode &tuningData)
+ 		return -EINVAL;
+ 	}
+ 
+-	relativeLuminanceTarget_ = std::move(*pwl);
++	config.relativeLuminanceTarget = std::move(*pwl);
+ 	return 0;
+ }
+ 
+-int AgcMeanLuminance::parseConstraint(const ValueNode &modeDict, int32_t id)
++int parseConstraint(AgcMeanLuminance::Configuration &config, const ValueNode &modeDict, int32_t id)
+ {
+ 	for (const auto &[boundName, content] : modeDict.asDict()) {
+ 		if (boundName != "upper" && boundName != "lower") {
+@@ -213,7 +228,7 @@ int AgcMeanLuminance::parseConstraint(const ValueNode &modeDict, int32_t id)
+ 		}
+ 
+ 		unsigned int idx = static_cast<unsigned int>(boundName == "upper");
+-		AgcConstraint::Bound bound = static_cast<AgcConstraint::Bound>(idx);
++		auto bound = static_cast<AgcMeanLuminance::AgcConstraint::Bound>(idx);
+ 		double qLo = content["qLo"].get<double>().value_or(0.98);
+ 		double qHi = content["qHi"].get<double>().value_or(1.0);
+ 		auto yTarget = content["yTarget"].get<Pwl>();
+@@ -223,8 +238,13 @@ int AgcMeanLuminance::parseConstraint(const ValueNode &modeDict, int32_t id)
+ 			return -EINVAL;
+ 		}
+ 
+-		AgcConstraint constraint = { bound, qLo, qHi, std::move(*yTarget) };
+-		auto &constraints = constraintModes_[id];
++		AgcMeanLuminance::AgcConstraint constraint = {
++			bound,
++			qLo,
++			qHi,
++			std::move(*yTarget),
++		};
++		auto &constraints = config.constraintModes[id];
+ 
+ 		if (idx)
+ 			constraints.push_back(std::move(constraint));
+@@ -235,7 +255,7 @@ int AgcMeanLuminance::parseConstraint(const ValueNode &modeDict, int32_t id)
+ 	return 0;
+ }
+ 
+-int AgcMeanLuminance::parseConstraintModes(const ValueNode &tuningData)
++int parseConstraintModes(AgcMeanLuminance::Configuration &config, const ValueNode &constraintModes)
+ {
+ 	static constexpr std::tuple<std::string_view, std::string_view, controls::AeConstraintModeEnum> compat[] = {
+ 		{ "ConstraintNormal", "Normal", controls::AeConstraintModeNormal },
+@@ -244,7 +264,6 @@ int AgcMeanLuminance::parseConstraintModes(const ValueNode &tuningData)
+ 		{ "ConstraintCustom", "Custom", controls::AeConstraintModeCustom },
+ 	};
+ 
+-	const ValueNode &constraintModes = tuningData[controls::AeConstraintMode.name()];
+ 	if (constraintModes.isDictionary()) {
+ 		for (const auto &[modeName, modeDict] : constraintModes.asDict()) {
+ 			std::optional<controls::AeConstraintModeEnum> modeValue;
+@@ -278,33 +297,16 @@ int AgcMeanLuminance::parseConstraintModes(const ValueNode &tuningData)
+ 				return -EINVAL;
+ 			}
+ 
+-			int ret = parseConstraint(modeDict, *modeValue);
++			int ret = parseConstraint(config, modeDict, *modeValue);
+ 			if (ret)
+ 				return ret;
+ 		}
+ 	}
+ 
+-	/*
+-	 * If the tuning data file contains no constraints then we use the
+-	 * default constraint that the IPU3/RkISP1 Agc algorithms were adhering
+-	 * to anyway before centralisation; this constraint forces the top 2% of
+-	 * the histogram to be at least 0.5.
+-	 */
+-	if (constraintModes_.empty()) {
+-		AgcConstraint constraint = {
+-			AgcConstraint::Bound::Lower,
+-			0.98,
+-			1.0,
+-			Pwl({ { { 0.0, 0.5 } } })
+-		};
+-
+-		constraintModes_[controls::AeConstraintModeNormal].push_back(std::move(constraint));
+-	}
+-
+ 	return 0;
+ }
+ 
+-int AgcMeanLuminance::parseExposureModes(const ValueNode &tuningData)
++int parseExposureModes(AgcMeanLuminance::Configuration &config, const ValueNode &exposureModes)
+ {
+ 	static constexpr std::tuple<std::string_view, std::string_view, controls::AeExposureModeEnum> compat[] = {
+ 		{ "ExposureNormal", "Normal", controls::AeExposureModeNormal },
+@@ -313,7 +315,6 @@ int AgcMeanLuminance::parseExposureModes(const ValueNode &tuningData)
+ 		{ "ExposureCustom", "Custom", controls::AeExposureModeCustom },
+ 	};
+ 
+-	const ValueNode &exposureModes = tuningData[controls::AeExposureMode.name()];
+ 	if (exposureModes.isDictionary()) {
+ 		for (const auto &[modeName, modeValues] : exposureModes.asDict()) {
+ 			std::optional<controls::AeExposureModeEnum> modeValue;
+@@ -364,52 +365,26 @@ int AgcMeanLuminance::parseExposureModes(const ValueNode &tuningData)
+ 				return -EINVAL;
+ 			}
+ 
+-			std::vector<std::pair<utils::Duration, double>> stages;
+-			for (unsigned int i = 0; i < exposureTimes.size(); i++) {
++			std::vector<ExposureModeHelper::Stage> stages;
++			for (size_t i = 0; i < exposureTimes.size(); i++) {
+ 				stages.push_back({
+-					std::chrono::microseconds(exposureTimes[i]),
+-					gains[i]
++					.exposureTime = std::chrono::microseconds(exposureTimes[i]),
++					.gain = gains[i],
+ 				});
+ 			}
+ 
+-			exposureModeHelpers_.try_emplace(*modeValue, stages);
++			config.exposureModeHelpers.try_emplace(
++				*modeValue, std::move(stages));
+ 		}
+ 	}
+ 
+-	/*
+-	 * If we don't have any exposure modes in the tuning data we create an
+-	 * ExposureModeHelper using an empty vector of stages. This will result
+-	 * in the ExposureModeHelper simply driving the exposure time as high as
+-	 * possible before touching gain.
+-	 */
+-	if (exposureModeHelpers_.empty())
+-		exposureModeHelpers_.try_emplace(controls::AeExposureModeNormal,
+-						 std::span<std::pair<utils::Duration, double>>{});
+-
+ 	return 0;
+ }
+ 
+-/**
+- * \brief Configure the exposure mode helpers
+- * \param[in] lineDuration The sensor line length
+- * \param[in] sensorHelper The sensor helper
+- *
+- * This function configures the exposure mode helpers so they can correctly
+- * take quantization effects into account.
+- */
+-void AgcMeanLuminance::configure(utils::Duration lineDuration,
+-				 const CameraSensorHelper *sensorHelper)
+-{
+-	for (auto &[id, helper] : exposureModeHelpers_)
+-		helper.configure(lineDuration, sensorHelper);
+-
+-	luxWarningEnabled_ = true;
+-	filteredExposure_ = 0s;
+-	frameCount_ = 0;
+-}
++} /* namespace */
+ 
+ /**
+- * \brief Parse tuning data for AeConstraintMode and AeExposureMode controls
++ * \brief Parse tuning data
+  * \param[in] tuningData the ValueNode representing the tuning data
+  *
+  * This function parses tuning data to build the list of allowed values for the
+@@ -463,19 +438,92 @@ void AgcMeanLuminance::configure(utils::Duration lineDuration,
+  *
+  * \return 0 on success or a negative error code
+  */
+-int AgcMeanLuminance::parseTuningData(const ValueNode &tuningData)
++std::optional<AgcMeanLuminance::Configuration>
++AgcMeanLuminance::Configuration::parse(const ValueNode &tuningData)
+ {
+-	int ret;
++	AgcMeanLuminance::Configuration config;
+ 
+-	ret = parseRelativeLuminanceTarget(tuningData);
+-	if (ret)
+-		return ret;
++	if (parseRelativeLuminanceTarget(config, tuningData["relativeLuminanceTarget"]))
++		return {};
++
++	if (parseConstraintModes(config, tuningData[controls::AeConstraintMode.name()]))
++		return {};
++
++	if (parseExposureModes(config, tuningData[controls::AeExposureMode.name()]))
++		return {};
++
++	return config;
++}
+ 
+-	ret = parseConstraintModes(tuningData);
+-	if (ret)
+-		return ret;
++/**
++ * \brief Construct an instance
++ * \param[in] config The configuration
++ *
++ * This function constructs and instance and initializes it with the
++ * configuration parameters specified in \a config.
++ */
++AgcMeanLuminance::AgcMeanLuminance(Configuration &&config)
++	: filteredExposure_(0s), luxWarningEnabled_(true), frameCount_(0),
++	  relativeLuminanceTarget_(std::move(config.relativeLuminanceTarget)),
++	  constraintModes_(std::move(config.constraintModes)),
++	  exposureModeHelpers_(std::move(config.exposureModeHelpers))
++{
++	if (relativeLuminanceTarget_.empty())
++		relativeLuminanceTarget_ = { { { { 0.0, kDefaultRelativeLuminanceTarget } } } };
++
++	/*
++	 * If the tuning data file contains no constraints then we use the
++	 * default constraint that the IPU3/RkISP1 Agc algorithms were adhering
++	 * to anyway before centralisation; this constraint forces the top 2% of
++	 * the histogram to be at least 0.5.
++	 */
++	if (constraintModes_.empty()) {
++		AgcConstraint constraint = {
++			AgcConstraint::Bound::Lower,
++			0.98,
++			1.0,
++			Pwl({ { { 0.0, 0.5 } } }),
++		};
++
++		constraintModes_[controls::AeConstraintModeNormal].push_back(std::move(constraint));
++	}
+ 
+-	return parseExposureModes(tuningData);
++	/*
++	 * If we don't have any exposure modes in the tuning data we create an
++	 * ExposureModeHelper using an empty vector of stages. This will result
++	 * in the ExposureModeHelper simply driving the exposure time as high as
++	 * possible before touching gain.
++	 */
++	if (exposureModeHelpers_.empty())
++		exposureModeHelpers_.try_emplace(
++			controls::AeExposureModeNormal,
++			std::vector<ExposureModeHelper::Stage>{
++				{
++					.exposureTime = utils::Duration::max(),
++					.gain = std::numeric_limits<double>::max(),
++				},
++			});
++}
++
++AgcMeanLuminance::~AgcMeanLuminance() = default;
++
++/**
++ * \brief Configure the exposure mode helpers
++ * \param[in] lineDuration The sensor line length
++ * \param[in] sensorHelper The sensor helper
++ *
++ * This function configures the exposure mode helpers so they can correctly
++ * take quantization effects into account.
++ */
++void AgcMeanLuminance::configure(utils::Duration lineDuration,
++				 const CameraSensorHelper *sensorHelper)
++{
++	for (auto &[id, helper] : exposureModeHelpers_)
++		helper.configure(lineDuration, sensorHelper);
++
++	luxWarningEnabled_ = true;
++	filteredExposure_ = 0s;
++	frameCount_ = 0;
+ }
+ 
+ /**
+@@ -502,12 +550,12 @@ void AgcMeanLuminance::setLimits(utils::Duration minExposureTime,
+ 
+ /**
+  * \fn AgcMeanLuminance::constraintModes()
+- * \brief Get the constraint modes that have been parsed from tuning data
++ * \brief Get the available constraint modes
+  */
+ 
+ /**
+  * \fn AgcMeanLuminance::exposureModeHelpers()
+- * \brief Get the ExposureModeHelpers that have been parsed from tuning data
++ * \brief Get the available ExposureModeHelpers
+  */
+ 
+ /**
+@@ -527,7 +575,8 @@ double AgcMeanLuminance::estimateInitialGain(const Traits &traits, double yTarge
+ 	*/
+ 	for (unsigned int i = 0; i < 8; i++) {
+ 		double yValue = traits.estimateLuminance(yGain);
+-		double extra_gain = std::min(10.0, yTarget / (yValue + .001));
++		double extra_gain = std::min(yTarget / std::max(yValue, 0.001),
++					     10.0);
+ 
+ 		yGain *= extra_gain;
+ 		LOG(AgcMeanLuminance, Debug) << "Y value: " << yValue
+diff --git a/src/ipa/libipa/agc_mean_luminance.h b/src/ipa/libipa/agc_mean_luminance.h
+index f799618f..ffd1f1e2 100644
+--- a/src/ipa/libipa/agc_mean_luminance.h
++++ b/src/ipa/libipa/agc_mean_luminance.h
+@@ -8,7 +8,7 @@
+ #pragma once
+ 
+ #include <map>
+-#include <memory>
++#include <optional>
+ #include <vector>
+ 
+ #include <libcamera/base/utils.h>
+@@ -26,9 +26,6 @@ namespace ipa {
+ class AgcMeanLuminance
+ {
+ public:
+-	AgcMeanLuminance();
+-	~AgcMeanLuminance();
+-
+ 	struct AgcConstraint {
+ 		enum class Bound {
+ 			Lower = 0,
+@@ -45,9 +42,19 @@ public:
+ 		virtual double estimateLuminance(double gain) const = 0;
+ 	};
+ 
+-	void configure(utils::Duration lineDuration, const CameraSensorHelper *sensorHelper);
+-	int parseTuningData(const ValueNode &tuningData);
++	struct Configuration {
++		Pwl relativeLuminanceTarget;
++		std::map<int32_t, std::vector<AgcConstraint>> constraintModes;
++		std::map<int32_t, ExposureModeHelper> exposureModeHelpers;
+ 
++		[[nodiscard]]
++		static std::optional<Configuration> parse(const ValueNode &tuningData);
++	};
++
++	AgcMeanLuminance(Configuration &&config);
++	~AgcMeanLuminance();
++
++	void configure(utils::Duration lineDuration, const CameraSensorHelper *sensorHelper);
+ 	void setLimits(utils::Duration minExposureTime, utils::Duration maxExposureTime,
+ 		       double minGain, double maxGain, std::vector<AgcConstraint> constraints);
+ 
+@@ -80,20 +87,17 @@ public:
+ 	double effectiveYTarget(double lux, double exposureCompensation) const;
+ 
+ private:
+-	int parseRelativeLuminanceTarget(const ValueNode &tuningData);
+-	int parseConstraint(const ValueNode &modeDict, int32_t id);
+-	int parseConstraintModes(const ValueNode &tuningData);
+-	int parseExposureModes(const ValueNode &tuningData);
+ 	double estimateInitialGain(const Traits &traits, double yTarget) const;
+ 	double constraintClampGain(const Params &params, double gain) const;
+ 	utils::Duration filterExposure(utils::Duration exposureValue);
+ 
+ 	utils::Duration filteredExposure_;
+ 	mutable bool luxWarningEnabled_;
+-	Pwl relativeLuminanceTarget_;
+ 	uint64_t frameCount_;
+ 
+ 	std::vector<AgcConstraint> additionalConstraints_;
++
++	Pwl relativeLuminanceTarget_;
+ 	std::map<int32_t, std::vector<AgcConstraint>> constraintModes_;
+ 	std::map<int32_t, ExposureModeHelper> exposureModeHelpers_;
+ };
+diff --git a/src/ipa/libipa/awb.cpp b/src/ipa/libipa/awb.cpp
+index 3b95fece..c4153bcf 100644
+--- a/src/ipa/libipa/awb.cpp
++++ b/src/ipa/libipa/awb.cpp
+@@ -367,7 +367,13 @@ void AwbAlgorithmBase::process(awb::ActiveState &state,
+ 			       const AwbStats &stats, unsigned int lux,
+ 			       ControlList &metadata)
+ {
+-	if (!stats.valid())
++	const bool valid = stats.valid();
++
++	LOG(Awb, Debug) << std::showpoint
++			<< "means: " << stats.rgbMeans()
++			<< (!valid ? " (invalid)" : "");
++
++	if (!valid)
+ 		return;
+ 
+ 	auto awbResult = impl_->calculateAwb(stats, lux, { currentMode_->ctLo,
+@@ -394,8 +400,8 @@ void AwbAlgorithmBase::process(awb::ActiveState &state,
+ 					      static_cast<float>(frameContext.gains.b()) });
+ 	metadata.set(controls::ColourTemperature, frameContext.colourTemperature);
+ 
+-	LOG(Awb, Debug) << std::showpoint << "Means " << stats.rgbMeans()
+-			<< ", gains " << state.automatic.gains
++	LOG(Awb, Debug) << std::showpoint
++			<< "gains " << state.automatic.gains
+ 			<< ", temp " << state.automatic.colourTemperature << "K";
+ }
+ 
+diff --git a/src/ipa/libipa/awb_bayes.cpp b/src/ipa/libipa/awb_bayes.cpp
+index 10e05962..7f3237c0 100644
+--- a/src/ipa/libipa/awb_bayes.cpp
++++ b/src/ipa/libipa/awb_bayes.cpp
+@@ -66,7 +66,7 @@ class LimitsRecorder
+ public:
+ 	LimitsRecorder()
+ 		: min_(std::numeric_limits<T>::max()),
+-		  max_(std::numeric_limits<T>::min())
++		  max_(std::numeric_limits<T>::lowest())
+ 	{
+ 	}
+ 
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 359040ec..c5c8a447 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -76,6 +76,16 @@ namespace ipa {
+  * \return The black level of the sensor, or std::nullopt if not known
+  */
+ 
++/**
++ * \fn CameraSensorHelper::exposureMargin()
++ * \brief Fetch the exposure margin of the sensor
++ *
++ * This function returns the exposure margin of the sensor, in lines, which
++ * is the minimum difference between the integration time and frame length.
++ *
++ * \return The exposure margin of the sensor, or std::nullopt if not known
++ */
++
+ /**
+  * \brief Compute gain code from the analogue gain absolute value
+  * \param[in] gain The real gain to pass
+@@ -229,6 +239,12 @@ double CameraSensorHelper::quantizeGain(double _gain, double *quantizationGain)
+  * sensor specific. Use this variable to store the values at init time.
+  */
+ 
++/**
++ * \var CameraSensorHelper::exposureMargin_
++ * \brief The smallest margin between the integration time and the frame length
++ * in lines
++ */
++
+ /**
+  * \class CameraSensorHelperFactoryBase
+  * \brief Base class for camera sensor helper factories
+@@ -241,15 +257,15 @@ double CameraSensorHelper::quantizeGain(double _gain, double *quantizationGain)
+ 
+ /**
+  * \brief Construct a camera sensor helper factory base
+- * \param[in] name Name of the camera sensor helper class
++ * \param[in] names Names of the camera sensors to match with the helper
+  *
+  * Creating an instance of the factory base registers it with the global list of
+  * factories, accessible through the factories() function.
+  *
+- * The factory \a name is used to look up factories and shall be unique.
++ * The factory \a names are used to look up factories and shall be unique.
+  */
+-CameraSensorHelperFactoryBase::CameraSensorHelperFactoryBase(const std::string name)
+-	: name_(name)
++CameraSensorHelperFactoryBase::CameraSensorHelperFactoryBase(std::initializer_list<const char *> names)
++	: names_(names.begin(), names.end())
+ {
+ 	registerType(this);
+ }
+@@ -269,7 +285,8 @@ std::unique_ptr<CameraSensorHelper> CameraSensorHelperFactoryBase::create(const
+ 		CameraSensorHelperFactoryBase::factories();
+ 
+ 	for (const CameraSensorHelperFactoryBase *factory : factories) {
+-		if (name != factory->name_)
++		const auto &names = factory->names_;
++		if (std::find(names.begin(), names.end(), name) == names.end())
+ 			continue;
+ 
+ 		return factory->createInstance();
+@@ -322,9 +339,9 @@ std::vector<CameraSensorHelperFactoryBase *> &CameraSensorHelperFactoryBase::fac
+  */
+ 
+ /**
+- * \fn CameraSensorHelperFactory::CameraSensorHelperFactory(const char *name)
++ * \fn CameraSensorHelperFactory::CameraSensorHelperFactory(std::initializer_list<const char *> names)
+  * \brief Construct a camera sensor helper factory
+- * \param[in] name Name of the camera sensor helper class
++ * \param[in] names Names of the camera sensors to match with the helper
+  *
+  * Creating an instance of the factory registers it with the global list of
+  * factories, accessible through the CameraSensorHelperFactoryBase::factories()
+@@ -345,8 +362,9 @@ std::vector<CameraSensorHelperFactoryBase *> &CameraSensorHelperFactoryBase::fac
+ /**
+  * \def REGISTER_CAMERA_SENSOR_HELPER
+  * \brief Register a camera sensor helper with the camera sensor helper factory
+- * \param[in] name Sensor model name used to register the class
+  * \param[in] helper Class name of CameraSensorHelper derived class to register
++ * \param[in] name Sensor model name used to register the class
++ * \param[in] ... More sensor model names that can be matched to this helper
+  *
+  * Register a CameraSensorHelper subclass with the factory and make it available
+  * to try and match sensors.
+@@ -387,6 +405,7 @@ public:
+ 	{
+ 		/* Power-on default value: 168 at 12bits. */
+ 		blackLevel_ = 2688;
++		exposureMargin_ = 4;
+ 	}
+ 
+ 	uint32_t gainCode(double gain) const override
+@@ -468,11 +487,16 @@ public:
+ 		return m * (1 << coarse) / (1.0 - (fine / d1) / d2);
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ar0144", CameraSensorHelperAr0144)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperAr0144, "ar0144")
+ 
+ class CameraSensorHelperAr0521 : public CameraSensorHelper
+ {
+ public:
++	CameraSensorHelperAr0521()
++	{
++		exposureMargin_ = 4;
++	}
++
+ 	uint32_t gainCode(double gain) const override
+ 	{
+ 		gain = std::clamp(gain, 1.0, 15.5);
+@@ -493,7 +517,7 @@ public:
+ private:
+ 	static constexpr double kStep_ = 16;
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ar0521", CameraSensorHelperAr0521)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperAr0521, "ar0521")
+ 
+ class CameraSensorHelperGc05a2 : public CameraSensorHelper
+ {
+@@ -503,9 +527,10 @@ public:
+ 		/* From datasheet: 64 at 10bits. */
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 100, 0, 0, 1024 };
++		exposureMargin_ = 4;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("gc05a2", CameraSensorHelperGc05a2)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperGc05a2, "gc05a2")
+ 
+ class CameraSensorHelperGc08a3 : public CameraSensorHelper
+ {
+@@ -515,9 +540,10 @@ public:
+ 		/* From datasheet: 64 at 10bits. */
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 100, 0, 0, 1024 };
++		exposureMargin_ = 16;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("gc08a3", CameraSensorHelperGc08a3)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperGc08a3, "gc08a3")
+ 
+ class CameraSensorHelperHm1246 : public CameraSensorHelper
+ {
+@@ -525,9 +551,10 @@ public:
+ 	CameraSensorHelperHm1246()
+ 	{
+ 		gain_ = AnalogueGainLinear{ 1, 16, 0, 16 };
++		exposureMargin_ = 2;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("hm1246", CameraSensorHelperHm1246)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperHm1246, "hm1246")
+ 
+ class CameraSensorHelperImx214 : public CameraSensorHelper
+ {
+@@ -537,9 +564,10 @@ public:
+ 		/* From datasheet: 64 at 10bits. */
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 0, 512, -1, 512 };
++		exposureMargin_ = 10;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx214", CameraSensorHelperImx214)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx214, "imx214")
+ 
+ class CameraSensorHelperImx219 : public CameraSensorHelper
+ {
+@@ -549,9 +577,10 @@ public:
+ 		/* From datasheet: 64 at 10bits. */
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 0, 256, -1, 256 };
++		exposureMargin_ = 4;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx219", CameraSensorHelperImx219)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx219, "imx219")
+ 
+ class CameraSensorHelperImx258 : public CameraSensorHelper
+ {
+@@ -561,9 +590,10 @@ public:
+ 		/* From datasheet: 0x40 at 10bits. */
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 0, 512, -1, 512 };
++		exposureMargin_ = 10;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx258", CameraSensorHelperImx258)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx258, "imx258")
+ 
+ class CameraSensorHelperImx283 : public CameraSensorHelper
+ {
+@@ -573,10 +603,15 @@ public:
+ 		/* From datasheet: 0x32 at 10bits. */
+ 		blackLevel_ = 3200;
+ 		gain_ = AnalogueGainLinear{ 0, 2048, -1, 2048 };
++		exposureMargin_ = 4;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx283", CameraSensorHelperImx283)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx283, "imx283")
+ 
++/*
++ * Reusing CameraSensorHelperImx290 for multiple sensors, for convenience.
++ * They may need to be split apart if any differences are found later.
++ */
+ class CameraSensorHelperImx290 : public CameraSensorHelper
+ {
+ public:
+@@ -585,9 +620,10 @@ public:
+ 		/* From datasheet: 0xf0 at 12bits. */
+ 		blackLevel_ = 3840;
+ 		gain_ = AnalogueGainExp{ 1.0, expGainDb(0.3) };
++		exposureMargin_ = 2;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx290", CameraSensorHelperImx290)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx290, "imx290", "imx327", "imx462")
+ 
+ class CameraSensorHelperImx296 : public CameraSensorHelper
+ {
+@@ -595,14 +631,14 @@ public:
+ 	CameraSensorHelperImx296()
+ 	{
+ 		gain_ = AnalogueGainExp{ 1.0, expGainDb(0.1) };
++		/*
++		 * The driver doesn't apply any margin. Use the value
++		 * in RPi's CamHelper.
++		 */
++		exposureMargin_ = 4;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx296", CameraSensorHelperImx296)
+-
+-class CameraSensorHelperImx327 : public CameraSensorHelperImx290
+-{
+-};
+-REGISTER_CAMERA_SENSOR_HELPER("imx327", CameraSensorHelperImx327)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx296, "imx296")
+ 
+ class CameraSensorHelperImx335 : public CameraSensorHelper
+ {
+@@ -612,9 +648,10 @@ public:
+ 		/* From datasheet: 0x32 at 10bits. */
+ 		blackLevel_ = 3200;
+ 		gain_ = AnalogueGainExp{ 1.0, expGainDb(0.3) };
++		exposureMargin_ = 10;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx335", CameraSensorHelperImx335)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx335, "imx335")
+ 
+ class CameraSensorHelperImx355 : public CameraSensorHelper
+ {
+@@ -624,9 +661,10 @@ public:
+ 		/* From datasheet: 64 at 10bits. */
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++		exposureMargin_ = 4;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx355", CameraSensorHelperImx355)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx355, "imx355")
+ 
+ class CameraSensorHelperImx415 : public CameraSensorHelper
+ {
+@@ -634,14 +672,10 @@ public:
+ 	CameraSensorHelperImx415()
+ 	{
+ 		gain_ = AnalogueGainExp{ 1.0, expGainDb(0.3) };
++		exposureMargin_ = 8;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx415", CameraSensorHelperImx415)
+-
+-class CameraSensorHelperImx462 : public CameraSensorHelperImx290
+-{
+-};
+-REGISTER_CAMERA_SENSOR_HELPER("imx462", CameraSensorHelperImx462)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx415, "imx415")
+ 
+ class CameraSensorHelperImx471 : public CameraSensorHelper
+ {
+@@ -652,9 +686,10 @@ public:
+ 		blackLevel_ = 4096;
+ 		/* gain = 1024/(1024 - code); code = [0, 800]; max gain = x4.57 */
+ 		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++		exposureMargin_ = 18;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx471", CameraSensorHelperImx471)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx471, "imx471")
+ 
+ class CameraSensorHelperImx477 : public CameraSensorHelper
+ {
+@@ -662,22 +697,32 @@ public:
+ 	CameraSensorHelperImx477()
+ 	{
+ 		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++		exposureMargin_ = 22;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx477", CameraSensorHelperImx477)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx477, "imx477")
+ 
+-class CameraSensorHelperImx662 : public CameraSensorHelper
++/*
++ * Reusing CameraSensorHelperImx585 for multiple sensors, for convenience.
++ * They may need to be split apart if any differences are found later.
++ */
++class CameraSensorHelperImx585 : public CameraSensorHelper
+ {
+ public:
+-	CameraSensorHelperImx662()
++	CameraSensorHelperImx585()
+ 	{
+-		/* From datasheet: 0xc8 at 12bits. */
++		/* From datasheet: 0x32 at 10bits. */
+ 		blackLevel_ = 3200;
+ 		gain_ = AnalogueGainExp{ 1.0, expGainDb(0.3) };
++		exposureMargin_ = 8;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx662", CameraSensorHelperImx662)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx585, "imx585", "imx676")
+ 
++/*
++ * Reusing CameraSensorHelperImx678 for multiple sensors, for convenience.
++ * They may need to be split apart if any differences are found later.
++ */
+ class CameraSensorHelperImx678 : public CameraSensorHelper
+ {
+ public:
+@@ -686,9 +731,11 @@ public:
+ 		/* From datasheet: 0x32 at 10bits. */
+ 		blackLevel_ = 3200;
+ 		gain_ = AnalogueGainExp{ 1.0, expGainDb(0.3) };
++		exposureMargin_ = 4;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx678", CameraSensorHelperImx678)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx678, "imx662", "imx675",
++			      "imx678", "imx832")
+ 
+ class CameraSensorHelperImx708 : public CameraSensorHelper
+ {
+@@ -697,9 +744,10 @@ public:
+ 	{
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++		exposureMargin_ = 48;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("imx708", CameraSensorHelperImx708)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx708, "imx708")
+ 
+ class CameraSensorHelperOv01a10 : public CameraSensorHelper
+ {
+@@ -709,9 +757,10 @@ public:
+ 		/* From dark frame measurement: 0x40 at 10bits. */
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 256 };
++		exposureMargin_ = 8;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov01a10", CameraSensorHelperOv01a10)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv01a10, "ov01a10")
+ 
+ class CameraSensorHelperOv08d10 : public CameraSensorHelper
+ {
+@@ -721,9 +770,10 @@ public:
+ 		/* From Linux kernel driver: 0x40 at 10bits. */
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++		exposureMargin_ = 6;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov08d10", CameraSensorHelperOv08d10)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv08d10, "ov08d10")
+ 
+ class CameraSensorHelperOv08x40 : public CameraSensorHelper
+ {
+@@ -732,9 +782,10 @@ public:
+ 	{
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++		exposureMargin_ = 8;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov08x40", CameraSensorHelperOv08x40)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv08x40, "ov08x40")
+ 
+ class CameraSensorHelperMira220 : public CameraSensorHelper
+ {
+@@ -744,9 +795,10 @@ public:
+ 		blackLevel_ = 3600;
+ 		/* gain is fixed to 1x, this is just a place holder. */
+ 		gain_ = AnalogueGainLinear{ 0, 2048, -1, 2048 };
++		exposureMargin_ = 6;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("mira220", CameraSensorHelperMira220)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperMira220, "mira220")
+ 
+ class CameraSensorHelperOv2685 : public CameraSensorHelper
+ {
+@@ -758,9 +810,10 @@ public:
+ 		 * This has been validated with some empirical testing only.
+ 		 */
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++		exposureMargin_ = 4;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov2685", CameraSensorHelperOv2685)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv2685, "ov2685")
+ 
+ class CameraSensorHelperOv2740 : public CameraSensorHelper
+ {
+@@ -770,9 +823,10 @@ public:
+ 		/* From Linux kernel driver: 0x40 at 10bits. */
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++		exposureMargin_ = 8;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov2740", CameraSensorHelperOv2740)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv2740, "ov2740")
+ 
+ class CameraSensorHelperOv4689 : public CameraSensorHelper
+ {
+@@ -782,9 +836,10 @@ public:
+ 		/* From datasheet: 0x40 at 12bits. */
+ 		blackLevel_ = 1024;
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++		exposureMargin_ = 4;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov4689", CameraSensorHelperOv4689)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv4689, "ov4689")
+ 
+ class CameraSensorHelperOv5640 : public CameraSensorHelper
+ {
+@@ -794,9 +849,17 @@ public:
+ 		/* From datasheet: 0x10 at 10bits. */
+ 		blackLevel_ = 1024;
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 16 };
++		/*
++		 * Very convoluted in the driver that however applies a margin
++		 * of 4 lines when setting vts.
++		 *
++		 * 	cap_vts = cap_shutter + 4;
++		 * 	ret = ov5640_set_vts(sensor, cap_vts);
++		 */
++		exposureMargin_ = 4;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov5640", CameraSensorHelperOv5640)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv5640, "ov5640")
+ 
+ class CameraSensorHelperOv5647 : public CameraSensorHelper
+ {
+@@ -804,9 +867,10 @@ public:
+ 	CameraSensorHelperOv5647()
+ 	{
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 16 };
++		exposureMargin_ = 4;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov5647", CameraSensorHelperOv5647)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv5647, "ov5647")
+ 
+ class CameraSensorHelperOv5670 : public CameraSensorHelper
+ {
+@@ -814,9 +878,10 @@ public:
+ 	CameraSensorHelperOv5670()
+ 	{
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++		exposureMargin_ = 8;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov5670", CameraSensorHelperOv5670)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv5670, "ov5670")
+ 
+ class CameraSensorHelperOv5675 : public CameraSensorHelper
+ {
+@@ -826,9 +891,10 @@ public:
+ 		/* From Linux kernel driver: 0x40 at 10bits. */
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++		exposureMargin_ = 4;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov5675", CameraSensorHelperOv5675)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv5675, "ov5675")
+ 
+ class CameraSensorHelperOv5693 : public CameraSensorHelper
+ {
+@@ -837,9 +903,10 @@ public:
+ 	{
+ 		blackLevel_ = 1024;
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 16 };
++		exposureMargin_ = 8;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov5693", CameraSensorHelperOv5693)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv5693, "ov5693")
+ 
+ class CameraSensorHelperOv64a40 : public CameraSensorHelper
+ {
+@@ -847,9 +914,10 @@ public:
+ 	CameraSensorHelperOv64a40()
+ 	{
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++		exposureMargin_ = 32;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov64a40", CameraSensorHelperOv64a40)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv64a40, "ov64a40")
+ 
+ class CameraSensorHelperOv8858 : public CameraSensorHelper
+ {
+@@ -863,9 +931,10 @@ public:
+ 		 * See: https://patchwork.linuxtv.org/project/linux-media/patch/20221106171129.166892-2-nicholas@rothemail.net/#142267
+ 		 */
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++		exposureMargin_ = 4;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov8858", CameraSensorHelperOv8858)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv8858, "ov8858")
+ 
+ class CameraSensorHelperOv8865 : public CameraSensorHelper
+ {
+@@ -873,9 +942,10 @@ public:
+ 	CameraSensorHelperOv8865()
+ 	{
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++		exposureMargin_ = 8;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov8865", CameraSensorHelperOv8865)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv8865, "ov8865")
+ 
+ class CameraSensorHelperOv13858 : public CameraSensorHelper
+ {
+@@ -883,9 +953,10 @@ public:
+ 	CameraSensorHelperOv13858()
+ 	{
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++		exposureMargin_ = 8;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("ov13858", CameraSensorHelperOv13858)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv13858, "ov13858")
+ 
+ class CameraSensorHelperVd55g1 : public CameraSensorHelper
+ {
+@@ -895,9 +966,10 @@ public:
+ 		/* From datasheet: 0x40 at 10bits. */
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 0, 32, -1, 32 };
++		exposureMargin_ = 64;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("vd55g1", CameraSensorHelperVd55g1)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperVd55g1, "vd55g1")
+ 
+ class CameraSensorHelperVd56g3 : public CameraSensorHelper
+ {
+@@ -907,9 +979,10 @@ public:
+ 		/* From datasheet: 0x40 at 10bits. */
+ 		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 0, 32, -1, 32 };
++		exposureMargin_ = 75;
+ 	}
+ };
+-REGISTER_CAMERA_SENSOR_HELPER("vd56g3", CameraSensorHelperVd56g3)
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperVd56g3, "vd56g3")
+ 
+ } /* namespace */
+ 
+diff --git a/src/ipa/libipa/camera_sensor_helper.h b/src/ipa/libipa/camera_sensor_helper.h
+index bd3d0bee..de373481 100644
+--- a/src/ipa/libipa/camera_sensor_helper.h
++++ b/src/ipa/libipa/camera_sensor_helper.h
+@@ -27,6 +27,7 @@ public:
+ 	virtual ~CameraSensorHelper() = default;
+ 
+ 	std::optional<int16_t> blackLevel() const { return blackLevel_; }
++	std::optional<uint32_t> exposureMargin() const { return exposureMargin_; }
+ 	virtual uint32_t gainCode(double gain) const;
+ 	virtual double gain(uint32_t gainCode) const;
+ 	double quantizeGain(double gain, double *quantizationGain) const;
+@@ -46,6 +47,7 @@ protected:
+ 
+ 	std::optional<int16_t> blackLevel_;
+ 	std::variant<std::monostate, AnalogueGainLinear, AnalogueGainExp> gain_;
++	std::optional<uint32_t> exposureMargin_;
+ 
+ private:
+ 	LIBCAMERA_DISABLE_COPY_AND_MOVE(CameraSensorHelper)
+@@ -54,7 +56,7 @@ private:
+ class CameraSensorHelperFactoryBase
+ {
+ public:
+-	CameraSensorHelperFactoryBase(const std::string name);
++	CameraSensorHelperFactoryBase(std::initializer_list<const char *> names);
+ 	virtual ~CameraSensorHelperFactoryBase() = default;
+ 
+ 	static std::unique_ptr<CameraSensorHelper> create(const std::string &name);
+@@ -68,15 +70,15 @@ private:
+ 
+ 	virtual std::unique_ptr<CameraSensorHelper> createInstance() const = 0;
+ 
+-	std::string name_;
++	std::vector<std::string> names_;
+ };
+ 
+ template<typename _Helper>
+ class CameraSensorHelperFactory final : public CameraSensorHelperFactoryBase
+ {
+ public:
+-	CameraSensorHelperFactory(const char *name)
+-		: CameraSensorHelperFactoryBase(name)
++	CameraSensorHelperFactory(std::initializer_list<const char *> names)
++		: CameraSensorHelperFactoryBase(names)
+ 	{
+ 	}
+ 
+@@ -87,8 +89,8 @@ private:
+ 	}
+ };
+ 
+-#define REGISTER_CAMERA_SENSOR_HELPER(name, helper) \
+-static CameraSensorHelperFactory<helper> global_##helper##Factory(name);
++#define REGISTER_CAMERA_SENSOR_HELPER(helper, name, ...) \
++	static CameraSensorHelperFactory<helper> global_##helper##Factory({ name, __VA_ARGS__ });
+ 
+ } /* namespace ipa */
+ 
+diff --git a/src/ipa/libipa/ccm.cpp b/src/ipa/libipa/ccm.cpp
+index 8f3652f7..a19ae9f7 100644
+--- a/src/ipa/libipa/ccm.cpp
++++ b/src/ipa/libipa/ccm.cpp
+@@ -83,7 +83,7 @@ int CcmAlgorithmBase::init(const ValueNode &tuningData)
+ 			<< "Failed to parse 'offsets' "
+ 			<< "parameter from tuning file; falling back to zero offsets";
+ 
+-		offsets_.setData({ { 0, Matrix<int16_t, 3, 1>({ 0, 0, 0 }) } });
++		offsets_.setData({ { 0, Matrix<int32_t, 3, 1>({ 0, 0, 0 }) } });
+ 	}
+ 
+ 	return 0;
+diff --git a/src/ipa/libipa/ccm.h b/src/ipa/libipa/ccm.h
+index b72b25e2..c17d1ef3 100644
+--- a/src/ipa/libipa/ccm.h
++++ b/src/ipa/libipa/ccm.h
+@@ -23,7 +23,7 @@ namespace ccm {
+ 
+ struct CcmContext {
+ 	Matrix<float, 3, 3> ccm;
+-	Matrix<int16_t, 3, 1> offsets;
++	Matrix<int32_t, 3, 1> offsets;
+ };
+ 
+ struct ActiveState {
+@@ -50,7 +50,7 @@ public:
+ private:
+ 	unsigned int ct_;
+ 	Interpolator<Matrix<float, 3, 3>> ccm_;
+-	Interpolator<Matrix<int16_t, 3, 1>> offsets_;
++	Interpolator<Matrix<int32_t, 3, 1>> offsets_;
+ };
+ 
+ template<typename Q>
+diff --git a/src/ipa/libipa/exposure_mode_helper.cpp b/src/ipa/libipa/exposure_mode_helper.cpp
+index 29e09bcb..5c424251 100644
+--- a/src/ipa/libipa/exposure_mode_helper.cpp
++++ b/src/ipa/libipa/exposure_mode_helper.cpp
+@@ -59,24 +59,32 @@ namespace ipa {
+  * used.
+  */
+ 
++/**
++  * \class ExposureModeHelper::Stage
++  * \brief Details of an exposure stage
++  *
++  * This type contains the parameters of a single exposure stage as used by the
++  * algorithm.
++  *
++  * \var ExposureModeHelper::Stage::exposureTime
++  * \brief The maximum exposure time of the stage
++  *
++  * \var ExposureModeHelper::Stage::gain
++  * \brief The maximum analogue gain of the stage
++  */
++
+ /**
+  * \brief Construct an ExposureModeHelper instance
+  * \param[in] stages The vector of paired exposure time and gain limits
+  *
+- * The input stages are exposure time and _total_ gain pairs; the gain
+- * encompasses both analogue and digital gain.
+- *
+  * The vector of stages may be empty. In that case, the helper will simply use
+  * the runtime limits set through setLimits() instead.
+  */
+-ExposureModeHelper::ExposureModeHelper(std::span<std::pair<utils::Duration, double>> stages)
+-	: lineDuration_(1us), minExposureTime_(0us), maxExposureTime_(0us),
+-	  minGain_(0), maxGain_(0), sensorHelper_(nullptr)
++ExposureModeHelper::ExposureModeHelper(std::vector<Stage> &&stages)
++	: stages_(std::move(stages)), lineDuration_(1us), minExposureTime_(0us),
++	  maxExposureTime_(0us), minGain_(0), maxGain_(0), sensorHelper_(nullptr)
+ {
+-	for (const auto &[s, g] : stages) {
+-		exposureTimes_.push_back(s);
+-		gains_.push_back(g);
+-	}
++	ASSERT(!stages_.empty());
+ }
+ 
+ /**
+@@ -196,8 +204,8 @@ double ExposureModeHelper::clampGain(double gain, double *quantizationGain) cons
+  * value.
+  *
+  * If no combination of exposure time and gain limits is found that meets the
+- * required exposure, the helper falls-back to simply maximising the exposure
+- * time first, followed by analogue gain, followed by digital gain.
++ * required exposure, then the exposure and gain of the last stage will be used,
++ * and the digital gain will be increased as necessary.
+  *
+  * During the calculations the gain missed due to quantization is recorded and
+  * returned as quantization gain. The quantization gain is not included in the
+@@ -212,6 +220,7 @@ ExposureModeHelper::splitExposure(utils::Duration exposure) const
+ {
+ 	ASSERT(maxExposureTime_);
+ 	ASSERT(maxGain_);
++	ASSERT(!stages_.empty());
+ 
+ 	utils::Duration exposureTime;
+ 	double gain;
+@@ -233,13 +242,13 @@ ExposureModeHelper::splitExposure(utils::Duration exposure) const
+ 			 exposure / (exposureTime * gain * quantGain) };
+ 	}
+ 
+-	double stageGain = clampGain(1.0);
+-	double lastStageGain = stageGain;
++	utils::Duration stageExposureTime = {};
++	double lastStageGain = clampGain(1.0);
++	double stageGain = {};
+ 
+-	for (unsigned int stage = 0; stage < gains_.size(); stage++) {
+-		utils::Duration stageExposureTime = clampExposureTime(exposureTimes_[stage],
+-								      &quantGain);
+-		stageGain = clampGain(gains_[stage]);
++	for (const auto &stage : stages_) {
++		stageExposureTime = clampExposureTime(stage.exposureTime, &quantGain);
++		stageGain = clampGain(stage.gain, &quantGain2);
+ 
+ 		/*
+ 		 * We perform the clamping on both exposure time and gain in
+@@ -252,7 +261,7 @@ ExposureModeHelper::splitExposure(utils::Duration exposure) const
+ 		/* Clamp the gain to lastStageGain and regulate exposureTime. */
+ 		if (stageExposureTime * lastStageGain >= exposure) {
+ 			exposureTime = clampExposureTime(exposure / lastStageGain, &quantGain);
+-			gain = clampGain(exposure.count() / exposureTime.count(), &quantGain2);
++			gain = clampGain(exposure / exposureTime, &quantGain2);
+ 			quantGain *= quantGain2;
+ 
+ 			return { exposureTime, gain, quantGain,
+@@ -262,7 +271,7 @@ ExposureModeHelper::splitExposure(utils::Duration exposure) const
+ 		/* Clamp the exposureTime to stageExposureTime and regulate gain. */
+ 		if (stageExposureTime * stageGain >= exposure) {
+ 			exposureTime = stageExposureTime;
+-			gain = clampGain(exposure.count() / exposureTime.count(), &quantGain2);
++			gain = clampGain(exposure / exposureTime, &quantGain2);
+ 			quantGain *= quantGain2;
+ 
+ 			return { exposureTime, gain, quantGain,
+@@ -273,45 +282,17 @@ ExposureModeHelper::splitExposure(utils::Duration exposure) const
+ 	}
+ 
+ 	/*
+-	 * From here on all we can do is max out the exposure time, followed by
+-	 * the analogue gain. If we still haven't achieved the target we send
+-	 * the rest of the exposure time to digital gain. If we were given no
+-	 * stages to use then the default stageGain of 1.0 is used so that
+-	 * exposure time is maxed before gain is touched at all.
++	 * If no stages could satisfy the desired exposure, then use the last
++	 * stage's exposure time and gain, which is the maximum allowed.
+ 	 */
+-	exposureTime = clampExposureTime(exposure / stageGain, &quantGain);
+-	gain = clampGain(exposure.count() / exposureTime.count(), &quantGain2);
++	exposureTime = stageExposureTime;
++	gain = stageGain;
+ 	quantGain *= quantGain2;
+ 
+ 	return { exposureTime, gain, quantGain,
+ 		 exposure / (exposureTime * gain * quantGain) };
+ }
+ 
+-/**
+- * \fn ExposureModeHelper::minExposureTime()
+- * \brief Retrieve the configured minimum exposure time limit set through
+- * setLimits()
+- * \return The minExposureTime_ value
+- */
+-
+-/**
+- * \fn ExposureModeHelper::maxExposureTime()
+- * \brief Retrieve the configured maximum exposure time set through setLimits()
+- * \return The maxExposureTime_ value
+- */
+-
+-/**
+- * \fn ExposureModeHelper::minGain()
+- * \brief Retrieve the configured minimum gain set through setLimits()
+- * \return The minGain_ value
+- */
+-
+-/**
+- * \fn ExposureModeHelper::maxGain()
+- * \brief Retrieve the configured maximum gain set through setLimits()
+- * \return The maxGain_ value
+- */
+-
+ } /* namespace ipa */
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/libipa/exposure_mode_helper.h b/src/ipa/libipa/exposure_mode_helper.h
+index a56e1906..d33a0fd8 100644
+--- a/src/ipa/libipa/exposure_mode_helper.h
++++ b/src/ipa/libipa/exposure_mode_helper.h
+@@ -7,8 +7,6 @@
+ 
+ #pragma once
+ 
+-#include <span>
+-#include <utility>
+ #include <vector>
+ 
+ #include <libcamera/base/utils.h>
+@@ -22,8 +20,12 @@ namespace ipa {
+ class ExposureModeHelper
+ {
+ public:
+-	ExposureModeHelper(std::span<std::pair<utils::Duration, double>> stages);
+-	~ExposureModeHelper() = default;
++	struct Stage {
++		utils::Duration exposureTime;
++		double gain;
++	};
++
++	ExposureModeHelper(std::vector<Stage> &&stages);
+ 
+ 	void configure(utils::Duration lineLength, const CameraSensorHelper *sensorHelper);
+ 	void setLimits(utils::Duration minExposureTime, utils::Duration maxExposureTime,
+@@ -38,18 +40,12 @@ public:
+ 
+ 	[[nodiscard]] Result splitExposure(utils::Duration exposure) const;
+ 
+-	utils::Duration minExposureTime() const { return minExposureTime_; }
+-	utils::Duration maxExposureTime() const { return maxExposureTime_; }
+-	double minGain() const { return minGain_; }
+-	double maxGain() const { return maxGain_; }
+-
+ private:
+ 	utils::Duration clampExposureTime(utils::Duration exposureTime,
+ 					  double *quantizationGain = nullptr) const;
+ 	double clampGain(double gain, double *quantizationGain = nullptr) const;
+ 
+-	std::vector<utils::Duration> exposureTimes_;
+-	std::vector<double> gains_;
++	std::vector<Stage> stages_;
+ 
+ 	utils::Duration lineDuration_;
+ 	utils::Duration minExposureTime_;
+diff --git a/src/ipa/libipa/fixedpoint.cpp b/src/ipa/libipa/fixedpoint.cpp
+index b06ad8d2..8c0e9746 100644
+--- a/src/ipa/libipa/fixedpoint.cpp
++++ b/src/ipa/libipa/fixedpoint.cpp
+@@ -47,6 +47,11 @@ namespace ipa {
+  * \brief The integral storage type used for the fixed-point representation
+  */
+ 
++/**
++ * \typedef FixedPointQTraits::FloatingType
++ * \brief The type used for the floating-point representation
++ */
++
+ /**
+  * \var FixedPointQTraits::qMin
+  * \brief Minimum representable quantized integer value
+@@ -71,7 +76,7 @@ namespace ipa {
+  */
+ 
+ /**
+- * \fn FixedPointQTraits::fromFloat(float v)
++ * \fn FixedPointQTraits::fromFloat(FloatingType v)
+  * \brief Convert a floating-point value to a fixed-point integer
+  * \param[in] v The floating-point value to be converted
+  * \return The quantized fixed-point integer representation
+diff --git a/src/ipa/libipa/fixedpoint.h b/src/ipa/libipa/fixedpoint.h
+index ed8aca9f..0640605b 100644
+--- a/src/ipa/libipa/fixedpoint.h
++++ b/src/ipa/libipa/fixedpoint.h
+@@ -25,18 +25,20 @@ private:
+ 	static constexpr unsigned int bits = I + F;
+ 	static_assert(bits <= sizeof(UT) * 8, "FixedPointQTraits: too many bits for type UT");
+ 
+-	/*
+-	 * If fixed point storage is required with more than 24 bits, consider
+-	 * updating this implementation to use double-precision floating point.
+-	 */
+-	static_assert(bits <= 24, "Floating point precision may be insufficient for more than 24 bits");
++	/* IEEE754 binary64 can faithfully represent integers up to 2^53 */
++	static_assert(bits <= 53, "Floating point precision may be insufficient");
+ 
+ 	static constexpr UT bitMask = bits < sizeof(UT) * 8
+ 				    ? (UT{ 1 } << bits) - 1
+ 				    : ~UT{ 0 };
+ 
+ public:
++	/* IEEE754 binary32 can faithfully represent integers up to 2^24 */
+ 	using QuantizedType = UT;
++	using FloatingType = std::conditional_t<bits <= 24, float, double>;
++
++	static_assert(std::numeric_limits<FloatingType>::is_iec559,
++		      "requires IEEE754 floating point");
+ 
+ 	static constexpr UT qMin = std::is_signed_v<T>
+ 				 ? -(UT{ 1 } << (bits - 1))
+@@ -49,7 +51,7 @@ public:
+ 	static constexpr float toFloat(QuantizedType q)
+ 	{
+ 		if constexpr (std::is_unsigned_v<T>)
+-			return static_cast<float>(q) / static_cast<float>(UT{ 1 } << F);
++			return static_cast<FloatingType>(q) / static_cast<FloatingType>(UT{ 1 } << F);
+ 
+ 		/*
+ 		 * Recreate the upper bits in case of a negative number by
+@@ -60,16 +62,16 @@ public:
+ 		 */
+ 		unsigned int remaining_bits = sizeof(UT) * 8 - (I + F);
+ 		T t = static_cast<T>(static_cast<UT>(q) << remaining_bits) >> remaining_bits;
+-		return static_cast<float>(t) / static_cast<float>(UT{ 1 } << F);
++		return static_cast<FloatingType>(t) / static_cast<FloatingType>(UT{ 1 } << F);
+ 	}
+ 
+-	static constexpr float min = toFloat(qMin);
+-	static constexpr float max = toFloat(qMax);
++	static constexpr FloatingType min = toFloat(qMin);
++	static constexpr FloatingType max = toFloat(qMax);
+ 
+ 	static_assert(min < max, "FixedPointQTraits: Minimum must be less than maximum");
+ 
+ 	/* Conversion functions required by Quantized<Traits> */
+-	static QuantizedType fromFloat(float v)
++	static QuantizedType fromFloat(FloatingType v)
+ 	{
+ 		v = std::clamp(v, min, max);
+ 
+@@ -78,7 +80,7 @@ public:
+ 		 * properly cast negative values. See
+ 		 * https://embeddeduse.com/2013/08/25/casting-a-negative-float-to-an-unsigned-int/
+ 		 */
+-		return static_cast<UT>(static_cast<T>(std::round(v * (1 << F)))) & bitMask;
++		return static_cast<UT>(static_cast<T>(std::round(v * (UT{ 1 } << F)))) & bitMask;
+ 	}
+ };
+ 
+@@ -87,7 +89,7 @@ namespace details {
+ template<unsigned int Bits>
+ constexpr auto qtype()
+ {
+-	static_assert(Bits <= 32,
++	static_assert(Bits <= 64,
+ 		      "Unsupported number of bits for quantized type");
+ 
+ 	if constexpr (Bits <= 8)
+@@ -96,6 +98,8 @@ constexpr auto qtype()
+ 		return int16_t();
+ 	else if constexpr (Bits <= 32)
+ 		return int32_t();
++	else if constexpr (Bits <= 64)
++		return int64_t();
+ }
+ 
+ } /* namespace details */
+diff --git a/src/ipa/libipa/gamma.cpp b/src/ipa/libipa/gamma.cpp
+index ce66f15d..ad345484 100644
+--- a/src/ipa/libipa/gamma.cpp
++++ b/src/ipa/libipa/gamma.cpp
+@@ -69,47 +69,16 @@ const float kDefaultGamma = 2.2f;
+  */
+ 
+ /**
+- * \brief Initialise the algorithm with the given tuning data
+- * \param[out] controls The ControlList into which this algorithm's supported
+- * controls will be emplaced.
+- * \param[in] tuningData The tuning data to use with the algorithm
+- * \param[in] segments A vector of segment spacings to define a custom
+- * X coordinate system for the curve
+- *
+- * Parse \a tuningData and \a segments to initialize the gamma correction curve.
+- * The tuning data may contain a default gamma value to use; otherwise the value
+- * of \a kDefaultGamma will be taken as the default. The piecewise linear
+- * function will be applied on a number of knots whose position is described by
+- * the optional \a segments argument, which describes each segment's relative
+- * length.
+- *
+- * For example, if the gamma correction has to be applied on 16 equally spaced
+- * sampling points, a \a segments array like:
+- *
+- * [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
++ * \copybrief GammaAlgorithm::init()
+  *
+- * would result in evenly spaced knee-points along the X-axis.
+- *
+- * Hardware may expect the knee-points to be spaced more densely towards the
+- * start of the curve and more sparsely towards the end, in which case an
+- * alternative array might be:
+- *
+- * [1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 8, 8, 8, 8, 8]
+- *
+- * As the values in \a segments represent the distance between two knee-points
+- * relative to the total distance between the first and last point, the length
+- * of \a segments should be equal to the number of knee-points minus one.
+- *;
+- * If an IPA implementation doesnt't provide \a segments, the GammaAlgorithm
+- * class consturcts an evenly-spaced default.
++ * This function provides the underlying non-templated implementation for
++ * GammaAlgorithm::init(). Refer to the documentation of that function
++ * for the details.
+  *
+- * IPA modules are expected to call this function as part of their
+- * implementation of Algorithm::init()
+- *
+- * @return 0 on success, a negative error code otherwise
++ * \sa GammaAlgorithm::init()
+  */
+ int GammaAlgorithmBase::init(ControlInfoMap::Map &controls, const ValueNode &tuningData,
+-			     std::span<unsigned int> segments)
++			     std::span<const unsigned int> segments)
+ {
+ 	/*
+ 	 * If the caller doesn't pass in a segment list we simply construct the
+@@ -247,6 +216,48 @@ void GammaAlgorithmBase::process(gamma::FrameContext &context, ControlList &meta
+  * - https://en.wikipedia.org/wiki/SRGB
+  */
+ 
++/**
++ * \fn GammaAlgorithm::init()
++ * \brief Initialise the algorithm with the given tuning data
++ * \param[out] controls The ControlList into which this algorithm's supported
++ * controls will be emplaced.
++ * \param[in] tuningData The tuning data to use with the algorithm
++ * \param[in] segments A vector of segment spacings to define a custom
++ * X coordinate system for the curve
++ *
++ * Parse \a tuningData and \a segments to initialize the gamma correction curve.
++ * The tuning data may contain a default gamma value to use; otherwise the value
++ * of \a kDefaultGamma will be taken as the default. The piecewise linear
++ * function will be applied on a number of knots whose position is described by
++ * the optional \a segments argument, which describes each segment's relative
++ * length.
++ *
++ * For example, if the gamma correction has to be applied on 16 equally spaced
++ * sampling points, a \a segments array like:
++ *
++ * [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
++ *
++ * would result in evenly spaced knee-points along the X-axis.
++ *
++ * Hardware may expect the knee-points to be spaced more densely towards the
++ * start of the curve and more sparsely towards the end, in which case an
++ * alternative array might be:
++ *
++ * [1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 8, 8, 8, 8, 8]
++ *
++ * As the values in \a segments represent the distance between two knee-points
++ * relative to the total distance between the first and last point, the length
++ * of \a segments should be equal to the number of knee-points minus one.
++ *;
++ * If an IPA implementation doesn't provide \a segments, the GammaAlgorithm
++ * class constructs an evenly-spaced default.
++ *
++ * IPA modules are expected to call this function as part of their
++ * implementation of Algorithm::init()
++ *
++ * \return 0 on success, a negative error code otherwise
++ */
++
+ /**
+  * \fn GammaAlgorithm::prepare()
+  * \tparam T The type of data expected by the hardware's look-up table
+diff --git a/src/ipa/libipa/gamma.h b/src/ipa/libipa/gamma.h
+index 9954f94b..bf714238 100644
+--- a/src/ipa/libipa/gamma.h
++++ b/src/ipa/libipa/gamma.h
+@@ -8,6 +8,7 @@
+ #pragma once
+ 
+ #include <cmath>
++#include <optional>
+ #include <span>
+ #include <vector>
+ 
+@@ -46,15 +47,15 @@ public:
+ 	{
+ 	}
+ 
+-	int init(ControlInfoMap::Map &controls, const ValueNode &tuningData,
+-		 std::span<unsigned int> segments = {});
+-
+ 	void configure(gamma::ActiveState &state);
+ 	void queueRequest(gamma::ActiveState &state, const uint32_t frame,
+ 			  gamma::FrameContext &context, const ControlList &controls);
+ 	void process(gamma::FrameContext &context, ControlList &metadata);
+ 
+ protected:
++	int init(ControlInfoMap::Map &controls, const ValueNode &tuningData,
++		 std::span<const unsigned int> segments);
++
+ 	unsigned int nLutNodes_;
+ 	float defaultGamma_;
+ 	std::vector<float> kneePoints_;
+@@ -63,12 +64,22 @@ protected:
+ template<unsigned int NLutNodes, typename UQ>
+ class GammaAlgorithm : public GammaAlgorithmBase
+ {
++	static_assert(NLutNodes >= 2);
++
+ public:
+ 	GammaAlgorithm()
+ 		: GammaAlgorithmBase(NLutNodes)
+ 	{
+ 	}
+ 
++	int init(ControlInfoMap::Map &controls, const ValueNode &tuningData,
++		 std::optional<std::span<const unsigned int, NLutNodes - 1>> segments = {})
++	{
++		return GammaAlgorithmBase::init(
++			controls, tuningData,
++			segments ? *segments : std::span<const unsigned int>{});
++	}
++
+ 	template<typename T>
+ 	void prepare(gamma::FrameContext &context, std::span<T, NLutNodes> lut)
+ 	{
+diff --git a/src/ipa/libipa/histogram.cpp b/src/ipa/libipa/histogram.cpp
+index 9e46a05a..199cc106 100644
+--- a/src/ipa/libipa/histogram.cpp
++++ b/src/ipa/libipa/histogram.cpp
+@@ -74,6 +74,16 @@ Histogram::Histogram(std::span<const uint32_t> data)
+  * \return Number of values
+  */
+ 
++/**
++ * \fn Histogram::empty()
++ * \brief Determine if the histogram is empty
++ *
++ * An empty histogram is one which has only empty bins, that is, bins with
++ * a count of 0.
++ *
++ * \return True if the histogram is empty
++ */
++
+ /**
+  * \fn Histogram::operator[](size_t bin) const
+  * \brief Retrieve the value for \a bin
+diff --git a/src/ipa/libipa/histogram.h b/src/ipa/libipa/histogram.h
+index b50868ab..cbc34e8c 100644
+--- a/src/ipa/libipa/histogram.h
++++ b/src/ipa/libipa/histogram.h
+@@ -41,6 +41,7 @@ public:
+ 	uint64_t cumulativeFrequency(double bin) const;
+ 	double quantile(double q, uint32_t first = 0, uint32_t last = UINT_MAX) const;
+ 	double interQuantileMean(double lowQuantile, double hiQuantile) const;
++	bool empty() const { return total() == 0; }
+ 
+ 	uint32_t operator[](size_t bin) const
+ 	{
+diff --git a/src/ipa/libipa/lux.cpp b/src/ipa/libipa/lux.cpp
+index 12ba073a..2d8c621e 100644
+--- a/src/ipa/libipa/lux.cpp
++++ b/src/ipa/libipa/lux.cpp
+@@ -3,22 +3,22 @@
+  * Copyright (C) 2019, Raspberry Pi Ltd
+  * Copyright (C) 2024, Paul Elder <paul.elder@ideasonboard.com>
+  *
+- * Helper class that implements lux estimation
++ * libIPA lux estimation
+  */
+ #include "lux.h"
+ 
+-#include <algorithm>
+-#include <chrono>
+-
+ #include <libcamera/base/log.h>
+ 
++#include <libcamera/control_ids.h>
++#include <libcamera/controls.h>
++
+ #include "libcamera/internal/value_node.h"
+ 
+ #include "histogram.h"
+ 
+ /**
+  * \file lux.h
+- * \brief Helper class that implements lux estimation
++ * \brief libipa implementation of lux estimation
+  *
+  * Estimating the lux level of an image is a common operation that can for
+  * instance be used to adjust the target Y value in AGC or for Bayesian AWB
+@@ -33,51 +33,82 @@ LOG_DEFINE_CATEGORY(Lux)
+ 
+ namespace ipa {
+ 
++namespace lux {
++
+ /**
+- * \class Lux
+- * \brief Class that implements lux estimation
++ * \class ActiveState
++ * \brief The active state for the algorithm
+  *
+- * IPAs that wish to use lux estimation should create a Lux algorithm module
+- * that lightly wraps this module by providing the platform-specific luminance
+- * histogram. The Lux entry in the tuning file must then precede the algorithms
+- * that depend on the estimated lux value.
++ * \var ActiveState::lux
++ * \brief The latest lux estimation
+  */
+ 
+ /**
+- * \var Lux::referenceExposureTime_
++ * \class FrameContext
++ * \brief The frame context for the algorithm
++ *
++ * \var FrameContext::lux
++ * \brief The estimated lux value for the given frame
++ */
++
++} /* namespace lux */
++
++/**
++ * \class LuxAlgorithm
++ * \brief Lux estimation algorithm
++ *
++ * This algorithm provides lux estimation based on tuning data. IPAs that wish to
++ * use lux estimation should create a Lux algorithm module that lightly wraps this
++ * module by providing the platform-specific luminance histogram. The Lux entry in
++ * the tuning file must then precede the algorithms that depend on the estimated lux
++ * value.
++ */
++
++/**
++ * \class LuxAlgorithm::ProcessParams
++ * \brief Parameters for LuxAlgorithm::process()
++ *
++ * \var LuxAlgorithm::ProcessParams::exposureTime
++ * \brief Effective exposure time of the frame
++ *
++ * \var LuxAlgorithm::ProcessParams::analogueGain
++ * \brief Effective analogue gain of the frame
++ *
++ * \var LuxAlgorithm::ProcessParams::digitalGain
++ * \brief Effective digital gain of the frame
++ *
++ * \var LuxAlgorithm::ProcessParams::yHist
++ * \brief Luminance histogram of the frame
++ */
++
++/**
++ * \var LuxAlgorithm::referenceExposureTime_
+  * \brief The exposure time of the reference image, in microseconds
+  */
+ 
+ /**
+- * \var Lux::referenceAnalogueGain_
++ * \var LuxAlgorithm::referenceAnalogueGain_
+  * \brief The analogue gain of the reference image
+  */
+ 
+ /**
+- * \var Lux::referenceDigitalGain_
++ * \var LuxAlgorithm::referenceDigitalGain_
+  * \brief The analogue gain of the reference image
+  */
+ 
+ /**
+- * \var Lux::referenceY_
++ * \var LuxAlgorithm::referenceY_
+  * \brief The measured luminance of the reference image, normalized to 1
+  *
+  */
+ 
+ /**
+- * \var Lux::referenceLux_
++ * \var LuxAlgorithm::referenceLux_
+  * \brief The estimated lux level of the reference image
+  */
+ 
+ /**
+-  * \brief Construct the Lux helper module
+-  */
+-Lux::Lux()
+-{
+-}
+-
+-/**
+- * \brief Parse tuning data
++ * \brief Initialize algorithm and parse tuning data
+  * \param[in] tuningData The ValueNode representing the tuning data
+  *
+  * This function parses tuning data for the common Lux module. It requires
+@@ -95,7 +126,7 @@ Lux::Lux()
+  *
+  * \return 0 on success or a negative error code
+  */
+-int Lux::parseTuningData(const ValueNode &tuningData)
++int LuxAlgorithm::init(const ValueNode &tuningData)
+ {
+ 	auto value = tuningData["referenceExposureTime"].get<double>();
+ 	if (!value) {
+@@ -141,25 +172,50 @@ int Lux::parseTuningData(const ValueNode &tuningData)
+ }
+ 
+ /**
+- * \brief Estimate lux given runtime values
+- * \param[in] exposureTime Exposure time applied to the frame
+- * \param[in] aGain Analogue gain applied to the frame
+- * \param[in] dGain Digital gain applied to the frame
+- * \param[in] yHist Histogram from the ISP statistics
++ * \param[in] state The active state
++ * \param[in] frameContext The frame context
+  *
+- * Estimate the lux given the exposure time, gain, and histogram.
++ * This function finalizes \ref lux::FrameContext::lux "frameContext.lux"
++ * based on the latest estimation.
++ */
++void LuxAlgorithm::prepare(const lux::ActiveState &state, lux::FrameContext &frameContext)
++{
++	frameContext.lux = state.lux;
++}
++
++/**
++ * \param[in] state The active state
++ * \param[in] frameContext The frame context
++ * \param[in] params The processing parameters
++ * \param[in] metadata The metadata
+  *
+- * \return Estimated lux value
++ * This function updates the lux estimation based on the luminance histogram
++ * and other parameters of a completed frame, and additionally it also updates
++ * \a metadata for the frame.
+  */
+-double Lux::estimateLux(utils::Duration exposureTime,
+-			double aGain, double dGain,
+-			const Histogram &yHist) const
++void LuxAlgorithm::process(lux::ActiveState &state, const lux::FrameContext &frameContext,
++			   ControlList &metadata, std::optional<ProcessParams> &&params)
++{
++	/*
++	 * Report the lux level used by algorithms to prepare this frame
++	 * not the lux level *of* this frame.
++	 */
++	metadata.set(controls::Lux, frameContext.lux);
++
++	/* If no statistics are available, keep the latest estimation. */
++	if (!params)
++		return;
++
++	state.lux = estimateLux(*params);
++}
++
++double LuxAlgorithm::estimateLux(const ProcessParams &params) const
+ {
+-	double currentY = yHist.interQuantileMean(0, 1);
+-	double exposureTimeRatio = referenceExposureTime_ / exposureTime;
+-	double aGainRatio = referenceAnalogueGain_ / aGain;
+-	double dGainRatio = referenceDigitalGain_ / dGain;
+-	double yRatio = (currentY / yHist.bins()) / referenceY_;
++	double currentY = params.yHist.interQuantileMean(0, 1);
++	double exposureTimeRatio = referenceExposureTime_ / params.exposureTime;
++	double aGainRatio = referenceAnalogueGain_ / params.analogueGain;
++	double dGainRatio = referenceDigitalGain_ / params.digitalGain;
++	double yRatio = (currentY / params.yHist.bins()) / referenceY_;
+ 
+ 	double estimatedLux = exposureTimeRatio * aGainRatio * dGainRatio *
+ 			      yRatio * referenceLux_;
+diff --git a/src/ipa/libipa/lux.h b/src/ipa/libipa/lux.h
+index b6837ab7..5bce7855 100644
+--- a/src/ipa/libipa/lux.h
++++ b/src/ipa/libipa/lux.h
+@@ -8,27 +8,49 @@
+ 
+ #pragma once
+ 
++#include <optional>
++
+ #include <libcamera/base/utils.h>
+ 
+ namespace libcamera {
+ 
++class ControlList;
+ class ValueNode;
+ 
+ namespace ipa {
+ 
+ class Histogram;
+ 
+-class Lux
++namespace lux {
++
++struct ActiveState {
++	double lux;
++};
++
++struct FrameContext {
++	double lux;
++};
++
++} /* namespace lux */
++
++class LuxAlgorithm
+ {
+ public:
+-	Lux();
+-
+-	int parseTuningData(const ValueNode &tuningData);
+-	double estimateLux(utils::Duration exposureTime,
+-			   double aGain, double dGain,
+-			   const Histogram &yHist) const;
++	struct ProcessParams {
++		utils::Duration exposureTime;
++		double analogueGain;
++		double digitalGain;
++		const Histogram &yHist;
++	};
++
++	int init(const ValueNode &tuningData);
++	void prepare(const lux::ActiveState &state, lux::FrameContext &frameContext);
++	void process(lux::ActiveState &state, const lux::FrameContext &frameContext,
++		     ControlList &metadata, std::optional<ProcessParams> &&params);
+ 
+ private:
++	double estimateLux(const ProcessParams &params) const;
++
+ 	utils::Duration referenceExposureTime_;
+ 	double referenceAnalogueGain_;
+ 	double referenceDigitalGain_;
+diff --git a/src/ipa/libipa/quantized.cpp b/src/ipa/libipa/quantized.cpp
+index 06143a97..34cf6b1b 100644
+--- a/src/ipa/libipa/quantized.cpp
++++ b/src/ipa/libipa/quantized.cpp
+@@ -58,7 +58,15 @@ namespace ipa {
+  */
+ 
+ /**
+- * \fn Quantized::Quantized(float x)
++ * \typedef Quantized::FloatingType
++ * \brief The floating type used for the value representation
++ *
++ * This alias corresponds to \c TraitsType::FloatingType, as defined by
++ * the traits class.
++ */
++
++/**
++ * \fn Quantized::Quantized(FloatingType x)
+  * \brief Construct a Quantized value from a floating-point number
+  * \param[in] x The floating-point value to be quantized
+  *
+diff --git a/src/ipa/libipa/quantized.h b/src/ipa/libipa/quantized.h
+index 8d7b06a2..5c41d0b5 100644
+--- a/src/ipa/libipa/quantized.h
++++ b/src/ipa/libipa/quantized.h
+@@ -21,13 +21,17 @@ template<typename Traits>
+ struct Quantized {
+ 	using TraitsType = Traits;
+ 	using QuantizedType = typename Traits::QuantizedType;
+-	static_assert(std::is_arithmetic_v<QuantizedType>,
+-		      "Quantized: QuantizedType must be arithmetic");
++	using FloatingType = typename Traits::FloatingType;
++
++	static_assert(std::is_integral_v<QuantizedType>,
++		      "Quantized: QuantizedType must be integral");
++	static_assert(std::is_floating_point_v<FloatingType>,
++		      "Quantized: FloatingType must be floating");
+ 
+ 	constexpr Quantized()
+-		: Quantized(0.0f) {}
++		: Quantized(FloatingType{}) {}
+ 
+-	constexpr Quantized(float x)
++	constexpr Quantized(FloatingType x)
+ 		: Quantized(Traits::fromFloat(x))
+ 	{
+ 	}
+@@ -73,7 +77,7 @@ struct Quantized {
+ 
+ private:
+ 	QuantizedType quantized_;
+-	float value_;
++	FloatingType value_;
+ };
+ 
+ } /* namespace ipa */
+diff --git a/src/ipa/meson.build b/src/ipa/meson.build
+index ab4a1897..17ca2119 100644
+--- a/src/ipa/meson.build
++++ b/src/ipa/meson.build
+@@ -27,6 +27,7 @@ ipa_sign = files('ipa-sign.sh')
+ supported_ipas = {
+     'ipu3':       'ipu3',
+     'mali-c55':   'mali-c55',
++    'rcar-gen4':  'rppx1',
+     'rkisp1':     'rkisp1',
+     'rpi/pisp':   'rpi/pisp',
+     'rpi/vc4':    'rpi/vc4',
+diff --git a/src/ipa/softisp/ipa_context.h b/src/ipa/softisp/ipa_context.h
+index 1c5db17e..62d1ae84 100644
+--- a/src/ipa/softisp/ipa_context.h
++++ b/src/ipa/softisp/ipa_context.h
+@@ -91,7 +91,6 @@ struct IPAContext {
+ 	ControlInfoMap::Map ctrlMap;
+ 	bool ccmEnabled = false;
+ 	bool lscEnabled = false;
+-	ipa::lsc::ActiveState lsc;
+ };
+ 
+ } /* namespace ipa::softisp */
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index 00249a30..e35f0773 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -254,8 +254,7 @@ void IPASoftIsp::processStats(const uint32_t frame,
+ 	metadataReady.emit(frame, metadata);
+ 
+ 	ControlList ctrls(context_.sensorControls);
+-	agc::prepareControls(ctrls, context_.camHelper.get(),
+-			     frameContext.agc.exposure, frameContext.agc.gain);
++	agc::prepareControls(ctrls, context_.camHelper.get(), frameContext.agc);
+ 	setSensorControls.emit(ctrls);
+ }
+ 
+diff --git a/src/libcamera/control_ids_core.yaml b/src/libcamera/control_ids_core.yaml
+index 73643e7e..6504f983 100644
+--- a/src/libcamera/control_ids_core.yaml
++++ b/src/libcamera/control_ids_core.yaml
+@@ -602,7 +602,7 @@ controls:
+ 
+   - ColourTemperature:
+       type: int32_t
+-      direction: out
++      direction: inout
+       description: |
+         ColourTemperature of the frame, in kelvin.
+ 
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 35e06649..2f7f4c89 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -572,6 +572,7 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
+ 	std::unordered_map<uint32_t, DelayedControls::ControlParams> params = {
+ 		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
+ 		{ V4L2_CID_EXPOSURE, { delays.exposureDelay, false } },
++		{ V4L2_CID_VBLANK, { delays.vblankDelay, true } },
+ 	};
+ 	delayedCtrls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
+ 
+diff --git a/src/libcamera/sensor/camera_sensor_legacy.cpp b/src/libcamera/sensor/camera_sensor_legacy.cpp
+index 792e4b09..0e2085d9 100644
+--- a/src/libcamera/sensor/camera_sensor_legacy.cpp
++++ b/src/libcamera/sensor/camera_sensor_legacy.cpp
+@@ -759,7 +759,9 @@ CameraSensorLegacy::getFormat(std::span<const unsigned int> mbusCodes,
+ 	}
+ 
+ 	if (!bestSize) {
+-		LOG(CameraSensor, Debug) << "No supported format or size found";
++		LOG(CameraSensor, Debug)
++			<< "No supported format or size found. Requested "
++			<< size << " with a maximum size " << maxSize;
+ 		return {};
+ 	}
+ 
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index e59c602a..c0e82f82 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -350,6 +350,16 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 3
+ 			},
+ 		} },
++		{ "imx585", {
++			.unitCellSize = { 2900, 2900 },
++			.testPatternModes = {},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "imx662", {
+ 			.unitCellSize = { 2900, 2900 },
+ 			.testPatternModes = {},
+@@ -360,6 +370,26 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 2
+ 			},
+ 		} },
++		{ "imx675", {
++			.unitCellSize = { 2000, 2000 },
++			.testPatternModes = {},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
++		{ "imx676", {
++			.unitCellSize = { 2000, 2000 },
++			.testPatternModes = {},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "imx678", {
+ 			.unitCellSize = { 2000, 2000 },
+ 			.testPatternModes = {},
+@@ -386,6 +416,16 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 3
+ 			},
+ 		} },
++		{ "imx832", {
++			.unitCellSize = { 2900, 2900 },
++			.testPatternModes = {},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "ov08d10", {
+ 			.unitCellSize = { 1120, 1120 },
+ 			.testPatternModes =  {
+diff --git a/src/libcamera/sensor/camera_sensor_raw.cpp b/src/libcamera/sensor/camera_sensor_raw.cpp
+index 55b386ce..5caa9122 100644
+--- a/src/libcamera/sensor/camera_sensor_raw.cpp
++++ b/src/libcamera/sensor/camera_sensor_raw.cpp
+@@ -821,7 +821,9 @@ CameraSensorRaw::getFormat(std::span<const unsigned int> mbusCodes,
+ 	}
+ 
+ 	if (!bestSize) {
+-		LOG(CameraSensor, Debug) << "No supported format or size found";
++		LOG(CameraSensor, Debug)
++			<< "No supported format or size found. Requested "
++			<< size << " with a maximum size " << maxSize;
+ 		return {};
+ 	}
+ 

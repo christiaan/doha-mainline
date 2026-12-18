@@ -1,0 +1,11 @@
+// doha on a mainline kernel (doha_android#239): loads the camera modules
+// after boot (doha-camera.rc, installed by device.mk).
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+sh_binary {
+    name: "doha-camera",
+    vendor: true,
+    src: "doha-camera.sh",
+}

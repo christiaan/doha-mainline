@@ -731,8 +731,8 @@ same on all of them as far as the stock DT shows (section 2).
   `gone`, `nocard`), `vendor.doha.audio.card` and
   `vendor.doha.audio.setups` (count), lines in the kernel log. On
   adb-key test builds (`ro.vendor.doha.adbkey_build=1`, which
-  `build.sh` sets only with `ADB_KEY`; they are `user` builds with
-  `ro.debuggable=0`, so the first gate on that never fired, run 1 of
+  `build.sh` sets only with `ADB_KEY`; they are `userdebug` builds that
+  report `ro.debuggable=0`, so the first gate on that never fired, run 1 of
   2026-12-10) `vendor.doha.audio.test_cap_fail=1` plus a service
   restart forces the digital cap write to fail (it goes to a control
   name that doesn't exist, so nothing is written): the test of (4).
@@ -887,8 +887,8 @@ Changes, all from #189's review:
   boot lines by the time it ran; the boot log saved by `run` shows the
   right order (cap verified 22.29 s, route on 22.87 s). The three
   forced-failure checks failed because the hook was gated on
-  `ro.debuggable=1`, and our adb-key test builds are `user` builds with
-  `ro.debuggable=0`: the failure was never forced and the route came on.
+  `ro.debuggable=1`, and our adb-key test builds report
+  `ro.debuggable=0` although they are `userdebug` builds: the failure was never forced and the route came on.
   The ADSP stop/start passed, no oops.
 - Fixes: `build.sh` sets `ro.vendor.doha.adbkey_build=1` (vendor
   properties) only with `ADB_KEY`, `doha-audio-init` gates the hook on

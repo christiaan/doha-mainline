@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 23:08:38 +0000
+Subject: [PATCH 22/22] android: binned preview for every stream set without a
+ large stream, 30 fps AE
+
+In the first phone test the preview ran at about 16 fps with the provider
+at 130-180 % CPU. Two causes:
+
+- A 1600x1200 preview is above half the sensor size (1440x1080), so with a
+  video stream the source became a 1:1 crop of 1600x1200 or 1920x1200 from
+  the middle of the sensor: the software ISP debayered it without binning,
+  and video and preview showed only the middle of the view. Now a stream
+  set takes the full size source, which the ISP bins 2x2 per request, unless
+  a video or other non-preview stream is above 1440x1080. A preview up to
+  1920x1440 is only shown, so it is scaled up from the binned picture, as
+  before when a photo stream was there. The full picture is made only for a
+  request with a large photo, and the 1:1 crop only for a large video.
+- The preview template and Aperture use an AE range of [15, 30] fps. libipa's AGC first
+  lengthens the frames to the range's longest duration (66.7 ms, 15 fps)
+  before it raises the gain. Cap the frame duration at 33.3 ms, unless the
+  app's range is entirely under 30 fps. The AGC takes its exposure limit
+  from the frame duration and makes up the rest with gain, so it keeps
+  working, with more noise in the dark.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/android/camera_device.cpp | 86 ++++++++++++++++++++++-------------
+ 1 file changed, 54 insertions(+), 32 deletions(-)
+
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index aafb5ff..a96b2ed 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -47,6 +47,22 @@ LOG_DECLARE_CATEGORY(HAL)
+ 
+ namespace {
+ 
++/*
++ * Whether a stream needs more than the picture binned 2x2: a photo or a video
++ * above its size does. A preview is only shown, on a screen 1080 pixels wide,
++ * so one up to 1920x1440 is scaled up from it instead.
++ */
++bool needsFullFrame(const camera3_stream_t *stream, const Size &half)
++{
++	const bool preview =
++		stream->format != HAL_PIXEL_FORMAT_BLOB &&
++		(stream->usage & (GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_HW_TEXTURE)) &&
++		!(stream->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER);
++	const Size limit = preview ? Size(1920, 1440) : half;
++
++	return stream->width > limit.width || stream->height > limit.height;
++}
++
+ /*
+  * \struct Camera3StreamConfig
+  * \brief Data to store StreamConfiguration associated with camera3_stream(s)
+@@ -813,19 +829,24 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 	 * The software ISP makes one processed picture, on the CPU. So all NV12
+ 	 * and JPEG streams come from one source:
+ 	 *
+-	 * - A single stream above half the sensor size gets the ISP's output
+-	 *   directly: a 1:1 crop from the middle of the view, if it is smaller
+-	 *   than the sensor.
+-	 * - A few such streams share that crop, in a buffer of the HAL.
+-	 * - In all other cases the source is the full size picture, in a buffer
+-	 *   of the HAL. The ISP bins it to half the size when a request has no
+-	 *   stream that needs more (processCaptureRequest()).
++	 * - If no stream needs more than the binned picture (needsFullFrame()),
++	 *   or a photo does, the source is the full size picture, in a buffer of
++	 *   the HAL. The ISP bins it to half the size (5 instead of 16.5 ms of
++	 *   CPU on a PC) when a request has no stream that needs more
++	 *   (processCaptureRequest()), so a preview always is.
++	 * - Else a video or other stream above half the sensor size, without a
++	 *   large photo, gets a 1:1 crop from the middle of the view, the size of
++	 *   the largest stream: directly if it is the only stream, else shared in
++	 *   a buffer of the HAL.
+ 	 */
+ 	fullSource_ = false;
+ 	std::vector<Camera3StreamConfig> merged;
+ 	Camera3StreamConfig source;
+-	Size largest, largestJpeg;
++	Size largest;
++	bool bigStill = false, bigStream = false;
+ 	unsigned int processed = 0;
++	const Size full = capabilities_.maxSize();
++	const Size half = capabilities_.halfSize();
+ 	for (Camera3StreamConfig &streamConfig : streamConfigs) {
+ 		if (streamConfig.config.pixelFormat != formats::NV12) {
+ 			merged.push_back(std::move(streamConfig));
+@@ -833,23 +854,20 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 		}
+ 
+ 		for (const auto &stream : streamConfig.streams) {
+-			Size size(stream.stream->width, stream.stream->height);
+-			(stream.stream == jpegStream ? largestJpeg : largest).expandTo(size);
++			const bool still = stream.stream == jpegStream;
++			if (!still)
++				largest.expandTo(Size(stream.stream->width,
++						      stream.stream->height));
++			if (needsFullFrame(stream.stream, half))
++				(still ? bigStill : bigStream) = true;
+ 			source.streams.push_back(stream);
+ 			processed++;
+ 		}
+ 	}
+ 
+ 	if (processed) {
+-		const Size full = capabilities_.maxSize();
+-		const Size half = capabilities_.halfSize();
+-
+ 		source.config.pixelFormat = formats::NV12;
+-		source.config.size = largest;
+-		if (largest.width <= half.width && largest.height <= half.height)
+-			source.config.size = full;
+-		if (largestJpeg.width > half.width || largestJpeg.height > half.height)
+-			source.config.size = full;
++		source.config.size = bigStream && !bigStill ? largest : full;
+ 		fullSource_ = source.config.size == full;
+ 
+ 		const bool direct = processed == 1 && !jpegStream &&
+@@ -1031,10 +1049,17 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 	    entry.count == 2 && entry.data.i32[0] > 0 && entry.data.i32[1] > 0 &&
+ 	    camera_->controls().find(controls::FrameDurationLimits.id()) !=
+ 		    camera_->controls().end()) {
+-		const std::array<int64_t, 2> limits{
+-			1000000 / entry.data.i32[1],
+-			1000000 / entry.data.i32[0],
+-		};
++		/*
++		 * At most 33.3 ms, unless the app wants under 30 fps anyway: in
++		 * the dark AE would otherwise slow the frames down to the low
++		 * end of the range (15 fps for [15, 30]) before it
++		 * raises the gain. The gain goes up instead.
++		 */
++		const int64_t minDuration = 1000000 / entry.data.i32[1];
++		const int64_t maxDuration =
++			std::min<int64_t>(1000000 / entry.data.i32[0],
++					  std::max<int64_t>(minDuration, 33333));
++		const std::array<int64_t, 2> limits{ minDuration, maxDuration };
+ 		controls.set(controls::FrameDurationLimits, limits);
+ 	}
+ 
+@@ -1257,19 +1282,16 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 	std::set<CameraStream *> requestedStreams;
+ 
+ 	/*
+-	 * Full size takes too long for 30 frames per second. Only a photo needs
+-	 * it; for anything up to 1080p the binned picture of the same view does.
++	 * Full size takes too long for 30 frames per second. Only a large photo
++	 * or video needs it; for all else the binned picture of the same view
++	 * does.
+ 	 */
+ 	const Size half = capabilities_.halfSize();
+ 	const bool binned = fullSource_ &&
+-		std::all_of(descriptor->buffers_.begin(), descriptor->buffers_.end(),
+-			    [&](const auto &buffer) {
+-				    const camera3_stream_t *stream = buffer.stream->camera3Stream();
+-				    const bool jpeg = stream->format == HAL_PIXEL_FORMAT_BLOB;
+-				    const Size limit = jpeg ? half : Size(1920, 1440);
+-				    return stream->width <= limit.width &&
+-					   stream->height <= limit.height;
+-			    });
++		std::none_of(descriptor->buffers_.begin(), descriptor->buffers_.end(),
++			     [&](const auto &buffer) {
++				     return needsFullFrame(buffer.stream->camera3Stream(), half);
++			     });
+ 
+ 	for (const auto &[i, buffer] : utils::enumerate(descriptor->buffers_)) {
+ 		CameraStream *cameraStream = buffer.stream;

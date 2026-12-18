@@ -103,12 +103,44 @@ for f in \
 	system/bin/tinyplay \
 	system/bin/tinycap \
 	system_ext/bin/doha_audiotest \
+	vendor/bin/hw/android.hardware.camera.provider-V1-libcamera-service \
+	vendor/etc/vintf/manifest/android.hardware.camera.provider-V1-libcamera-service.xml \
+	vendor/etc/init/android.hardware.camera.provider-V1-libcamera-service.rc \
+	vendor/lib64/hw/camera.libcamera.so \
+	vendor/lib64/libcamera.so \
+	vendor/lib64/libcamera-base.so \
+	vendor/lib64/libcamera/ipa/ipa_softisp.so \
+	vendor/etc/libcamera/configuration.yaml \
+	vendor/etc/libcamera/ipa/softisp/s5k2x5.yaml \
+	vendor/etc/media_profiles_V1_0.xml \
+	vendor/etc/permissions/doha-camera-features.xml \
+	vendor/bin/doha-camera \
+	vendor/etc/init/doha-camera.rc \
+	vendor/lib/modules/doha-camera/kernel-build-id \
+	vendor/lib/modules/doha-camera/qcom-camss.ko \
+	vendor/lib/modules/doha-camera/i2c-qcom-cci.ko \
+	vendor/lib/modules/doha-camera/v4l2-cci.ko \
+	vendor/lib/modules/doha-camera/videobuf2-dma-sg.ko \
+	vendor/lib/modules/doha-camera/motorola-doha-camera.ko \
 	vendor/etc/fstab.doha \
 	system/bin/watchdogd \
 	vendor/bin/doha_rtc.sh \
 	vendor/etc/init/hw/init.doha.rc; do
 	[ -e "$product/$f" ] || { echo "missing from the build: /$f"; missing=1; }
 done
+# The camera (#239) can be turned off, and nothing loads its modules at boot:
+# wrong register accesses hang the phone.
+# Public copy: s5k2x5.ko needs patch 0158, which is not in this repository,
+# so the camera is off (=0) and the module isn't checked for above.
+grep -qx 'persist.vendor.doha.camera=0' "$product/vendor/build.prop" ||
+	{ echo "vendor/build.prop lacks persist.vendor.doha.camera"; missing=1; }
+# What the provider needs to register, or init restarts it forever
+grep -q '^android.hardware.camera.provider.ICameraProvider/libcamera/0[[:space:]]*u:object_r:hal_camera_service:s0' \
+	"$product/vendor/etc/selinux/vendor_service_contexts" ||
+	{ echo "the camera provider has no service label"; missing=1; }
+if grep -rqs 'camss\|s5k2x5\|cci' "$product"/vendor/lib/modules/modules.load "$product"/ramdisk/lib/modules; then
+	echo "a camera module is loaded at boot"; missing=1
+fi
 # adb key: present exactly when the build is keyed (build.sh sets
 # BUILD_NUMBER=adbkey.* then)
 # (and the rc that turns on adb root, M2 #172)
@@ -212,6 +244,10 @@ grep -qx 'debug.stagefright.c2inputsurface=-1' "$product/vendor/build.prop" ||
 # patch c2.v4l2.avc.decoder never starts and no H.264 plays (#238).
 grep -rqa 'no initial output queue' "$product"/vendor/lib64/libv4l2_codec2*.so "$product"/vendor/bin/hw/android.hardware.media.c2-service-v4l2 2>/dev/null ||
 	{ echo "the V4L2 Codec2 HAL lacks patches/external/v4l2_codec2"; missing=1; }
+# Without 0003 every bitstream QBUF of c2.v4l2.avc.encoder fails on Venus
+# (buffer size) and recording stops at the first frame.
+grep -rqa 'output, after DQBUF' "$product"/vendor/lib64/libv4l2_codec2*.so "$product"/vendor/bin/hw/android.hardware.media.c2-service-v4l2 2>/dev/null ||
+	{ echo "the V4L2 Codec2 HAL lacks patches/external/v4l2_codec2/0003 (encoder)"; missing=1; }
 grep -qx 'ro.hardware.audio.tinyalsa.period_size=960' "$product/vendor/build.prop" ||
 	{ echo "vendor/build.prop lacks ro.hardware.audio.tinyalsa.period_size"; missing=1; }
 # libalsautils ships inside the HAL's vendor APEX, whose payload image is

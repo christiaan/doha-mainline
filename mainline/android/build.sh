@@ -191,6 +191,20 @@ do_sync() {
 	DOHA_SELINUX := $SELINUX
 	EOF
 
+	# Camera modules (#239), from the same kernel build: one for another
+	# kernel can hang the phone. doha-camera checks the build ID again.
+	local cm=$KOUT/doha-camera-modules mod
+	local readelf
+	readelf=$(ls "$TREE"/prebuilts/clang/host/linux-x86/clang-r*/bin/llvm-readelf | tail -1) || die "no llvm-readelf in $TREE"
+	[ "$("$readelf" -n "$KOUT/vmlinux" | sed -n 's/.*Build ID: //p')" = "$(cat "$cm/kernel-build-id")" ] ||
+		die "$cm is not from the kernel in $KOUT (run: ANDROID=1 KOUT=$KOUT mainline/build.sh modules)"
+	mkdir "$k/camera-modules"
+	while read -r mod; do
+		case $mod in ''|'#'*) continue ;; esac
+		cp "$cm/${mod##*/}" "$k/camera-modules/"
+	done < "$MAINLINE/camera/modules.txt"
+	cp "$cm/kernel-build-id" "$k/camera-modules/"
+
 	# Mesa freedreno (M5, #180): prebuilts built by mesa/build-mesa.sh
 	local m=$TREE/device/motorola/$DEVICE-mesa
 	rm -rf "$m"; mkdir -p "$m/lib64"
@@ -274,6 +288,26 @@ do_sync() {
 	rm -rf "$od/daemons/netmgrd"
 	echo "qcom-open-daemons $odurl $(git -C "$USERSPACE_SRC/qcom-open-daemons" rev-parse "$odcommit^{commit}")" > "$od/VERSIONS"
 
+	# Camera HAL (#239): raspberry-vanilla's libcamera at its pinned commit
+	# with camera/patches, in device/motorola/$DEVICE-camera.
+	local cd=$TREE/device/motorola/$DEVICE-camera lcurl lccommit p
+	read -r _ lcurl lccommit < <(grep '^libcamera ' "$MAINLINE/userspace/pins.txt") ||
+		die "libcamera missing from userspace/pins.txt"
+	[ -d "$USERSPACE_SRC/libcamera/.git" ] || git clone -q "$lcurl" "$USERSPACE_SRC/libcamera"
+	git -C "$USERSPACE_SRC/libcamera" cat-file -e "$lccommit^{commit}" 2>/dev/null ||
+		git -C "$USERSPACE_SRC/libcamera" fetch -q origin
+	rm -rf "$cd"; mkdir -p "$cd"
+	git -C "$USERSPACE_SRC/libcamera" archive "$lccommit" | tar -x -C "$cd"
+	# Their key for signing IPA modules, which we don't use
+	rm "$cd/meson_generated/src/ipa-priv-key.pem"
+	# git apply, as the patches rename files; a repository of its own around
+	# it would make it skip them.
+	for p in "$HERE"/camera/patches/*.patch; do
+		(cd "$cd" && GIT_CEILING_DIRECTORIES=$TREE/device/motorola GIT_DIR=/nonexistent git apply --whitespace=nowarn "$p") ||
+			die "$p does not apply to the pinned libcamera"
+	done
+	echo "libcamera $lcurl $(git -C "$USERSPACE_SRC/libcamera" rev-parse "$lccommit^{commit}")" > "$cd/VERSIONS"
+
 	# Test builds only: trust an adb key (doha_android#64). The copy in
 	# out/ outlives its rule, so an unkeyed build must delete it.
 	rm -rf "$TREE/vendor/extra"
@@ -302,8 +336,8 @@ do_sync() {
 		# The bring-up helpers (timer, return, adb over Wi-Fi, stay-on, USB
 		# log copy) are test-only (#231): a release image has none.
 		$(call inherit-product, device/motorola/amogus_doha_mainline/device-test.mk)
-		# Test hooks such as doha-audio-init's test_cap_fail (#194): the
-		# build is `user`, so ro.debuggable can't tell a test build.
+		# Test hooks such as doha-audio-init's test_cap_fail (#194): ro.debuggable
+		# is 0 in every build, so it can't tell a test build.
 		PRODUCT_VENDOR_PROPERTIES += ro.vendor.doha.adbkey_build=1
 		EOF
 		# LineageOS's adb_root service only lets `adb root` through when

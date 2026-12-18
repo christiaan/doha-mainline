@@ -462,15 +462,23 @@ PRODUCT_VENDOR_PROPERTIES += \
 # DOHA_HW_VIDEO_DECODE := false leaves c2.v4l2.avc.decoder out, and apps
 # then use the software decoder: a broken hardware decoder takes all H.264
 # playback down, apps don't fall back by themselves. The module has its own
-# Soong namespace. First step: H.264 decode only; add the other
-# ro.vendor.v4l2_codec2.*.supported.* properties (hevc, vp8, vp9,
-# encoder.h264) and their XML entries one at a time after each passes.
+# Soong namespace. H.264 decode and encode; add the other
+# ro.vendor.v4l2_codec2.*.supported.* properties (hevc, vp8, vp9) and
+# their XML entries one at a time after each passes.
 # The software c2.android.* codecs stay registered as the fallback (#203).
+# Hardware H.264 encode (c2.v4l2.avc.encoder, Venus /dev/video0) for camera
+# recording: the software encoder manages only ~26 fps at 1080p (#239).
+# Same service, sepolicy and seccomp file as the decoder; the HAL needs
+# patches/external/v4l2_codec2/0003 (buffer sizes, cache sync).
+# DOHA_HW_VIDEO_ENCODE := false leaves it out, and recording falls back to
+# c2.android.avc.encoder: like decode, a broken hardware encoder isn't
+# skipped by apps (an encoder that fails to configure takes recording down).
 # Components are only offered if the XML lists them AND the property is
 # true (V4L2ComponentStore.cpp:51). libv4l2_codec2_vendor_allocator is
 # optional (dlopen in VendorAllocatorLoader.cpp:17, only logs if absent)
 # and not in the tree, so it isn't added (the README still names it).
 DOHA_HW_VIDEO_DECODE := true
+DOHA_HW_VIDEO_ENCODE := true
 PRODUCT_SOONG_NAMESPACES += external/v4l2_codec2
 PRODUCT_PACKAGES += \
     android.hardware.media.c2-service-v4l2 \
@@ -480,7 +488,9 @@ PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/rootdir/media/android.hardware.media.c2-extended-seccomp_policy:$(TARGET_COPY_OUT_VENDOR)/etc/seccomp_policy/android.hardware.media.c2-extended-seccomp_policy
 PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.v4l2_codec2.decoder.supported.h264=$(DOHA_HW_VIDEO_DECODE) \
-    ro.vendor.v4l2_codec2.decode_concurrent_instances=2
+    ro.vendor.v4l2_codec2.decode_concurrent_instances=2 \
+    ro.vendor.v4l2_codec2.encoder.supported.h264=$(DOHA_HW_VIDEO_ENCODE) \
+    ro.vendor.v4l2_codec2.encode_concurrent_instances=1
 # Call volume (#224): start at the highest of the 5 steps, the level found good
 # in a real call. Android's default, step 3, is 8 dB softer. The HAL maps the
 # steps to the amplifier's gain (patches/hardware/interfaces/0006).
@@ -583,3 +593,32 @@ PRODUCT_COPY_FILES += \
 # device. It brings its init service and VINTF fragment. AOSP's example
 # vibrator service is not in this product, so nothing to remove.
 PRODUCT_PACKAGES += vibrator-hal-open
+
+# Front camera (#239, docs/mainline/CAMERA.md section 6): libcamera with its
+# software ISP on the CPU, behind the AIDL camera provider. build.sh sync puts
+# the pinned source with android/camera/patches into $(LOCAL_PATH)-camera.
+# doha-camera loads the drivers after boot, unless
+# persist.vendor.doha.camera is 0, and then init starts the provider.
+# setprop persist.vendor.doha.camera.gpu_isp 1 (as root, then restart the
+# provider) moves the software ISP to the GPU (#317, docs/mainline/GPU-ISP.md);
+# unset or 0 keeps it on the CPU.
+PRODUCT_PACKAGES += \
+    android.hardware.camera.provider-V1-libcamera-service \
+    camera.libcamera \
+    ipa_softisp \
+    libcamera-s5k2x5.yaml \
+    doha-camera
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.hardware.camera=libcamera \
+    persist.vendor.doha.camera=0
+# Public copy: off, the S5K2X5 driver needs patch 0158, which is not in this
+# repository. Set it to 1 if you add the driver yourself.
+# The drivers of this very kernel build, with its build ID (checked by
+# doha-camera). Not in a modules.load: nothing else may load them.
+DOHA_CAMERA_MODULES := $(notdir $(wildcard $(LOCAL_PATH)-kernel/camera-modules/*))
+PRODUCT_COPY_FILES += \
+    $(foreach f,$(DOHA_CAMERA_MODULES),$(LOCAL_PATH)-kernel/camera-modules/$(f):$(TARGET_COPY_OUT_VENDOR)/lib/modules/doha-camera/$(f)) \
+    $(LOCAL_PATH)/rootdir/camera/doha-camera.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha-camera.rc \
+    $(LOCAL_PATH)/rootdir/camera/configuration.yaml:$(TARGET_COPY_OUT_VENDOR)/etc/libcamera/configuration.yaml \
+    $(LOCAL_PATH)/rootdir/camera/media_profiles_V1_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_profiles_V1_0.xml \
+    $(LOCAL_PATH)/rootdir/camera/doha-camera-features.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/doha-camera-features.xml

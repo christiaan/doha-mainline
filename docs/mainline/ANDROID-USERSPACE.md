@@ -213,7 +213,7 @@ SurfaceFlinger (HWC3 AIDL client)
 
 ### Modem, RIL, IMS
 
-**Status (#222):** the clean-room radio service (qcom-open-daemons `radio-hal-open`, pinned in `mainline/userspace/pins.txt`) runs in the product and the modem goes online (SMEM item 134, kernel patch 0072; `MODEM.md`, "Bringing the modem online (#222)"). Tested without SIM: emergency-only service state. **SIM session 2026-12-16 (image p1216d):** SIM, registration, outgoing and incoming call, SMS send and the hearing side of call audio work; the far side did not hear us (microphone bias missing, fixed since, not retested); answering, rejecting, receiving SMS, data (#229) and SIM re-insert are untested. Details: `MODEM.md`, "SIM session of 2026-12-16".
+**Status (#222):** the clean-room radio service (qcom-open-daemons `radio-hal-open`, pinned in `mainline/userspace/pins.txt`) runs in the product and the modem goes online (SMEM item 134, kernel patch 0072; `MODEM.md`, "Bringing the modem online (#222)"). Tested without SIM: emergency-only service state. **SIM session 2026-12-16 (image p1216d):** SIM, registration, outgoing and incoming call, SMS send and the hearing side of call audio work; the far side did not hear us then (microphone bias missing), but does since image p1219c (`AUDIO.md` section 5); answering, rejecting, receiving SMS, data (#229) and SIM re-insert are untested. Details: `MODEM.md`, "SIM session of 2026-12-16".
 
 **No "Emergency calls only" text while emergency calls are blocked (#295).** The radio service's emergency call guard refuses emergency calls, so Android must not offer them. Overlay `config_dohaNoEmergencyCallsOnlyText=true` (`mainline/android/device/motorola/amogus_doha_mainline/overlay/.../config.xml`) makes the carrier text say "No service" (the `lockscreen_carrier_default` string, so it is translated) instead of `emergency_calls_only`, in the status bar, lock screen and quick settings. Patches: `patches/frameworks/opt/telephony/0001` (ServiceStateTracker and CarrierDisplayNameResolver, which build the carrier name) and `patches/frameworks/base/0002` (the config bool, and SystemUI's `CarrierTextManager`, which also appends the string itself). Only the text changes: service state (`STATE_EMERGENCY_ONLY`), the emergency dialer button, number lists and call logic are untouched. Settings' "Service state" already says "Out of service". Not covered: the Phone app's hidden RadioInfo screens (`radioInfo_service_emergency`). **Switch off** when emergency calls work: remove the bool from the overlay (the patches then change nothing). Needs a build (patches are applied by `build.sh sync`); untested on the phone.
 
@@ -2008,14 +2008,20 @@ name ends in `-adbkey`) contain:
   the kernel command line it wipes userdata and reboots after that long.
 - `doha_return` (`debug.doha.return=1`, or `/vendor/bin/doha_return.sh`): the
   wipe and reboot back to LineageOS on slot A.
+  Since p1221w it stops zygote, tries `umount /data`, wipes, then re-reads
+  blocks 0-1 with O_DIRECT and logs/reboots `-nowipe` if they are not zero.
 - `doha_adbwifi`: adb over Wi-Fi that wakes the phone.
 - `doha_stayon`: keeps the phone awake while a cable is plugged in.
 - `doha_usb_dmesg`: copies the early USB log lines to the kernel log.
 
 Why they are not in every image: `debug.doha.return` lets any shell user
 wipe the phone, and all of them run as `u:r:su:s0`, a domain that only
-userdebug policy has (and permissive). A `user` build has no `su`, so these
-could not start there at all. They have no domain of their own on purpose:
+userdebug policy has (and permissive). A `user` variant build has no `su`,
+so these could not start there at all. Our builds are the `userdebug`
+variant (`breakfast ... userdebug`), keyed or not. `getprop ro.build.type`
+still says `user` and `ro.debuggable` is 0, because LineageOS's init
+overrides those properties at boot: don't judge the variant by them, use
+`ro.build.flavor`. They have no domain of their own on purpose:
 they are test aids, not part of the product.
 
 The files are `rootdir/test/*` and `rootdir/test/doha-test.rc` (installed as
@@ -2204,6 +2210,92 @@ with data on: data comes back. Another SIM can be simulated with this one:
 switch on, `setprop persist.vendor.radio.open.data_sim 00000000`, restart the
 radio service: no data, the log asks to turn the switch off and on, and doing
 that (twice, if Android hasn't reported it on since) brings data back.
+
+### Friendlier approval of a new SIM (#306, desk only)
+
+Owner, 2026-12-17: off, on, off, on for a new SIM is not wanted in the long
+run (low priority), but a SIM that costs money must not get data without a
+person's action. Design:
+
+- Android has no signal "a person approved this SIM"; `setUserDataEnabled`
+  can't say who changed the switch (table above). So the approval is a
+  separate, explicit channel to the radio service, which stays the only
+  gate. qcom-open-daemons branch `sim-approve-306b` (pinned in
+  `mainline/userspace/pins.txt`): the service publishes
+  `vendor.radio.open.approval_needed` = id of the SIM that waits (set when a
+  setup is refused as "other SIM", empty otherwise), and takes
+  `vendor.radio.open.approve_sim` = that id.
+- Safety kept: the approval counts only if setup is finished, the value is
+  the id of the SIM that is in, and Android's switch is on (it never turns
+  data on, default off stays). It is cleared when it counts and at every SIM
+  change or removal, so no old approval allows a SIM later (A, B, A needs a
+  new approval). Nothing approves by itself; the service has no rule to
+  write it, and the property type has no writer but the service's clear and
+  root over adb. The toggle route still works.
+- Review fixes (306b): (a) the result of clearing `approve_sim` is checked:
+  if the clear fails the approval is refused, and no approval counts until a
+  clear works. (b) An approval written while the switch is off or setup
+  unfinished is void: the service clears `approve_sim` whenever Android
+  reports the switch off or turning on (and when setup is unfinished at the
+  time it looks), so only a write made while the switch is already on
+  counts. This is why the writer procedure changed (below).
+- `sim_id` is a 32-bit hash of the ICCID: an approval proves the same hash;
+  a collision between two SIMs is negligible.
+- It is looked at at `setUserDataEnabled` and `setupDataCall`. Android gets
+  no retry time for "other SIM", so the writer procedure is: (1) switch
+  on (`svc data enable`): data stays refused and `approval_needed` is
+  published; (2) re-read `approval_needed` (the first ICCID read after a SIM
+  change clears an approval written earlier, so don't reuse an old value)
+  and write it to `approve_sim`; (3) make Android try again WITHOUT turning
+  the switch off: a second `svc data enable` (a dialog:
+  `TelephonyManager.setDataEnabled(true)`), which should make Android repeat
+  its report and retry. Switching off after the write voids the approval.
+  Whether Android repeats the report for an enable while already on is to
+  be checked on the phone (check 4); if not, a person's off, on, off, on
+  still works.
+- Not done: the dialog itself. Plan: a small platform-signed system app
+  that on SIM_STATE_CHANGED/LOADED reads `approval_needed`, shows a
+  notification "Allow mobile data for <carrier>? This may cost money",
+  and on "Allow" turns the switch on, writes `approve_sim` and re-requests. It
+  needs sepolicy (read `approval_needed`, set `approve_sim`; check the
+  neverallows for platform domains on vendor-internal properties, a
+  `vendor_public_prop` type may be needed) and an image build, so it's a
+  separate step. Until then the approver is root over adb.
+- Host tests (`cargo test` in `daemons/radio-hal`, 6 new): approval allows
+  the new SIM without off/on; does not count for another SIM, garbage, empty,
+  switch off (and is void then), setup not finished, data property 0,
+  no SIM; doesn't survive a SIM change; written while the switch is off (or
+  setup unfinished) it is void when switched on later; the writer procedure
+  works; a failed clear refuses the approval and none survives a SIM swap.
+
+Phone checks for the next image (no SIM, or a SIM with a data plan only; never
+a SIM where data costs money; `adb root`; turn data off after each check):
+
+1. `ls -Z`/`getprop -Z vendor.radio.open.approve_sim` and
+   `approval_needed` are `vendor_radio_open_approval_prop`; no denial for
+   `hal_radio_open` in the log; setting both props as root works.
+2. SIM with a data plan, wiped image, setup finished, switch off: both props empty.
+   Switch on (`svc data enable`): `approval_needed` becomes the SIM id after
+   the first refused setup, `data_sim` stays empty, no `rmnet_data*`.
+3. A wrong id in `approve_sim` (`00000000`), then `svc data disable; enable`:
+   still no data, the log has no `approved`.
+4. With the switch on and `approval_needed` set: `setprop
+   vendor.radio.open.approve_sim <approval_needed value>`, then a second
+   `svc data enable` (no off): log `mobile data approved for this SIM`, data
+   within seconds, `data_sim` set, `approval_needed` and `approve_sim` empty.
+   If Android doesn't retry, note it. `svc data disable` afterwards.
+5. Switch off, write the approval, check data stays off and `approve_sim`
+   is empty (void); switch on: still no data, the value stays empty. Also:
+   write with the switch on, then `svc data disable`: `approve_sim` empty.
+   Reboot after a good approval: data comes back (same as before).
+6. SIM removed (if a tray swap is possible) with a pending approval written:
+   `approve_sim` is empty after the card event.
+Result of image p1221w (2026-12-18, tested the earlier version, before
+the 306b fixes; test unit, no SIM; logs
+`~/doha/mainline/logs/p1221w/phone/C-props*.txt`): check 1 passes. Both props
+carry `vendor_radio_open_approval_prop`, they stay empty without a SIM, and
+there are no `hal_radio_open` denials. Checks 2 to 6 need a SIM with a data plan and
+are still to do.
 
 ## Sources
 

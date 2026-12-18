@@ -12,13 +12,14 @@ are replaced by `<test-unit>` (XT2019-1, Tianma FT8719 panel with FocalTech
 touch, FPC fingerprint) and `<himax-unit>` (Dongshan HX83112A panel with Himax
 touch).
 
-## Where things stand (2026-12-17)
+## Where things stand (2026-12-18)
 
-This snapshot goes with our image p1221k, plus the camera work that came
-after it. Reached, on the Tianma/FocalTech unit:
+This snapshot goes with our image p1221z. The pinned radio service is newer
+than any image (it was tested on the PC only, see below). Reached, on the
+Tianma/FocalTech unit:
 
-- Kernel: mainline with 166 patches (`mainline/patches/`): SM6125
-  interconnect, DSI panels, SPI touch (FocalTech and Himax), PMI632 charger,
+- Kernel: mainline with 174 patches (`mainline/patches/`; 173 in this copy,
+  0158 is private, see the camera below): SM6125 interconnect, DSI panels, SPI touch (FocalTech and Himax), PMI632 charger,
   remoteprocs (ADSP, CDSP, modem), Wi-Fi fixes, CPU idle states, microphones,
   call audio (the q6voice series by its upstream authors), and more.
 - Android boots to the home screen: SurfaceFlinger on drm_hwcomposer, Mesa
@@ -38,15 +39,28 @@ after it. Reached, on the Tianma/FocalTech unit:
   after it, nor was a crash during a call.
 - Android shows a battery level, estimated from the voltage (first seen on
   p1221f).
-- The front camera gives raw pictures at 30 fps from test scripts, not in
-  Android (`CAMERA.md`). **This copy can't build its driver**: the sensor's
-  register settings (patch 0158) are the vendor's tuning and aren't published. The
-  scripts in `mainline/camera/` need that driver.
+- Memory runs at full speed (p1221o): the CPUs vote DDR bandwidth (patches
+  0170-0172), and `ssbd=force-off` in `cmdline-doha.txt` removes a firmware
+  call on every big-core kernel entry. Big-core copy went from 581 to 5206
+  MB/s (`INTERCONNECT.md`).
+- The front camera works in Android (Aperture, images p1221o to p1221z):
+  preview at 30 fps, photos at 2872x2160, 720p and 1080p video, photo/video
+  switches, upright and not mirrored. 3-minute 1080p recordings no longer have
+  1 s gaps (patch 0174, p1221x). A GPU software ISP is opt-in
+  (`persist.vendor.doha.camera.gpu_isp=1`, p1221y); the CPU path stays the
+  default. Colours and lens shading aren't calibrated (`CAMERA.md`).
+  **This copy can't build its driver**: the sensor's register settings
+  (patch 0158) are the vendor's tuning and aren't published, so this copy
+  sets `persist.vendor.doha.camera=0` and leaves `s5k2x5.ko` out. The
+  scripts in `mainline/camera/` need that driver too.
+- Hardware H.264 encoding through Venus (p1221u): 1080p recordings at
+  29.9 fps with the codec service at 18 % CPU instead of 272 % (`VIDEO.md`).
 
 In the tree, but not or only partly tested on the phone (the docs say which):
 answering and rejecting calls, the earpiece as the default and the volume
 keys in a call, the screen going off at the ear, receiving SMS (fixed after
-a first test failed), the mobile data switch in Settings with a SIM in, the
+a first test failed), the mobile data switch in Settings with a SIM in, approving
+mobile data for a new SIM through a property (PC only), the
 fix for recordings that went silent (patch 0126), hotspot, hardware H.264
 decode. Images boot with SELinux permissive by default; `SELINUX=enforcing` builds one that enforces, which
 ran on the phone (`ANDROID-USERSPACE.md` section 24).
@@ -54,8 +68,11 @@ ran on the phone (`ANDROID-USERSPACE.md` section 24).
 **Know before you use it:**
 
 - **You can't call emergency services with this. Never rely on it as a
-  phone.** Emergency calls aren't implemented, and since image
-  p1220c the radio service refuses emergency numbers and every number of up to 6 digits.
+  phone.** Since image p1220c the radio service refuses emergency numbers
+  and every number of up to 6 digits. The pinned radio service now has code
+  that dials an emergency call (`MODEM.md`, "Emergency calls"), but the
+  guard still refuses it, and it never ran on a phone. With the guard off it
+  would really call the emergency services: never test that.
 - **Don't test calls with an older snapshot** (p1219c,
   `qcom-open-daemons` `78eb00b` or older): it has no such guard, so dialling
   112 or 911 there can really reach the emergency services. Leave the guard
@@ -67,7 +84,9 @@ ran on the phone (`ANDROID-USERSPACE.md` section 24).
   down at 0 %. Reboot to your normal ROM to charge (`PMI632-CHARGER.md`).
 - **Mobile data can cost money.** It was off on a freshly wiped phone
   (p1221h, no SIM in) and is meant to follow the switch in Settings. A new SIM
-  needs the switch on, off and on again with that SIM in. None of this was
+  needs the switch on, off and on again with that SIM in; the pinned radio
+  service also takes an approval through `vendor.radio.open.approve_sim`
+  (as root, with the switch on; `ANDROID-USERSPACE.md`). None of this was
   tried on a phone with a SIM in yet, only on the PC, so don't count on it to
   protect you from costs. Roaming is on once the switch is on. Remove the value of
   `persist.vendor.radio.open.data_sim` from logs you share: it can identify
@@ -77,6 +96,8 @@ ran on the phone (`ANDROID-USERSPACE.md` section 24).
   the other slot. Their bring-up timer does the same by itself when the kernel
   command line has `androidboot.doha.timeout=<seconds>` and that time is up.
   Builds without `ADB_KEY` have neither.
+- The kernel command line has `ssbd=force-off`: the big cores run without
+  Spectre v4 protection (the 4.14 kernel had none either).
 - Most hum measurements in `AUDIO.md` (runs 8-25) were made while the
   microphones had no bias voltage; read the correction at the top of that
   doc first.
@@ -90,10 +111,11 @@ Open (rough order of the work):
   working result on the phone yet)
 - NFC, notification LED, camera flash
 - Fingerprint and hardware KeyMint (needs the TrustZone path)
-- Camera in Android, the other three cameras
+- The three rear cameras (desk study in `REAR-CAMERAS.md`), colour
+  calibration of the front camera
 - **HX83112A (Himax) panel and touch: written, but never tested on Android**,
   because our only Himax phone is a borrowed daily-use phone
-- SELinux enforcing by default, packaging/OTA
+- SELinux enforcing by default, packaging/OTA (plan in `PACKAGING.md`)
 
 The newest phone results are in the list above; some docs still say "not run
 yet" about the same work.

@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 18 Dec 2026 08:00:00 +0000
+Subject: [PATCH 26/26] android: AIDL session: a kept stream may come back with
+ the data space the HAL chose
+
+Phone test p1221q (doha_android#239): switching between photo and
+video in Aperture failed with
+
+  LibcameraDeviceSession: preProcessConfigurationLocked: stream 6
+  configuration changed!
+
+and the camera service then refused the camera (-38) until the app
+was force-stopped. Stream 6 was the preview, kept by the camera
+service across the session change (it keeps a stream id only for an
+unchanged output). The session compared the new request with the
+entry in mStreamMap, but that entry is the camera3_stream_t the HAL
+was given, and 0012 sets data_space of every IMPLEMENTATION_DEFINED
+stream to JFIF in configure_streams. So the stored data space was
+JFIF, the request still said what the app asked (usually 0), and
+every kept IMPLEMENTATION_DEFINED stream looked changed.
+
+Compare only type and size, as LineageOS's common AIDL wrapper does,
+and reset format and data space from the request at each configure
+like usage and rotation, so the HAL decides on them again.
+
+Also report the requested data space back when the HAL kept it: with
+device version 3.3 the session hands the HAL the legacy form
+(mapToLegacyDataspace), and returned it as an override, which the
+camera service logs as "DataSpace override not allowed for format
+0x21" for each JPEG stream.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+  src/android/hal/device/LibcameraDeviceSession.cpp | 27 +++++++++++++++++-----
+ 1 file changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/src/android/hal/device/LibcameraDeviceSession.cpp b/src/android/hal/device/LibcameraDeviceSession.cpp
+index 5aa4929..c378a9a 100644
+--- a/src/android/hal/device/LibcameraDeviceSession.cpp
++++ b/src/android/hal/device/LibcameraDeviceSession.cpp
+@@ -909,18 +909,23 @@ bool LibcameraDeviceSession::preProcessConfigurationLocked(
+                     mStreamMap[id].data_space);
+             mCirculatingBuffers.emplace(stream.mId, CirculatingBuffers{});
+         } else {
+-            // width/height/format must not change, but usage/rotation might need to change
++            // type and size must not change. format and data_space are not
++            // compared: mStreamMap holds what the HAL made of them in the
++            // last configure_streams (it may override both for an
++            // IMPLEMENTATION_DEFINED stream, and ours sets data_space to
++            // JFIF), not what was asked. The camera service keeps an id only
++            // for an unchanged output, so start again from the request and
++            // let the HAL decide anew, as LineageOS's wrapper does.
+             if (mStreamMap[id].stream_type !=
+                     (int) in_requestedConfiguration.streams[i].streamType ||
+                     mStreamMap[id].width != in_requestedConfiguration.streams[i].width ||
+-                    mStreamMap[id].height != in_requestedConfiguration.streams[i].height ||
+-                    mStreamMap[id].format != (int) in_requestedConfiguration.streams[i].format ||
+-                    mStreamMap[id].data_space !=
+-                            mapToLegacyDataspace( static_cast<android_dataspace_t> (
+-                                    in_requestedConfiguration.streams[i].dataSpace))) {
++                    mStreamMap[id].height != in_requestedConfiguration.streams[i].height) {
+                 ALOGE("%s: stream %d configuration changed!", __FUNCTION__, id);
+                 return false;
+             }
++            mStreamMap[id].format = (int) in_requestedConfiguration.streams[i].format;
++            mStreamMap[id].data_space = mapToLegacyDataspace(static_cast<android_dataspace_t>(
++                    in_requestedConfiguration.streams[i].dataSpace));
+             mStreamMap[id].rotation = (int) in_requestedConfiguration.streams[i].rotation;
+             mStreamMap[id].usage = (uint32_t) in_requestedConfiguration.streams[i].usage;
+         }
+@@ -1071,6 +1076,16 @@ ScopedAStatus LibcameraDeviceSession::configureStreams(
+         out.resize(stream_list.num_streams);
+         for (size_t i = 0; i < stream_list.num_streams; i++) {
+             convertToAidl(static_cast<Camera3Stream*>(streams[i]), &out[i]);
++            // data_space went to the HAL in its legacy form (device version
++            // 3.3, mapToLegacyDataspace); if the HAL kept it, report the
++            // value that was asked, else the camera service sees an
++            // override, which it refuses for any format but
++            // IMPLEMENTATION_DEFINED ("DataSpace override not allowed").
++            const auto& req = in_requestedConfiguration.streams[i];
++            if (streams[i]->data_space ==
++                    mapToLegacyDataspace(static_cast<android_dataspace_t>(req.dataSpace))) {
++                out[i].overrideDataSpace = req.dataSpace;
++            }
+         }
+         mFirstRequest = true;
+         // Increment stream configuration counter for signalStreamFlush race condition handling
+-- 
+2.53.0
+

@@ -1,0 +1,364 @@
+From 0a84d66250de6a8a880538ec9ea6da7b6e3f005a Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 21:32:23 +0000
+Subject: [PATCH] android: check the values an app puts in a request
+
+The camera service checks the types of a request's entries, not their
+values. An app could write past the end of the thumbnail with
+android.jpeg.thumbnailSize: the buffer was rounded down for odd sizes, and
+its size was calculated in 32 bits. Only make the thumbnails that the camera
+offers, which are now always even, calculate in size_t, and report that no
+thumbnail was made otherwise.
+
+The others, found by going through every entry the HAL reads:
+- streams must have a size that is offered for their format, which also
+  bounds the JPEG's scaling buffer;
+- an entry without values counts as absent, and pairs and triples must have
+  as many values as they need;
+- a GPS time whose year has no four digits left the date string
+  uninitialised, and a position must be one (no NaN);
+- the GPS method is cut off at the 32 characters Android documents, and EXIF
+  data that doesn't fit in a JPEG segment is left out: libjpeg ends the
+  process on it.
+
+The JPEG qualities need nothing: libjpeg keeps them between 1 and 100. Nor
+does the frame rate range: the AGC clamps it. A crop region isn't used.
+---
+ src/android/camera_capabilities.cpp      | 24 +++++++++++-
+ src/android/camera_capabilities.h        |  3 ++
+ src/android/camera_device.cpp            | 12 ++++--
+ src/android/camera_metadata.cpp          |  3 +-
+ src/android/jpeg/encoder_libjpeg.cpp     |  6 ++-
+ src/android/jpeg/exif.cpp                |  8 ++--
+ src/android/jpeg/post_processor_jpeg.cpp | 31 +++++++++++-----
+ src/android/request_checks.h             | 47 ++++++++++++++++++++++++
+ 8 files changed, 116 insertions(+), 18 deletions(-)
+ create mode 100644 src/android/request_checks.h
+
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index 59eb2626..4f37522b 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -26,6 +26,8 @@
+ 
+ #include "libcamera/internal/formats.h"
+ 
++#include "request_checks.h"
++
+ using namespace libcamera;
+ 
+ LOG_DECLARE_CATEGORY(HAL)
+@@ -441,6 +443,24 @@ int CameraCapabilities::initialize(std::shared_ptr<Camera> camera,
+ 	return ret;
+ }
+ 
++bool CameraCapabilities::isSupportedStream(int androidFormat, const Size &size) const
++{
++	return std::any_of(streamConfigurations_.begin(), streamConfigurations_.end(),
++			   [&](const Camera3StreamConfiguration &entry) {
++				   return entry.androidFormat == androidFormat &&
++					  entry.resolution == size;
++			   });
++}
++
++bool CameraCapabilities::isSupportedThumbnail(int32_t width, int32_t height) const
++{
++	camera_metadata_ro_entry_t entry;
++	if (!staticMetadata_->getEntry(ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES, &entry))
++		return false;
++
++	return isListedSize({ entry.data.i32, entry.count }, width, height);
++}
++
+ std::vector<Size>
+ CameraCapabilities::initializeYUVResolutions(const PixelFormat &pixelFormat,
+ 					     const std::vector<Size> &resolutions)
+@@ -1065,7 +1085,9 @@ int CameraCapabilities::initializeStaticMetadata()
+ 
+ 		Size thumbnailSize = maxJpegThumbnail
+ 				     .boundedToAspectRatio({ entry.resolution.width,
+-							     entry.resolution.height });
++							     entry.resolution.height })
++				     /* The encoder takes pairs of pixels */
++				     .alignedDownTo(2, 2);
+ 		thumbnailSizes.push_back(thumbnailSize);
+ 	}
+ 
+diff --git a/src/android/camera_capabilities.h b/src/android/camera_capabilities.h
+index 45c36fc9..c7c8fd39 100644
+--- a/src/android/camera_capabilities.h
++++ b/src/android/camera_capabilities.h
+@@ -43,6 +43,9 @@ public:
+ 	const libcamera::Size &maxSize() const { return maxSize_; }
+ 	const libcamera::Size &halfSize() const { return halfSize_; }
+ 	unsigned int maxJpegBufferSize() const { return maxJpegBufferSize_; }
++	/* Is it one of the sizes the static metadata advertises? */
++	bool isSupportedStream(int androidFormat, const libcamera::Size &size) const;
++	bool isSupportedThumbnail(int32_t width, int32_t height) const;
+ 
+ 	std::unique_ptr<CameraMetadata> requestTemplateManual() const;
+ 	std::unique_ptr<CameraMetadata> requestTemplatePreview() const;
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index e52515fa..21687945 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -636,6 +636,11 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 		if (!format.isValid())
+ 			return -EINVAL;
+ 
++		if (!capabilities_.isSupportedStream(stream->format, size)) {
++			LOG(HAL, Error) << "Stream of a size that is not offered";
++			return -EINVAL;
++		}
++
+ 		/* \todo Support rotation. */
+ 		if (stream->rotation != CAMERA3_STREAM_ROTATION_0) {
+ 			LOG(HAL, Error) << "Rotation is not supported";
+@@ -965,7 +970,7 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 	/* Translate the Android request settings to libcamera controls. */
+ 	ControlList &controls = descriptor->request_->controls();
+ 	camera_metadata_ro_entry_t entry;
+-	if (settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
++	if (settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry) && entry.count == 4) {
+ 		/* Only set the control if the camera supports it */
+ 		auto iter = camera_->controls().find(controls::ScalerCrop.id());
+ 		if (iter != camera_->controls().end()) {
+@@ -978,7 +983,7 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 	}
+ 
+ 	if (settings.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) &&
+-	    entry.data.i32[0] > 0 && entry.data.i32[1] > 0 &&
++	    entry.count == 2 && entry.data.i32[0] > 0 && entry.data.i32[1] > 0 &&
+ 	    camera_->controls().find(controls::FrameDurationLimits.id()) !=
+ 		    camera_->controls().end()) {
+ 		const std::array<int64_t, 2> limits{
+@@ -1743,7 +1748,8 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
+ 	value = ANDROID_CONTROL_AE_MODE_ON;
+ 	resultMetadata->addEntry(ANDROID_CONTROL_AE_MODE, value);
+ 
+-	if (settings.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry))
++	if (settings.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) &&
++	    entry.count == 2)
+ 		/*
+ 		 * \todo Retrieve the AE FPS range from the libcamera metadata.
+ 		 * As libcamera does not support that control, as a temporary
+diff --git a/src/android/camera_metadata.cpp b/src/android/camera_metadata.cpp
+index 99f033f9..15b05357 100644
+--- a/src/android/camera_metadata.cpp
++++ b/src/android/camera_metadata.cpp
+@@ -70,7 +70,8 @@ bool CameraMetadata::getEntry(uint32_t tag, camera_metadata_ro_entry_t *entry) c
+ 	if (find_camera_metadata_ro_entry(metadata_, tag, entry))
+ 		return false;
+ 
+-	return true;
++	/* Callers read the first value. An app can send an entry without any. */
++	return entry->count > 0;
+ }
+ 
+ /*
+diff --git a/src/android/jpeg/encoder_libjpeg.cpp b/src/android/jpeg/encoder_libjpeg.cpp
+index ea59fdfe..c1eee89d 100644
+--- a/src/android/jpeg/encoder_libjpeg.cpp
++++ b/src/android/jpeg/encoder_libjpeg.cpp
+@@ -26,6 +26,7 @@
+ #include "libcamera/internal/mapped_framebuffer.h"
+ 
+ #include "../camera_buffer.h"
++#include "../request_checks.h"
+ 
+ using namespace libcamera;
+ 
+@@ -221,7 +222,10 @@ int EncoderLibJpeg::encode(const std::vector<std::span<uint8_t>> &src,
+ 
+ 	jpeg_start_compress(&compress_, TRUE);
+ 
+-	if (exifData.size())
++	if (exifData.size() > kMaxExifSize)
++		LOG(JPEG, Error) << "Leaving out " << exifData.size()
++				 << " bytes of EXIF data, too much for a JPEG";
++	else if (exifData.size())
+ 		/* Store Exif data in the JPEG_APP1 data block. */
+ 		jpeg_write_marker(&compress_, JPEG_APP0 + 1,
+ 				  static_cast<const JOCTET *>(exifData.data()),
+diff --git a/src/android/jpeg/exif.cpp b/src/android/jpeg/exif.cpp
+index c0452039..a0fcef9d 100644
+--- a/src/android/jpeg/exif.cpp
++++ b/src/android/jpeg/exif.cpp
+@@ -335,10 +335,12 @@ void Exif::setTimestamp(time_t timestamp, std::chrono::milliseconds msec)
+ void Exif::setGPSDateTimestamp(time_t timestamp)
+ {
+ 	struct tm tm;
+-	gmtime_r(&timestamp, &tm);
+-
+ 	char str[11];
+-	strftime(str, sizeof(str), "%Y:%m:%d", &tm);
++	/* The time is the app's. Beyond the year 9999 there is no room for it. */
++	if (timestamp < 0 || !gmtime_r(&timestamp, &tm) ||
++	    !strftime(str, sizeof(str), "%Y:%m:%d", &tm))
++		return;
++
+ 	std::string tsStr(str);
+ 
+ 	setString(EXIF_IFD_GPS, static_cast<ExifTag>(EXIF_TAG_GPS_DATE_STAMP),
+diff --git a/src/android/jpeg/post_processor_jpeg.cpp b/src/android/jpeg/post_processor_jpeg.cpp
+index 35ee663a..3796a372 100644
+--- a/src/android/jpeg/post_processor_jpeg.cpp
++++ b/src/android/jpeg/post_processor_jpeg.cpp
+@@ -7,12 +7,14 @@
+ 
+ #include "post_processor_jpeg.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <string.h>
+ 
+ #include "../camera_device.h"
+ #include "../camera_metadata.h"
+ #include "../camera_request.h"
++#include "../request_checks.h"
+ #if defined(OS_CHROMEOS)
+ #include "encoder_jea.h"
+ #else /* !defined(OS_CHROMEOS) */
+@@ -54,7 +56,7 @@ int PostProcessorJpeg::configure(const StreamConfiguration &inCfg,
+ 
+ 	StreamConfiguration cfg = inCfg;
+ 	if (inCfg.size != outCfg.size) {
+-		scaled_.resize(streamSize_.width * streamSize_.height * 3 / 2);
++		scaled_.resize(nv12Size(streamSize_.width, streamSize_.height));
+ 		cfg.size = streamSize_;
+ 		cfg.stride = streamSize_.width;
+ 	}
+@@ -68,8 +70,8 @@ void PostProcessorJpeg::generateThumbnail(const Nv12View &source,
+ 					  std::vector<unsigned char> *thumbnail)
+ {
+ 	/* Stores the raw scaled-down thumbnail bytes. */
+-	const unsigned int luma = targetSize.width * targetSize.height;
+-	std::vector<unsigned char> rawThumbnail(luma * 3 / 2);
++	const size_t luma = static_cast<size_t>(targetSize.width) * targetSize.height;
++	std::vector<unsigned char> rawThumbnail(nv12Size(targetSize.width, targetSize.height));
+ 
+ 	if (source.scaleTo(rawThumbnail.data(), targetSize.width,
+ 			   rawThumbnail.data() + luma, targetSize.width, targetSize))
+@@ -78,6 +80,7 @@ void PostProcessorJpeg::generateThumbnail(const Nv12View &source,
+ 	StreamConfiguration thCfg;
+ 	thCfg.size = targetSize;
+ 	thCfg.pixelFormat = formats::NV12;
++	thCfg.stride = targetSize.width;
+ 	int ret = thumbnailEncoder_.configure(thCfg);
+ 
+ 	if (!rawThumbnail.empty() && !ret) {
+@@ -104,6 +107,10 @@ void PostProcessorJpeg::generateThumbnail(const Nv12View &source,
+ 
+ 		int jpeg_size = thumbnailEncoder_.encode(thumbnailPlanes,
+ 							 *thumbnail, {}, quality);
++		if (jpeg_size < 0) {
++			thumbnail->clear();
++			return;
++		}
+ 		thumbnail->resize(jpeg_size);
+ 
+ 		LOG(JPEG, Debug)
+@@ -139,7 +146,7 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 		return;
+ 	}
+ 
+-	const size_t luma = streamSize_.width * streamSize_.height;
++	const size_t luma = static_cast<size_t>(streamSize_.width) * streamSize_.height;
+ 	Nv12View view = Nv12View::fromSource(source, sourceMap, sourceSize_, sourceStride_);
+ 	if (!scaled_.empty()) {
+ 		if (view.scaleTo(scaled_.data(), streamSize_.width, scaled_.data() + luma,
+@@ -197,8 +204,13 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 	}
+ 
+ 	ret = requestMetadata.getEntry(ANDROID_JPEG_THUMBNAIL_SIZE, &entry);
+-	if (ret) {
+-		const int32_t *data = entry.data.i32;
++	if (ret && entry.count == 2) {
++		int32_t data[2] = { entry.data.i32[0], entry.data.i32[1] };
++		if (!cameraDevice_->capabilities()->isSupportedThumbnail(data[0], data[1])) {
++			LOG(JPEG, Warning) << "No thumbnail of " << data[0] << "x"
++					   << data[1] << ", a size that is not offered";
++			data[0] = data[1] = 0;
++		}
+ 		Size thumbnailSize = { static_cast<uint32_t>(data[0]),
+ 				       static_cast<uint32_t>(data[1]) };
+ 
+@@ -217,7 +229,7 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 	}
+ 
+ 	ret = requestMetadata.getEntry(ANDROID_JPEG_GPS_COORDINATES, &entry);
+-	if (ret) {
++	if (ret && isGpsLocation({ entry.data.d, entry.count })) {
+ 		exif.setGPSLocation(entry.data.d);
+ 		resultMetadata->addEntry(ANDROID_JPEG_GPS_COORDINATES,
+ 					 entry.data.d, 3);
+@@ -225,10 +237,11 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 
+ 	ret = requestMetadata.getEntry(ANDROID_JPEG_GPS_PROCESSING_METHOD, &entry);
+ 	if (ret) {
+-		std::string method(entry.data.u8, entry.data.u8 + entry.count);
++		const size_t length = std::min(entry.count, kMaxGpsMethod);
++		std::string method(entry.data.u8, entry.data.u8 + length);
+ 		exif.setGPSMethod(method);
+ 		resultMetadata->addEntry(ANDROID_JPEG_GPS_PROCESSING_METHOD,
+-					 entry.data.u8, entry.count);
++					 entry.data.u8, length);
+ 	}
+ 
+ 	if (exif.generate() != 0)
+diff --git a/src/android/request_checks.h b/src/android/request_checks.h
+new file mode 100644
+index 00000000..cd514589
+--- /dev/null
++++ b/src/android/request_checks.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Checks of what an app can put in a capture request (doha_android#239)
++ *
++ * The camera service checks the type of an entry, but not its value, nor how
++ * many values it has.
++ */
++
++#pragma once
++
++#include <cmath>
++#include <span>
++#include <stddef.h>
++#include <stdint.h>
++
++/* \a sizes is a list of width, height, width, height... */
++inline bool isListedSize(std::span<const int32_t> sizes, int32_t width, int32_t height)
++{
++	for (size_t i = 0; i + 1 < sizes.size(); i += 2) {
++		if (sizes[i] == width && sizes[i + 1] == height)
++			return true;
++	}
++
++	return false;
++}
++
++/* Bytes of an NV12 picture, for sizes that are positive */
++inline size_t nv12Size(int32_t width, int32_t height)
++{
++	return static_cast<size_t>(width) * static_cast<size_t>(height) * 3 / 2;
++}
++
++/* Latitude, longitude and altitude that fit in EXIF's integers */
++inline bool isGpsLocation(std::span<const double> coordinates)
++{
++	/* Written so that a NaN fails */
++	return coordinates.size() == 3 &&
++	       std::abs(coordinates[0]) <= 90.0 &&
++	       std::abs(coordinates[1]) <= 180.0 &&
++	       std::abs(coordinates[2]) <= 1e6;
++}
++
++/* EXIF data has to fit in one APP1 segment; libjpeg exits if it doesn't */
++constexpr size_t kMaxExifSize = 65533;
++
++/* The length Android documents for the GPS processing method */
++constexpr size_t kMaxGpsMethod = 32;
+-- 
+2.53.0
+

@@ -1,0 +1,79 @@
+From c98a683355bde90494ce9c928f31625a8cfd72fc Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 19:17:23 +0000
+Subject: [PATCH] media: i2c: s5k2x5: report the pixel array and crop
+ rectangles
+
+libcamera asks for them. Without them it warns that the driver needs to be
+fixed and takes the output size, 2880x2160, for the size of the pixel array.
+The sensor's physical size, which Android derives the field of view from, is
+then half of what it is.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/s5k2x5.c | 38 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/drivers/media/i2c/s5k2x5.c b/drivers/media/i2c/s5k2x5.c
+index be848b6ef..8e7f2b323 100644
+--- a/drivers/media/i2c/s5k2x5.c
++++ b/drivers/media/i2c/s5k2x5.c
+@@ -66,6 +66,17 @@
+ #define S5K2X5_WIDTH			2880
+ #define S5K2X5_HEIGHT			2160
+ 
++/*
++ * The mode reads 5760x4320 pixels from (8, 8) and bins them 2x2. How far the
++ * array goes on the other sides isn't known; the same margin is assumed.
++ */
++#define S5K2X5_NATIVE_WIDTH		5776
++#define S5K2X5_NATIVE_HEIGHT		4336
++#define S5K2X5_CROP_LEFT		8
++#define S5K2X5_CROP_TOP			8
++#define S5K2X5_CROP_WIDTH		5760
++#define S5K2X5_CROP_HEIGHT		4320
++
+ #define to_s5k2x5(_sd)			container_of(_sd, struct s5k2x5, sd)
+ 
+ static const s64 s5k2x5_link_freq_menu[] = {
+@@ -342,6 +353,32 @@ static int s5k2x5_enum_frame_size(struct v4l2_subdev *sd,
+ 	return 0;
+ }
+ 
++/* Fixed, as there is only one mode */
++static int s5k2x5_get_selection(struct v4l2_subdev *sd,
++				const struct v4l2_subdev_client_info *ci,
++				struct v4l2_subdev_state *state,
++				struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		sel->r.left = 0;
++		sel->r.top = 0;
++		sel->r.width = S5K2X5_NATIVE_WIDTH;
++		sel->r.height = S5K2X5_NATIVE_HEIGHT;
++		return 0;
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		sel->r.left = S5K2X5_CROP_LEFT;
++		sel->r.top = S5K2X5_CROP_TOP;
++		sel->r.width = S5K2X5_CROP_WIDTH;
++		sel->r.height = S5K2X5_CROP_HEIGHT;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static int s5k2x5_init_state(struct v4l2_subdev *sd,
+ 			     struct v4l2_subdev_state *state)
+ {
+@@ -357,6 +394,7 @@ static const struct v4l2_subdev_video_ops s5k2x5_video_ops = {
+ static const struct v4l2_subdev_pad_ops s5k2x5_pad_ops = {
+ 	.set_fmt = s5k2x5_set_fmt,
+ 	.get_fmt = v4l2_subdev_get_fmt,
++	.get_selection = s5k2x5_get_selection,
+ 	.enum_mbus_code = s5k2x5_enum_mbus_code,
+ 	.enum_frame_size = s5k2x5_enum_frame_size,
+ 	.enable_streams = s5k2x5_enable_streams,

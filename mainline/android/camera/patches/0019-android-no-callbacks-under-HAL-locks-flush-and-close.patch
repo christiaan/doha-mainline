@@ -1,0 +1,663 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 23:07:25 +0000
+Subject: [PATCH 19/22] android: no callbacks under HAL locks, flush and close
+ wait for post-processing
+
+The first phone test of the HAL (p1221n) found two faults on the same path.
+
+Closing the camera crashed the provider three times: stop() freed the request
+descriptors, and with them the mapped destination buffers, while a
+post-processing job was still scaling into one (libyuv UVScale, SEGV_MAPERR).
+Nothing called CameraStream::flush(), so flush() and close() never waited for
+post-processing. Now flush, close and configureStreams stop the camera, fail
+the queued post-processing jobs, wait for the running ones (1 s at a time),
+and wait until every result has gone back. The workers keep running after a
+flush. If a job still runs after two waits, the provider ends rather than
+unmap buffers under it.
+
+Switching from photo to video deadlocked the provider and the camera
+service: a post-processing thread sent a result with the descriptors' lock
+held; the camera service, in that result, waited for its own lock, held by
+its flush, which waited for repeatingRequestEnd(); the provider's only binder
+thread was in processCaptureRequest(), waiting for the descriptors' lock.
+Now:
+- results go out without the lock; one thread sends at a time, in order, and
+  a thread that completes a request meanwhile leaves it to that one;
+- processCaptureRequest() fails requests during a flush without the state
+  lock, and a request libcamera refuses fails instead of staying in the queue
+  for good;
+- ERROR_BUFFER goes out right before the result that returns the buffer, not
+  where it failed with a lock held;
+- the provider starts its binder thread pool; joinThreadPool() alone never
+  grows it past the main thread.
+
+The camera service went into its error state because a result said sensor
+timestamp 0 after a shutter with the time of day (0005 only fixed the
+shutter). The result metadata now has the shutter's timestamp. Results with
+metadata have partial_result 1 also when a buffer failed: the camera service
+fails the device for 0 when the HAL has no partial results.
+
+Upstream libcamera and the Pixel 4a fork have the same code here (2021
+patches on the list for the close crash were never merged).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/android/camera_device.cpp        | 211 ++++++++++++++++++++-------
+ src/android/camera_device.h          |   9 +-
+ src/android/camera_request.h         |   4 +
+ src/android/camera_stream.cpp        |  78 ++++++----
+ src/android/camera_stream.h          |  15 +-
+ src/android/hal/provider/service.cpp |   5 +
+ 6 files changed, 227 insertions(+), 95 deletions(-)
+
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 2168794..aafb5ff 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -8,8 +8,10 @@
+ #include "camera_device.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <fstream>
+ #include <set>
++#include <string.h>
+ #include <sys/mman.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -479,18 +481,60 @@ void CameraDevice::flush()
+ 		state_ = State::Flushing;
+ 	}
+ 
+-	camera_->stop();
++	drain();
+ 
+ 	MutexLocker stateLock(stateMutex_);
+ 	state_ = State::Stopped;
+ }
+ 
+-void CameraDevice::stop()
++/*
++ * Give every request in flight back to the framework: libcamera completes or
++ * cancels its requests in stop(), the post-processing jobs that haven't started
++ * fail, and the ones running are waited for. All of that calls back into the
++ * framework, so no lock of the HAL is held here.
++ *
++ * Returns false if a post-processing job still runs after the wait: its buffers
++ * must then stay mapped.
++ */
++bool CameraDevice::drain()
+ {
+-	MutexLocker stateLock(stateMutex_);
++	constexpr std::chrono::milliseconds timeout{ 1000 };
+ 
+ 	camera_->stop();
+ 
++	bool idle = true;
++	for (CameraStream &stream : streams_)
++		idle &= stream.flush(timeout);
++	if (!idle)
++		LOG(HAL, Error) << "Post-processing still running after "
++				<< timeout.count() << " ms";
++
++	MutexLocker lock(descriptorsMutex_);
++	bool sent = resultsCv_.wait_for(lock, timeout, [&]() LIBCAMERA_TSA_REQUIRES(descriptorsMutex_) {
++		return descriptors_.empty() && !sendingResults_;
++	});
++	if (!sent)
++		LOG(HAL, Error) << descriptors_.size()
++				<< " requests not returned after flushing";
++
++	return idle;
++}
++
++void CameraDevice::stop()
++{
++	{
++		MutexLocker stateLock(stateMutex_);
++		/* Requests that come meanwhile fail */
++		state_ = State::Flushing;
++	}
++
++	/*
++	 * Nothing may unmap the buffers of a job that runs: wait once more, and
++	 * rather end the provider than let a job write into freed memory.
++	 */
++	if (!drain() && !drain())
++		LOG(HAL, Fatal) << "Post-processing hangs";
++
+ 	{
+ 		MutexLocker descriptorsLock(descriptorsMutex_);
+ 		descriptors_ = {};
+@@ -498,6 +542,7 @@ void CameraDevice::stop()
+ 
+ 	streams_.clear();
+ 
++	MutexLocker stateLock(stateMutex_);
+ 	state_ = State::Stopped;
+ }
+ 
+@@ -1051,6 +1096,7 @@ void CameraDevice::abortRequest(Camera3RequestDescriptor *descriptor) const
+ 		buffer.status = Camera3RequestDescriptor::Status::Error;
+ 
+ 	descriptor->status_ = Camera3RequestDescriptor::Status::Error;
++	descriptor->aborted_ = true;
+ }
+ 
+ /*
+@@ -1062,8 +1108,18 @@ void CameraDevice::failRequest(std::unique_ptr<Camera3RequestDescriptor> descrip
+ {
+ 	Camera3RequestDescriptor *rawDescriptor = descriptor.get();
+ 
++	{
++		MutexLocker descriptorsLock(descriptorsMutex_);
++		descriptors_.push(std::move(descriptor));
++	}
++	failQueuedRequest(rawDescriptor);
++}
++
++/* The same for a request that is in descriptors_ already */
++void CameraDevice::failQueuedRequest(Camera3RequestDescriptor *descriptor)
++{
+ 	/* The fences that no one has waited for go back too */
+-	for (auto &buffer : rawDescriptor->buffers_) {
++	for (auto &buffer : descriptor->buffers_) {
+ 		if (!buffer.frameBuffer || buffer.fence.isValid())
+ 			continue;
+ 
+@@ -1072,12 +1128,8 @@ void CameraDevice::failRequest(std::unique_ptr<Camera3RequestDescriptor> descrip
+ 			buffer.fence = fence->release();
+ 	}
+ 
+-	{
+-		MutexLocker descriptorsLock(descriptorsMutex_);
+-		descriptors_.push(std::move(descriptor));
+-	}
+-	abortRequest(rawDescriptor);
+-	completeDescriptor(rawDescriptor);
++	abortRequest(descriptor);
++	completeDescriptor(descriptor);
+ }
+ 
+ bool CameraDevice::isValidRequest(camera3_capture_request_t *camera3Request) const
+@@ -1360,10 +1412,15 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 	 * If flush is in progress set the request status to error and place it
+ 	 * on the queue to be later completed. If the camera has been stopped we
+ 	 * have to re-start it to be able to process the request.
++	 *
++	 * The state lock is held while the request is queued, so that a flush
++	 * can't stop the camera in between, but not while the framework is
++	 * called back.
+ 	 */
+ 	MutexLocker stateLock(stateMutex_);
+ 
+ 	if (state_ == State::Flushing) {
++		stateLock.unlock();
+ 		failRequest(std::move(descriptor));
+ 		closeAcquireFences(camera3Request);
+ 
+@@ -1387,6 +1444,7 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 		state_ = State::Running;
+ 	}
+ 
++	Camera3RequestDescriptor *rawDescriptor = descriptor.get();
+ 	Request *request = descriptor->request_.get();
+ 
+ 	{
+@@ -1394,7 +1452,14 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 		descriptors_.push(std::move(descriptor));
+ 	}
+ 
+-	camera_->queueRequest(request);
++	ret = camera_->queueRequest(request);
++	stateLock.unlock();
++
++	if (ret) {
++		LOG(HAL, Error) << "Failed to queue request: " << strerror(-ret);
++		failQueuedRequest(rawDescriptor);
++	}
++
+ 	closeAcquireFences(camera3Request);
+ 
+ 	return 0;
+@@ -1465,6 +1530,8 @@ void CameraDevice::requestComplete(Request *request)
+ 		clock_gettime(CLOCK_BOOTTIME, &ts);
+ 		sensorTimestamp = ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+ 	}
++	/* The result metadata must say the same, or the framework fails the device */
++	descriptor->shutterTimestamp_ = sensorTimestamp;
+ 	notifyShutter(descriptor->frameNumber_, sensorTimestamp);
+ 
+ 	LOG(HAL, Debug) << "Request " << request->cookie() << " completed with "
+@@ -1550,8 +1617,10 @@ void CameraDevice::completeDescriptor(Camera3RequestDescriptor *descriptor)
+ 		buffer.internalBuffer = nullptr;
+ 	}
+ 
+-	MutexLocker lock(descriptorsMutex_);
+-	descriptor->complete_ = true;
++	{
++		MutexLocker lock(descriptorsMutex_);
++		descriptor->complete_ = true;
++	}
+ 
+ 	sendCaptureResults();
+ }
+@@ -1559,73 +1628,107 @@ void CameraDevice::completeDescriptor(Camera3RequestDescriptor *descriptor)
+ /**
+  * \brief Sequentially send capture results to the framework
+  *
+- * Iterate over the descriptors queue to send completed descriptors back to the
+- * framework, in the same order as they have been queued. For each complete
+- * descriptor, populate a locally-scoped camera3_capture_result_t from the
+- * descriptor, send the capture result back by calling the
+- * process_capture_result() callback, and remove the descriptor from the queue.
+- * Stop iterating if the descriptor at the front of the queue is not complete.
++ * Send the completed descriptors at the front of the queue back to the
++ * framework, in the order they have been queued, and stop at the first one
++ * that isn't complete.
++ *
++ * The framework is called without the lock: it may wait for a call into the
++ * HAL, such as processCaptureRequest(), which needs the lock. One thread sends
++ * at a time, to keep the order; a thread that completes a descriptor meanwhile
++ * leaves it to that one instead of waiting.
+  *
+  * This function should never be called directly in the codebase. Use
+  * completeDescriptor() instead.
+  */
+ void CameraDevice::sendCaptureResults()
+ {
++	MutexLocker lock(descriptorsMutex_);
++	if (sendingResults_)
++		return;
++	sendingResults_ = true;
++
+ 	while (!descriptors_.empty() && !descriptors_.front()->isPending()) {
+-		auto descriptor = std::move(descriptors_.front());
++		std::unique_ptr<Camera3RequestDescriptor> descriptor =
++			std::move(descriptors_.front());
+ 		descriptors_.pop();
++		lock.unlock();
+ 
+-		camera3_capture_result_t captureResult = {};
++		sendCaptureResult(*descriptor);
++		descriptor.reset();
+ 
+-		captureResult.frame_number = descriptor->frameNumber_;
++		lock.lock();
++	}
+ 
+-		if (descriptor->resultMetadata_)
+-			captureResult.result =
+-				descriptor->resultMetadata_->getMetadata();
++	sendingResults_ = false;
++	lock.unlock();
++	resultsCv_.notify_all();
++}
+ 
+-		std::vector<camera3_stream_buffer_t> resultBuffers;
+-		resultBuffers.reserve(descriptor->buffers_.size());
++void CameraDevice::sendCaptureResult(Camera3RequestDescriptor &descriptor)
++{
++	/*
++	 * A failed buffer of a request that has its shutter is announced right
++	 * before it is returned, as the framework expects, and not where it
++	 * failed, which may be with a lock held.
++	 */
++	if (!descriptor.aborted_) {
++		for (const auto &buffer : descriptor.buffers_) {
++			if (buffer.status != Camera3RequestDescriptor::Status::Success)
++				notifyError(descriptor.frameNumber_,
++					    buffer.stream->camera3Stream(),
++					    CAMERA3_MSG_ERROR_BUFFER);
++		}
++	}
+ 
+-		for (auto &buffer : descriptor->buffers_) {
+-			camera3_buffer_status status = CAMERA3_BUFFER_STATUS_ERROR;
++	camera3_capture_result_t captureResult = {};
+ 
+-			if (buffer.status == Camera3RequestDescriptor::Status::Success)
+-				status = CAMERA3_BUFFER_STATUS_OK;
++	captureResult.frame_number = descriptor.frameNumber_;
+ 
+-			/*
+-			 * Pass the buffer fence back to the camera framework as
+-			 * a release fence. This instructs the framework to wait
+-			 * on the acquire fence in case we haven't done so
+-			 * ourselves for any reason.
+-			 */
+-			resultBuffers.push_back({ buffer.stream->camera3Stream(),
+-						  buffer.camera3Buffer, status,
+-						  -1, buffer.fence.release() });
+-		}
++	if (descriptor.resultMetadata_)
++		captureResult.result = descriptor.resultMetadata_->getMetadata();
+ 
+-		captureResult.num_output_buffers = resultBuffers.size();
+-		captureResult.output_buffers = resultBuffers.data();
++	std::vector<camera3_stream_buffer_t> resultBuffers;
++	resultBuffers.reserve(descriptor.buffers_.size());
+ 
+-		if (descriptor->status_ == Camera3RequestDescriptor::Status::Success)
+-			captureResult.partial_result = 1;
++	for (auto &buffer : descriptor.buffers_) {
++		camera3_buffer_status status = CAMERA3_BUFFER_STATUS_ERROR;
+ 
+-		callbacks_->process_capture_result(callbacks_, &captureResult);
++		if (buffer.status == Camera3RequestDescriptor::Status::Success)
++			status = CAMERA3_BUFFER_STATUS_OK;
++
++		/*
++		 * Pass the buffer fence back to the camera framework as
++		 * a release fence. This instructs the framework to wait
++		 * on the acquire fence in case we haven't done so
++		 * ourselves for any reason.
++		 */
++		resultBuffers.push_back({ buffer.stream->camera3Stream(),
++					  buffer.camera3Buffer, status,
++					  -1, buffer.fence.release() });
+ 	}
++
++	captureResult.num_output_buffers = resultBuffers.size();
++	captureResult.output_buffers = resultBuffers.data();
++
++	/*
++	 * Metadata goes with partial_result 1, also when a buffer failed: the
++	 * framework fails the device otherwise, as the HAL has no partial
++	 * results.
++	 */
++	if (captureResult.result)
++		captureResult.partial_result = 1;
++
++	callbacks_->process_capture_result(callbacks_, &captureResult);
+ }
+ 
+ void CameraDevice::setBufferStatus(Camera3RequestDescriptor::StreamBuffer &streamBuffer,
+ 				   Camera3RequestDescriptor::Status status)
+ {
+ 	streamBuffer.status = status;
+-	if (status != Camera3RequestDescriptor::Status::Success) {
+-		notifyError(streamBuffer.request->frameNumber_,
+-			    streamBuffer.stream->camera3Stream(),
+-			    CAMERA3_MSG_ERROR_BUFFER);
+-
+-		/* Also set error status on entire request descriptor. */
++	/* sendCaptureResult() tells the framework */
++	if (status != Camera3RequestDescriptor::Status::Success)
+ 		streamBuffer.request->status_ =
+ 			Camera3RequestDescriptor::Status::Error;
+-	}
+ }
+ 
+ /**
+@@ -1844,7 +1947,7 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
+ 				 rolling_shutter_skew);
+ 
+ 	/* Add metadata tags reported by libcamera. */
+-	const int64_t timestamp = metadata.get(controls::SensorTimestamp).value_or(0);
++	const int64_t timestamp = descriptor.shutterTimestamp_;
+ 	resultMetadata->addEntry(ANDROID_SENSOR_TIMESTAMP, timestamp);
+ 
+ 	const auto &pipelineDepth = metadata.get(controls::draft::PipelineDepth);
+diff --git a/src/android/camera_device.h b/src/android/camera_device.h
+index 2684e4c..467d086 100644
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -84,6 +84,7 @@ private:
+ 	};
+ 
+ 	void stop() LIBCAMERA_TSA_EXCLUDES(stateMutex_);
++	bool drain() LIBCAMERA_TSA_EXCLUDES(stateMutex_, descriptorsMutex_);
+ 
+ 	libcamera::Orientation deliveredOrientation() const;
+ 
+@@ -93,6 +94,8 @@ private:
+ 	void abortRequest(Camera3RequestDescriptor *descriptor) const;
+ 	void failRequest(std::unique_ptr<Camera3RequestDescriptor> descriptor)
+ 		LIBCAMERA_TSA_EXCLUDES(descriptorsMutex_);
++	void failQueuedRequest(Camera3RequestDescriptor *descriptor)
++		LIBCAMERA_TSA_EXCLUDES(descriptorsMutex_);
+ 	bool isValidRequest(camera3_capture_request_t *request) const;
+ 	void notifyShutter(uint32_t frameNumber, uint64_t timestamp);
+ 	void notifyError(uint32_t frameNumber, camera3_stream_t *stream,
+@@ -100,7 +103,8 @@ private:
+ 	int processControls(Camera3RequestDescriptor *descriptor);
+ 	void completeDescriptor(Camera3RequestDescriptor *descriptor)
+ 		LIBCAMERA_TSA_EXCLUDES(descriptorsMutex_);
+-	void sendCaptureResults() LIBCAMERA_TSA_REQUIRES(descriptorsMutex_);
++	void sendCaptureResults() LIBCAMERA_TSA_EXCLUDES(descriptorsMutex_);
++	void sendCaptureResult(Camera3RequestDescriptor &descriptor);
+ 	void setBufferStatus(Camera3RequestDescriptor::StreamBuffer &buffer,
+ 			     Camera3RequestDescriptor::Status status);
+ 	std::unique_ptr<CameraMetadata> getResultMetadata(
+@@ -126,6 +130,9 @@ private:
+ 	libcamera::Mutex descriptorsMutex_ LIBCAMERA_TSA_ACQUIRED_AFTER(stateMutex_);
+ 	std::queue<std::unique_ptr<Camera3RequestDescriptor>> descriptors_
+ 		LIBCAMERA_TSA_GUARDED_BY(descriptorsMutex_);
++	/* A thread is sending results, without the lock (sendCaptureResults()) */
++	bool sendingResults_ LIBCAMERA_TSA_GUARDED_BY(descriptorsMutex_) = false;
++	libcamera::ConditionVariable resultsCv_;
+ 
+ 	std::string maker_;
+ 	std::string model_;
+diff --git a/src/android/camera_request.h b/src/android/camera_request.h
+index 5b47918..389e805 100644
+--- a/src/android/camera_request.h
++++ b/src/android/camera_request.h
+@@ -78,6 +78,10 @@ public:
+ 
+ 	bool complete_ = false;
+ 	Status status_ = Status::Success;
++	/* The whole request failed: ERROR_REQUEST went out, no shutter */
++	bool aborted_ = false;
++	/* What the shutter notification said, for the result metadata */
++	uint64_t shutterTimestamp_ = 0;
+ 
+ private:
+ 	LIBCAMERA_DISABLE_COPY(Camera3RequestDescriptor)
+diff --git a/src/android/camera_stream.cpp b/src/android/camera_stream.cpp
+index e7ce30e..7464db5 100644
+--- a/src/android/camera_stream.cpp
++++ b/src/android/camera_stream.cpp
+@@ -209,12 +209,16 @@ int CameraStream::process(Camera3RequestDescriptor::StreamBuffer *streamBuffer)
+ 	return 0;
+ }
+ 
+-void CameraStream::flush()
++/*
++ * Fail the post-processing jobs that haven't started and wait for the one in
++ * progress, so that no job touches a buffer after this returns true.
++ */
++bool CameraStream::flush(std::chrono::milliseconds timeout)
+ {
+-	if (!postProcessor_)
+-		return;
++	if (!worker_)
++		return true;
+ 
+-	worker_->flush();
++	return worker_->flush(timeout);
+ }
+ 
+ FrameBuffer *CameraStream::getBuffer()
+@@ -287,10 +291,18 @@ CameraStream::PostProcessorWorker::~PostProcessorWorker()
+ {
+ 	{
+ 		MutexLocker lock(mutex_);
+-		state_ = State::Stopped;
++		running_ = false;
++		/*
++		 * CameraDevice flushes before it destroys the streams. A job
++		 * left now would point into a request that is gone.
++		 */
++		if (!requests_.empty())
++			LOG(HAL, Error) << requests_.size()
++					<< " post-processing jobs dropped";
++		requests_ = {};
+ 	}
+ 
+-	cv_.notify_one();
++	cv_.notify_all();
+ 	wait();
+ }
+ 
+@@ -298,8 +310,8 @@ void CameraStream::PostProcessorWorker::start()
+ {
+ 	{
+ 		MutexLocker lock(mutex_);
+-		ASSERT(state_ != State::Running);
+-		state_ = State::Running;
++		ASSERT(!running_);
++		running_ = true;
+ 	}
+ 
+ 	Thread::start();
+@@ -309,11 +321,11 @@ void CameraStream::PostProcessorWorker::queueRequest(Camera3RequestDescriptor::S
+ {
+ 	{
+ 		MutexLocker lock(mutex_);
+-		ASSERT(state_ == State::Running);
++		ASSERT(running_);
+ 		requests_.push(dest);
+ 	}
+ 
+-	cv_.notify_one();
++	cv_.notify_all();
+ }
+ 
+ void CameraStream::PostProcessorWorker::run()
+@@ -322,42 +334,46 @@ void CameraStream::PostProcessorWorker::run()
+ 
+ 	while (1) {
+ 		cv_.wait(locker, [&]() LIBCAMERA_TSA_REQUIRES(mutex_) {
+-			return state_ != State::Running || !requests_.empty();
++			return !running_ || !requests_.empty();
+ 		});
+ 
+-		if (state_ != State::Running)
++		if (requests_.empty())
+ 			break;
+ 
+ 		Camera3RequestDescriptor::StreamBuffer *streamBuffer = requests_.front();
+ 		requests_.pop();
++		busy_ = true;
+ 		locker.unlock();
+ 
+ 		postProcessor_->process(streamBuffer);
+ 
+ 		locker.lock();
++		busy_ = false;
++		cv_.notify_all();
+ 	}
++}
+ 
+-	if (state_ == State::Flushing) {
+-		std::queue<Camera3RequestDescriptor::StreamBuffer *> requests =
+-			std::move(requests_);
+-		locker.unlock();
+-
+-		while (!requests.empty()) {
+-			postProcessor_->processComplete.emit(
+-				requests.front(), PostProcessor::Status::Error);
+-			requests.pop();
+-		}
++/*
++ * The jobs still queued complete as failed, in the caller's thread. The worker
++ * keeps running for the requests that come after the flush.
++ */
++bool CameraStream::PostProcessorWorker::flush(std::chrono::milliseconds timeout)
++{
++	std::queue<Camera3RequestDescriptor::StreamBuffer *> requests;
++	{
++		MutexLocker lock(mutex_);
++		requests = std::move(requests_);
++		requests_ = {};
++	}
+ 
+-		locker.lock();
+-		state_ = State::Stopped;
++	while (!requests.empty()) {
++		postProcessor_->processComplete.emit(requests.front(),
++						     PostProcessor::Status::Error);
++		requests.pop();
+ 	}
+-}
+ 
+-void CameraStream::PostProcessorWorker::flush()
+-{
+ 	MutexLocker lock(mutex_);
+-	state_ = State::Flushing;
+-	lock.unlock();
+-
+-	cv_.notify_one();
++	return cv_.wait_for(lock, timeout, [&]() LIBCAMERA_TSA_REQUIRES(mutex_) {
++		return !busy_ && requests_.empty();
++	});
+ }
+diff --git a/src/android/camera_stream.h b/src/android/camera_stream.h
+index 395552d..906b64c 100644
+--- a/src/android/camera_stream.h
++++ b/src/android/camera_stream.h
+@@ -7,6 +7,7 @@
+ 
+ #pragma once
+ 
++#include <chrono>
+ #include <memory>
+ #include <queue>
+ #include <vector>
+@@ -130,24 +131,18 @@ public:
+ 	int process(Camera3RequestDescriptor::StreamBuffer *streamBuffer);
+ 	libcamera::FrameBuffer *getBuffer();
+ 	void putBuffer(libcamera::FrameBuffer *buffer);
+-	void flush();
++	bool flush(std::chrono::milliseconds timeout);
+ 
+ private:
+ 	class PostProcessorWorker : public libcamera::Thread
+ 	{
+ 	public:
+-		enum class State {
+-			Stopped,
+-			Running,
+-			Flushing,
+-		};
+-
+ 		PostProcessorWorker(PostProcessor *postProcessor);
+ 		~PostProcessorWorker();
+ 
+ 		void start();
+ 		void queueRequest(Camera3RequestDescriptor::StreamBuffer *request);
+-		void flush();
++		bool flush(std::chrono::milliseconds timeout);
+ 
+ 	protected:
+ 		void run() override;
+@@ -161,7 +156,9 @@ private:
+ 		std::queue<Camera3RequestDescriptor::StreamBuffer *> requests_
+ 			LIBCAMERA_TSA_GUARDED_BY(mutex_);
+ 
+-		State state_ LIBCAMERA_TSA_GUARDED_BY(mutex_) = State::Stopped;
++		bool running_ LIBCAMERA_TSA_GUARDED_BY(mutex_) = false;
++		/* A job is out of the queue but not complete yet */
++		bool busy_ LIBCAMERA_TSA_GUARDED_BY(mutex_) = false;
+ 	};
+ 
+ 	int waitFence(int fence);
+diff --git a/src/android/hal/provider/service.cpp b/src/android/hal/provider/service.cpp
+index 2e71f0f..1a95904 100644
+--- a/src/android/hal/provider/service.cpp
++++ b/src/android/hal/provider/service.cpp
+@@ -31,6 +31,11 @@ int main()
+     ALOGI("LibcameraProvider libcamera service is starting.");
+ 
+     ABinderProcess_setThreadPoolMaxThreadCount(HWBINDER_THREAD_COUNT);
++    // Without it the pool never grows: joinThreadPool() alone serves every
++    // call on this one thread, and a call that waits in the HAL (for
++    // example processCaptureRequest() during a flush) blocks the camera
++    // service's other calls, such as repeatingRequestEnd() and flush().
++    ABinderProcess_startThreadPool();
+ 
+     std::shared_ptr<LibcameraProvider> provider = ndk::SharedRefBase::make<LibcameraProvider>();
+     const std::string serviceName = std::string(LibcameraProvider::descriptor) + "/libcamera/0";

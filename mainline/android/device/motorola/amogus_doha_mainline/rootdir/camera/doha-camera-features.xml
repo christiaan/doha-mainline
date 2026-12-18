@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Front camera only (#239): no flash, no autofocus. handheld_core_hardware.xml
+     declares android.hardware.camera, a back camera, which isn't there yet;
+     CameraX refuses to start when a declared camera is missing. -->
+<permissions>
+    <feature name="android.hardware.camera.any" />
+    <feature name="android.hardware.camera.front" />
+    <unavailable-feature name="android.hardware.camera" />
+</permissions>

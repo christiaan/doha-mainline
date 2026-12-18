@@ -1,0 +1,38 @@
+# libcamera's provider (#239). The platform already gives a camera HAL
+# camera_device, the system dma-heap and buffers of the graphics allocator, and
+# nothing but a camera HAL gets camera_device; apps reach the camera only
+# through the camera service. All rules together: docs/mainline/CAMERA.md 6.1.
+
+# To map the buffers of an app: the mapper asks for its library and the
+# allocator by name. Cuttlefish has the same line. Without it libui aborts the
+# provider at the first picture.
+hal_client_domain(hal_camera_default, hal_graphics_allocator)
+
+# libcamera finds the media device, its nodes and the sensor in sysfs
+allow hal_camera_default sysfs:dir r_dir_perms;
+allow hal_camera_default sysfs_camera:dir r_dir_perms;
+allow hal_camera_default sysfs_camera:file r_file_perms;
+allow hal_camera_default sysfs_camera:lnk_file r_file_perms;
+# Priorities of its threads
+allow hal_camera_default self:global_capability_class_set sys_nice;
+# The acquire fence of a preview buffer is the composer's release fence (a
+# sync_file); the provider waits on it before it writes the buffer. The platform gives
+# the camera service, codec2 and the other users of display buffers the same.
+allow hal_camera_default hal_graphics_composer:fd use;
+
+# Whether the software ISP runs on the GPU (#317): the camera HAL reads
+# persist.vendor.doha.camera.gpu_isp at start. Same label as the camera's
+# off switch: only root and the build set either. The GPU itself (render
+# node, sysfs_gpu, Mesa's libraries) the platform already allows
+# (gpu_sphal_use(hal_camera_default), same_process_hal_file).
+get_prop(hal_camera_default, vendor_doha_camera_switch_prop)
+
+# Mesa in the provider (GPU ISP, #317) looks up its options as properties:
+# debug.mesa.*, vendor.mesa.* and then mesa.* (src/util/os_misc.c). mesa.*
+# has no label of its own, so it is default_prop, which a vendor domain may
+# never read (neverallow in system_internal_prop), and a vendor
+# property_contexts may only label vendor.* names. Nothing sets mesa.*; Mesa
+# takes its defaults, and debug.mesa.* / vendor.mesa.* still work. The reads
+# come when Mesa starts (5 per stream start on p1221w), not per frame. Only
+# the log noise goes, as Cuttlefish does for its composer.
+dontaudit hal_camera_default default_prop:file read;

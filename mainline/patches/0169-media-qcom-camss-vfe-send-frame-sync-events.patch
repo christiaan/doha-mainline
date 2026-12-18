@@ -1,0 +1,106 @@
+From 956bc0d0429ebcaa34288598d806ffa125e09d72 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 19:17:35 +0000
+Subject: [PATCH] media: qcom: camss: vfe: send frame sync events
+
+libcamera applies exposure and gain at the start of a frame, and knows from
+that which values each frame was made with. It needs V4L2_EVENT_FRAME_SYNC for
+it. Without the event it writes new values at any moment in a frame and
+matches them to the wrong one, which can make the automatic exposure swing.
+
+The start of frame interrupt is already enabled and handled in the first
+generation of the VFE; only the event is new.
+
+Tested on the Moto G8 Plus with libcamera's software ISP: 30 fps, and
+exposure and gain written at the start of frame n are in frame n + 2.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../platform/qcom/camss/camss-vfe-gen1.c      | 11 ++++++++++-
+ drivers/media/platform/qcom/camss/camss-vfe.c | 19 ++++++++++++++++++-
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe-gen1.c b/drivers/media/platform/qcom/camss/camss-vfe-gen1.c
+index d84a375e3..98dc21c72 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe-gen1.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-gen1.c
+@@ -7,6 +7,8 @@
+  * Copyright (C) 2020 Linaro Ltd.
+  */
+ 
++#include <media/v4l2-event.h>
++
+ #include "camss.h"
+ #include "camss-vfe.h"
+ #include "camss-vfe-gen1.h"
+@@ -522,16 +524,23 @@ static void vfe_isr_halt_ack(struct vfe_device *vfe)
+  */
+ static void vfe_isr_sof(struct vfe_device *vfe, enum vfe_line_id line_id)
+ {
++	struct v4l2_event event = {
++		.type = V4L2_EVENT_FRAME_SYNC,
++	};
++	struct vfe_line *line = &vfe->line[line_id];
+ 	struct vfe_output *output;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+-	output = &vfe->line[line_id].output;
++	output = &line->output;
+ 	if (output->gen1.wait_sof) {
+ 		output->gen1.wait_sof = 0;
+ 		complete(&output->sof);
+ 	}
++	event.u.frame_sync.frame_sequence = output->sequence;
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
++
++	v4l2_event_queue(line->subdev.devnode, &event);
+ }
+ 
+ /*
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index a70c5e3b9..621444aa9 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -20,6 +20,7 @@
+ #include <linux/spinlock.h>
+ #include <media/media-entity.h>
+ #include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
+ #include <media/v4l2-subdev.h>
+ 
+ #include "camss-vfe.h"
+@@ -1985,8 +1986,23 @@ static int vfe_link_setup(struct media_entity *entity,
+ 	return 0;
+ }
+ 
++/* Only the interrupt handler of the first generation sends the event */
++static int vfe_subscribe_event(struct v4l2_subdev *sd, struct v4l2_fh *fh,
++			       struct v4l2_event_subscription *sub)
++{
++	struct vfe_line *line = v4l2_get_subdevdata(sd);
++	struct vfe_device *vfe = to_vfe(line);
++
++	if (sub->type != V4L2_EVENT_FRAME_SYNC || !vfe->ops_gen1)
++		return -EINVAL;
++
++	return v4l2_event_subscribe(fh, sub, 0, NULL);
++}
++
+ static const struct v4l2_subdev_core_ops vfe_core_ops = {
+ 	.s_power = vfe_set_power,
++	.subscribe_event = vfe_subscribe_event,
++	.unsubscribe_event = v4l2_event_subdev_unsubscribe,
+ };
+ 
+ static const struct v4l2_subdev_video_ops vfe_video_ops = {
+@@ -2091,7 +2107,8 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
+ 
+ 		v4l2_subdev_init(sd, &vfe_v4l2_ops);
+ 		sd->internal_ops = &vfe_v4l2_internal_ops;
+-		sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++		sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE |
++			     V4L2_SUBDEV_FL_HAS_EVENTS;
+ 		if (i == VFE_LINE_PIX && vfe->res->is_lite == false)
+ 			snprintf(sd->name, ARRAY_SIZE(sd->name), "%s%d_%s",
+ 				 MSM_VFE_NAME, vfe->id, "pix");

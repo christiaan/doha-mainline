@@ -4,7 +4,7 @@
 > since #239: section 3.5 has what exists and corrects section 3, section
 > 3.6 is how to try it on the phone, section 3.7 has the first run (the
 > front camera gives good RAW frames at 30 fps), and section 3.8 the fixes
-> after a review.
+> after a review. Section 6.1 is the Android side: the camera HAL.
 
 # Mainline camera and video (M12): what it would take (#221)
 
@@ -23,7 +23,7 @@ Trees read: downstream `~/android/doha-kernel` (4.14 lts), mainline
 |---|---|---|
 | CAMSS for SM6125 | No binding/node. But SM6125's camera IP generation is identical to SDM660/630, which mainline already supports (`qcom,sdm660-camss`). | M (resources + DT), L to first good frame |
 | Sensor drivers (4) | None of the four exists upstream. Actuator: DW9767 is close to the upstream dw9768 driver (guess). | L per sensor (S5K2X5 first, groundwork exists) |
-| Image processing | libcamera software ISP exists and works on Qualcomm (slow-ish). Android: libcamera has a HAL3 adapter; nobody is known to run it on a Qualcomm phone. | L (integration) + XL if quality matters |
+| Image processing | libcamera software ISP exists and works on Qualcomm (slow-ish). Android: libcamera has a HAL3 adapter; others run it on Qualcomm phones too (section 6), ours is in section 6.1. | L (integration) + XL if quality matters |
 | Venus (video) | No SM6125 data. sm6115/qcm2290 is the closest; clock controller (videocc) is missing. | M |
 | Total | | XL (months), almost all of it in sensors + HAL |
 
@@ -176,7 +176,8 @@ CAMSS is silicon, identical across variants. Sensor fit is what can vary.
 
 ### 3.5 What was built, and what section 3 had wrong (#239, 2026-12-17)
 
-Kernel patches 0151-0167. It works on the phone (sections 3.7 and 3.8). Labels:
+Kernel patches 0151-0169 (0168 and 0169 are for libcamera: pixel array and
+crop rectangles, frame sync events). It works on the phone (sections 3.7 and 3.8). Labels:
 **source** (compared line by line with the vendor kernel), **guess**.
 
 The claim of 3.2 holds (source): the CSIPHY lane settings, the CSID, ISPIF
@@ -434,15 +435,12 @@ at reduced resolution (e.g. 1080p binned) is possible and full-res stills
 are slow (guess). SM6125 CPU is an 8-core Kryo 260 class (A73/A53-derived,
 guess), weaker than SDM845.
 
-Android HAL: libcamera ships an Android camera HAL3 adaptation layer
-(LWN "libcamera ... Android", https://lwn.net/Articles/1043258/ and
-https://libcamera.org/faq.html). I found no report of it running on a
-Qualcomm phone or on Android 17. guess: needs porting to the AIDL camera
-provider (`android.hardware.camera.provider` AIDL), the HAL3 adapter was
-written for the older passthrough/HIDL structure and AOSP's gralloc/mapper
-stack (our tree has minigbm + Mesa, ANDROID-USERSPACE.md). Effort L
-(integration), the zero-copy path (dmabuf from CAMSS to gralloc) is the
-hard part.
+Android HAL: libcamera ships an Android camera HAL3 adaptation layer.
+**Corrected 2026-12-17**: this section said nobody was known to run it on a
+Qualcomm phone. It does run: raspberry-vanilla has it behind the AIDL
+camera provider on Android 17 (Raspberry Pi), and the mainline work for the
+Pixel 4a (sunfish, SM7150) uses the same code with CAMSS and the software
+ISP (source: both repositories; sections 6.1 and 6.2).
 Alternative without the HAL: none for Android apps (they need the camera2
 HAL). A linux-only validation path (`cam`, `qcam` in the base system) is
 enough for the first milestones.
@@ -451,6 +449,373 @@ Quality/CPU verdict: usable (slow) for stills and a low-res preview;
 no 3A beyond basic AWB/AGC, no autofocus logic for the VCM (libcamera AF
 algorithm is not in softISP, guess), no lens shading from the EEPROMs unless
 added. Do not promise 4K video or HDR.
+
+### 6.1 The front camera in Android (#239)
+
+Built 2026-12-17 (image `p1221n`; `p1221m` before the review had no camera,
+its provider could not register); first run on the phone and fixes in 6.1.1. Labels as above; what was
+measured on the PC says so.
+
+```
+camera app -> camera service (permission, privacy indicator)
+  -> provider service, AIDL V1 ("libcamera/0"), user cameraserver
+    -> camera.libcamera.so: camera3 HAL: YUV scaling, JPEG
+      -> libcamera.so: simple pipeline, software ISP on 2 CPU threads
+         + ipa_softisp.so: exposure, gain, white balance
+        -> CAMSS /dev/video2.., /dev/media0, /dev/v4l-subdev*
+```
+
+Where the code comes from: `raspberry-vanilla/android_external_libcamera`
+(pinned in `userspace/pins.txt`; libcamera 0.8.0, LGPL-2.1-or-later, with
+the AIDL provider from AOSP, Apache-2.0) and the patches in
+`mainline/android/camera/patches/`. 0001 updates the parts we build to the
+upstream version that was measured on the phone, 0002-0008 are from the
+Pixel 4a work (their authors are in the patches), and 0009-0026 are ours
+(0014-0018: fixes after the review, 0019-0022: after the first phone test,
+see 6.1.1, 0023-0025: after the review of those, see 6.1.2, 0026: the
+photo/video switch fault of 6.1.3). `build.sh
+sync` puts it all into `device/motorola/amogus_doha_mainline-camera`. The
+generated files (0013) come from libcamera's meson build.
+
+**Turning it off.** `adb root; adb shell setprop persist.vendor.doha.camera 0`
+and a reboot: no camera module is loaded any more, and Android has no
+camera. `1` turns it on again, at once. On by default. The property is in
+`/data`, so a wipe turns the camera on again. `androidboot.doha.camera=0` on
+the kernel command line always keeps it off: build the image with it in
+`CMDLINE_EXTRA`, or put it in the header of `boot.img` (a command line of at
+most 511 bytes; `container-build.sh` checks that).
+
+**Start.** `doha-camera` (rootdir/camera) runs when Android has booted:
+it checks the build ID of the kernel against the modules' one, loads them,
+switches on the CCI, waits for the sensor, switches on CAMSS, and then init
+starts the provider. Each step is in the kernel log (`doha-camera:`).
+
+Before the first module, `doha-camera` writes the marker
+`/data/vendor/doha_camera/loading`, checks that it is on the disk (else it
+stops), and removes it when the provider has run for 60 s without a restart.
+So after a hang or a step that failed, the next boots leave the camera alone
+(`vendor.doha.camera.state` is `blocked`); `rm` the marker as root and reboot
+to try again. A provider that stops or doesn't start in that minute is not
+started again in that boot, but it is no hang: the phone still runs
+`doha-camera`, which counts it in `/data/vendor/doha_camera/hal_failures`
+and removes the marker, so the next boot tries again. Only at the third such
+boot in a row does the marker stay; a provider that runs its minute resets
+the count. Switching the phone off during it is no failure.
+Not caught: a hang after that minute, e.g. in a later recording, and a wipe of
+`/data` (also by `doha_return.sh`) removes the marker. The kernel command line
+is for those.
+
+**What the pictures show.** The software ISP makes one picture per frame,
+and the HAL makes all streams of an app from it:
+
+| App asks for | Source | View |
+|---|---|---|
+| no photo or video above 1440x1080 (previews up to 1920x1440 count as small) | the whole frame binned 2x2 to 1440x1080 (previews scaled up from it) | the whole view |
+| a photo above 1440x1080 | full 2872x2160 for the requests with that photo, binned for the others | the whole view |
+| a video (or other non-preview stream) above 1440x1080, no large photo | 1:1 from the middle, the size of the largest stream, e.g. 1920x1200 | 2/3 of the width, about half of the height |
+
+A stream with another shape than 4:3 is cropped, not squashed. So a 1080p
+video is sharper but shows less: the view can jump when an app goes from
+photo to a 1080p video. The sensor itself only runs its 2880x2160 mode, so
+photos are 6 MP. AE keeps frames at 33.3 ms at most (30 fps) if the app's
+range reaches 30 fps, and raises the gain instead (0022); a range entirely
+under 30 fps, e.g. [10, 24], is kept as the app set it (0024). The results'
+crop region is the part of the sensor's view the picture shows (0025).
+
+Speed: with libcamera's software ISP on two little cores, a 1:1 1080p crop
+and a 1440x1080 one ran at 30 fps on the phone; recorded full size frames
+took 68 ms each (observed 2026-12-17, with libcamera's test programs). On a PC
+the binned picture takes 5.0 ms of CPU time, the 1080p crop 5.5 ms and the
+full one 16.5 ms, so the preview should also reach 30 fps, less what the HAL's
+scaling costs, and a photo holds it up for a few frames (guess). The NEON
+code gives the same bytes as the plain C++ (checked with qemu, 60 recorded
+frames), and the HAL's cropping and scaling was checked with the phone's
+libyuv under qemu.
+
+**Access.** The nodes are `camera_device`, which the platform policy gives to
+camera HALs only; Venus keeps `video0` and `video1`. Only `doha-camera` may
+load the modules, and the provider can't.
+
+The SELinux rules, checked in the built policy but not on the phone:
+
+| Who | Needs | From |
+|---|---|---|
+| provider | add and find its service: the label of `ICameraProvider/libcamera/0` is `hal_camera_service` | ours, `service_contexts`; the rule is the platform's |
+| provider | binder calls to and from the camera service, fds of it and of apps | platform `hal_camera.te` |
+| provider | `camera_device`, `video_device` read and write, `dmabuf_system_heap_device` read | platform `hal_camera.te` |
+| provider | fds of the graphics allocator | platform `hal_camera.te` |
+| provider | find the mapper and the allocator and call it (`hal_client_domain`), or libui aborts at the first picture | ours, `hal_camera_default.te` |
+| provider | read sysfs directories and `sysfs_camera`, `sys_nice` | ours, `hal_camera_default.te` |
+| provider | `use` the composer's fds: the acquire fence of a preview buffer is the composer's release fence (a `sync_file`) | ours, `hal_camera_default.te`; the platform gives cameraserver, codec2 and apps the same |
+| `doha-camera` | `sys_module`, `module_load` from `vendor_camera_module_file`, `kernel:key search` | ours, `doha_camera.te` |
+| `doha-camera` | read `/sys/kernel/notes`, write the module's `camss` switch, stat the nodes, write the kernel log | ours, `doha_camera.te` |
+| `doha-camera` | its marker in `doha_camera_data_file`, its properties; read the switches | ours, `doha_camera.te` |
+| `vendor_init` | set `vendor.doha.camera.hal_restarted` (`onrestart` of the provider) | ours, `doha_camera.te` |
+
+**What an app can send.** The camera service checks the types in a request,
+not the values. The HAL takes only the stream and thumbnail sizes it offers,
+and leaves out a GPS position, time or method that EXIF can't hold. A buffer
+that doesn't fit its stream comes back as failed instead of being overrun.
+
+**Tests on the PC** (`mainline/android/camera/test/`): `run.sh` builds the
+HAL's checks, JPEG encoder and EXIF code with the sanitizers, `loader-test.sh`
+runs `doha-camera.sh` against a made-up phone. Neither runs the HAL itself.
+
+**To check on the phone**, in this order: `dumpsys media.camera` lists
+`libcamera/0` and a front camera, no `avc: denied` for `hal_camera_default` or
+`doha_camera`; the marker is gone about a minute after `ready` in the kernel log;
+preview; a photo of the full and of a smaller size, both opening with a
+thumbnail; a video; the provider's count of open files
+(`ls /proc/<pid>/fd | wc -l`) doesn't grow over a minute of preview.
+
+**Not there:**
+- the GPU software ISP (a property to choose it was planned): libcamera's GPU
+  code only writes RGB, so every frame would still need a conversion to NV12 on
+  the CPU, and Mesa would have to load in the provider;
+  research, a GPU NV12 output and a plan in `GPU-ISP.md` (#317);
+- zoom: the software ISP has no crop control, so apps only get 1x;
+- flash, autofocus (the hardware has none), the three rear cameras;
+- a colour matrix and lens shading: colours are plain and corners darker;
+- a hardware video encoder: recording uses the software H.264 encoder, 1080p
+  may drop frames (guess);
+- sensor variants: only XT2019-1 units were looked at. If another sensor
+  answers, or none, `doha-camera` stops before CAMSS, there is no camera, and
+  the next boots don't try again.
+
+### 6.1.1 First phone test and its fixes (#239, 2026-12-17)
+
+Image `p1221n` on the phone (logs `~/doha/mainline/logs/p1221n/`): Aperture
+showed a preview, took photos and recorded, but (observed):
+
+| Fault | Cause (source) | Fix (image `p1221o`, not run on the phone yet) |
+|---|---|---|
+| provider crashed 3 times on close (`close: ... 1 inflight buffers`, SEGV in libyuv `UVScale`) | `stop()` freed the request descriptors, and so unmapped the destination buffers, while a post-processing job still wrote into one; nothing ever flushed the post-processors (upstream and the Pixel 4a fork have the same code) | 0019: flush, close and configureStreams stop the camera, fail the queued jobs, wait up to 1 s for the running one and for all results; the provider ends (`Fatal`) rather than unmap under a job that runs after two waits |
+| deadlock going from photo to video | a post-processing thread sent a result holding the descriptors' lock; the camera service waited in `setErrorState` for its lock, held by its flush, which waited in `repeatingRequestEnd` for the provider's only binder thread, which waited in `processCaptureRequest` for the descriptors' lock | 0019: no callback with a HAL lock held, one sender at a time; ERROR_BUFFER sent just before its result; the provider starts its binder thread pool |
+| `sensor timestamp (0) ... doesn't match shutter timestamp`, which put the camera service into its error state | 0005 gave the shutter the current time but the metadata kept 0; with the software ISP a cancelled capture completed its outputs as if written | 0019: metadata has the shutter's timestamp, `partial_result` 1 with any metadata; 0020: the outputs of a failed capture are cancelled, so the request fails with ERROR_REQUEST |
+| `avc: denied { read }` of `default_prop`, 44 times | each session read `ro.camera.req/res.fmq.size`, which vendor code can't | 0021: only the `ro.vendor.camera.` names |
+| `avc: denied { use }` of `hal_graphics_composer_default` fds | acquire fences of preview buffers | rule above |
+| orientation 90, stock had 270 | the DT had `rotation = <270>`; the binding's rotation is the counter-clockwise correction, and a frame is upright after a quarter turn counter-clockwise (`docs/clean-room/camera-raw.md`) | kernel patch 0173: `rotation = <90>`; Android gets 270, the buffers stay unmirrored and apps mirror the preview |
+| preview about 16 fps, provider 130-180 % CPU | a 1600x1200 preview with a video stream made a 1:1 crop source (no binning, middle of the view only); AE lengthened frames to the 66.7 ms end of the [15, 30] fps range | 0022: binned source unless a photo or video is above 1440x1080; AE frame duration capped at 33.3 ms |
+
+Host checks: `test/run.sh` passes; the changed files compile without
+warnings with the tree's clang and `-Wthread-safety`. The flush and close
+paths were not run on the PC.
+
+**Phone checks for `p1221o`**, beyond the list above: 20 close/reopen cycles
+and 10 photo/video switches with no tombstone, no `inflight buffers` and no
+`sensor timestamp` line in logcat; no `avc: denied` for `hal_camera_default`;
+`dumpsys media.camera` says orientation 270 and a portrait selfie preview is
+upright and mirrored, the saved photo upright and not mirrored; preview at
+about 30 fps in a dim room (the frame counter of `dumpsys media.camera`) with
+the provider's CPU below the 130-180 % of `p1221n`; the log line `N streams
+from 2872x2160` for photo and for video with a 720p or smaller video.
+
+Orientation, checked by the owner in daylight on 2026-12-18: the front camera's
+video is upright and not mirrored, and the scene is recognisable. With patch
+0173 (`rotation = <90>`, Android orientation 270) no further rotation or mirror
+fix is needed.
+
+### 6.1.2 Fixes after the review of the phone test fixes (#239, 2026-12-18)
+
+The review of PR #311 left five small points, fixed on branch `camera-239b`
+(image `p1221p`, run on the phone 2026-12-18, see below):
+
+| Point | Fix |
+|---|---|
+| a provider that stopped in its first minute left the camera off for good, as a hang does | `doha-camera.sh`: such a stop removes the marker and is counted; the camera stays off only after three boots in a row (6.1, Start). A hang or a failed module step still keeps the marker. `test/loader-test.sh` covers it |
+| `stop()` went on when results were still unsent after its wait, and freed descriptors and streams that a sending thread could still use | 0023: unsent results count as a failed drain, so `stop()` waits a second time and then ends the provider, as for a post-processing job that hangs |
+| the 33.3 ms cap fixed the rate of a range under 30 fps at its high end ([10, 15] became 15 fps) | 0024: the cap only for ranges that reach 30 fps; others go to libcamera as [1/max, 1/min] |
+| `ANDROID_SCALER_CROP_REGION` said the whole view also for the 1:1 middle crop | 0025: the simple pipeline reports the software ISP's output window, mapped onto the sensor's analog crop, as `ScalerCrop` |
+| the docs said 1436x1080 | it is 1440x1080: `halfSize()` is the 2872x2160 maximum aligned up to 2880 and halved, the same as the debayer's binning of the 2880x2160 frame |
+
+Host checks: the series applies to the pinned libcamera as `build.sh` does
+it; `test/loader-test.sh` passes. The HAL changes were not compiled.
+
+**Phone checks for the next image**, besides those of 6.1.1: the HAL
+compiles and starts; `dumpsys media.camera` or a logcat of the results shows
+a crop region of about 2/3 of the active width for a 1080p video and about
+the whole active array for preview and photo; an app range such as [10, 24]
+fps (Open Camera's FPS setting, if it offers one) gives frames between 41.7
+and 100 ms in the dark; 20 close/reopen cycles with no `Fatal` from `stop()`;
+and once, `kill` of the provider in its first minute leaves
+`hal_failures` at 1 and no marker, and the camera works after a reboot.
+
+**Result on the phone (`p1221p`, 2026-12-18, logs
+`~/doha/mainline/logs/p1221p/`):** the HAL compiles and starts (the image is
+`p1221o` plus 0023-0025 and the new `doha-camera.sh`). Crop region in the
+latest result (`dumpsys media.camera`): preview and photo `[16 8 5744 4320]`
+(whole active array `8 8 5760 4320`), video `[968 968 3840 2400]` (2/3 of the
+width; the 1920x1200 video stream, also while recording). A throwaway Camera2
+app (`fpstool/`, local only) asked for AE range [10, 24] (the HAL advertises
+[15, 30] and [30, 30] only): frames came every 100.0-100.7 ms in a dim room,
+so the cap holds; the 41.7 ms end was not seen (the scene was never bright
+enough to reach it). 20 close/reopen cycles and 10 photo/video switches: same
+provider pid throughout, 0 tombstones, 0 ANR, no `Fatal`, no `inflight
+buffers`, no `sensor timestamp` line, no `avc:` in logcat or dmesg. `kill -9`
+of the provider 3 s into its first minute: `hal_failures` 1, marker gone,
+state `failed` ("the HAL stopped (1 of 3 boots in a row)"); after
+`test-boot.sh restart` the provider ran and Aperture worked. Not re-measured
+here: fps and CPU of the 6.1.1 checks, and the orientation check by eye.
+
+### 6.1.3 Photo/video switch refused, and 1080p video (#239, 2026-12-18)
+
+**Fault** (phone measurement `p1221q`, image `p1221p`, logs
+`~/doha/mainline/logs/p1221q-stall/logcat-cycles.txt`; once also in
+`p1221p/logcat.txt` at 08:15:06.966). In the photo/video switch phase a
+reconfigure was refused, and Aperture showed no frames until it was
+force-stopped (CameraX gives up with `ERROR_GRAPH_CONFIG`):
+
+```
+08:16:24.505 E LibcameraDeviceSession: preProcessConfigurationLocked: stream 6 configuration changed!
+08:16:24.505 E AidlCamera3-Device: configureStreams: Transaction error:
+08:16:24.505 E Camera3-Device: Camera 0: configureStreamsLocked: Unable to configure streams with HAL: Function not implemented (-38)
+```
+
+**Cause** (measured: the log; inferred: which stream 6 was). The AIDL
+session in libcamera's provider (`src/android/hal/device/LibcameraDeviceSession.cpp`,
+`preProcessConfigurationLocked`, copied from AOSP's HIDL 3.2 wrapper) keeps
+each stream in `mStreamMap` and refuses an id that comes back with another
+type, size, format or data space. The camera service keeps an id across a
+session change only for an output it didn't change: stream 6 had served 65
+buffers before (`Stream 6 dequeueBuffer latency histogram (65) samples`
+right after), and only the JPEG reader got a new surface, so it was the
+kept preview. But the entry in `mStreamMap` is the `camera3_stream_t`
+given to the HAL, and 0012 sets `data_space` of every
+IMPLEMENTATION_DEFINED stream to JFIF in `configure_streams`. The stored
+data space was therefore JFIF, the new request still said what the app
+asked, and every kept IMPLEMENTATION_DEFINED stream (preview, video)
+looked changed. A switch only failed when CameraX kept the preview surface,
+which is why most switches passed. LineageOS's own common AIDL wrapper
+(`hardware/lineage/interfaces/camera/aidl/device/CameraDeviceSession.cpp`,
+~line 988) compares only type, size and physical camera, and takes format
+and data space from each new request, because HALs may override them.
+
+**Fix: 0026.** The session compares type and size only and resets format
+and data space from the request at each configure, as it already did for
+usage and rotation, so the HAL decides on them again. It also reports the
+requested data space back when the HAL kept it: the HAL is device version
+3.3, so the session hands it the legacy form (`mapToLegacyDataspace`) and
+returned that as an override, which the camera service logged as
+`configureStreams: Stream 1: DataSpace override not allowed for format 0x21`
+at each JPEG configure (it ignores such overrides, so that was only log
+noise).
+
+Host check: the series applies to the pinned libcamera as `build.sh` does
+it. 0026 was not compiled (the AIDL session is not in `test/hal-test.cpp`).
+
+**Phone checks for the next image:** the provider compiles and starts; 30
+or more photo/video switches in Aperture, also with a photo or a recording
+between them, with no `configuration changed`, no `-38` and no
+`DataSpace override` line; preview and video still look right after each
+switch (the HAL sets JFIF again at each configure).
+
+**Phone result of 0026 (image `p1221r`, 2026-12-18, logs
+`~/doha/mainline/logs/p1221r/`):** the provider compiles and starts
+(started lazily by Aperture; it has no `init.svc_debug_pid` property, so
+the pid came from `pidof`: 2441 throughout, no restart). 36 photo/video
+switches in Aperture (9 with a 4 s recording, 12 with a photo in between)
+and 20 close/reopen cycles: `configuration changed` 0, `(-38)` 0,
+`DataSpace override` 0, `avc: denied` 0, `Fatal` 0, tombstones 0, and
+every switch showed frames (`Frames produced` never 0; `switch.txt`).
+Mean RGB of a photo before and after the switches: 39.3/42.2/40.9 and
+43.5/46.4/45.1 (same hue, about 4 levels brighter, same dim scene, so
+not a colour shift; no strict same-exposure comparison). The provider fd
+count needs root (`adb root` only at the end), so it was not measured.
+
+**1080p recording is limited by the software H.264 encoder, not the HAL**
+(measured, `p1221q`, issue #239 comment of 2026-12-18): a perfetto trace
+of two 10 s recordings shows the camera service's request thread waiting a
+median 35 ms per frame for the video buffer from the encoder's surface,
+while an `avc.encoder` thread runs at about 100 %; the HAL's
+`processBatchCaptureRequests` takes 0.8 ms on average. The mp4s average
+26 fps with about 35 single-frame skips. A control without the encoder
+(1920x1080 and 1600x1200 into ImageReaders, 20 s) held 30.0 fps, longest
+gap 34 ms. The cure is the hardware encoder (#238), or offering at most
+720p video until then (the owner's choice).
+
+**With the hardware encoder** (`p1221u-long`, 2026-12-18, #238 results in
+VIDEO.md): the preview freeze after a stop (`Can't dequeue next output
+buffer: Connection timed out`, seen on every stop with the software
+encoder) did not happen in ten 5 s recordings, and a 179 s recording held
+29.3 fps; three ~1 s timestamp jumps, explained in 6.1.4.
+
+### 6.1.4 The ~1 s jumps in recordings: CAMSS drops a whole drop period (#239, 2026-12-18)
+
+**Fault** (measured): 1080p recordings have gaps of 1.000 or 1.034 s (30
+or 31 frame periods) in the video track now and then, besides single
+67 ms gaps: three in 179 s on `p1221u-long`, the same on `p1221o`/`p1221p`
+with the software encoder.
+
+**Where they come from** (measured, image `p1221u`, logs
+`~/doha/mainline/logs/p1221u-ts/`; `p1221u-long/t1-logcat.txt` too):
+
+- Not the muxer or A/V sync: the AAC track is continuous (8395 packets,
+  no gap over 25 ms). Not timestamp arithmetic: the encoder's
+  `onInputBufferReleased` lines in `p1221u-long` pause for 1.026, 1.035
+  and 1.025 s of wall clock at exactly the frames after the jumps, with
+  continuous frame indices, so no frames reached the encoder for 1 s.
+- Not the HAL or libcamera: a perfetto trace with the v4l2 tracepoints
+  during a 180 s Aperture recording (`rec1.pftrace`, `rec1-v4l2.csv`,
+  `media/rec1.mp4`, one 1.0006 s jump at 17.25 s) shows libcamera queuing
+  raw buffers on the CAMSS node (`/dev/video2`) all through the gap (four
+  buffers in the driver), yet the next buffer comes back 1.000 s after
+  the one before with the next sequence number (680, 681). The VFE wrote
+  no frame for 30 frame periods.
+- Trigger: every gap, the 1 s one and all 46 single 67 ms ones, follows
+  a frame at whose done interrupt the driver's pending list was empty
+  (libcamera queued the buffer back 1-3 ms after the interrupt; with the
+  encoder busy the software ISP returns raw buffers just in time). The
+  ImageReader control without encoder (`ctl/`, 3 min, `ctl-ts.txt`,
+  `ctl-trace.txt`) never had an empty list and had no gap at all: 5335
+  frames, sequence continuous, 29.975 fps.
+- Mechanism (inferred from the source,
+  `drivers/media/platform/qcom/camss/camss-vfe-gen1.c`): with no next
+  buffer the done interrupt sets drop pattern 1, the buffer that comes
+  a moment later sets pattern 3, and each `vfe_output_frame_drop()`
+  toggles the drop period between 30 and 31 so the hardware takes the
+  new pattern. Two calls in one frame give the hardware back its old
+  period, and a write master that keeps counting its 31/32 frame period
+  skips the rest of it: 29 or 30 frames, which is the 1.000/1.034 s seen.
+
+**Fix candidates** (not run on the phone):
+1. Kernel patch 0174: toggle the period only once until the register
+   update interrupt, so the period the hardware gets always differs from
+   its current one. Needs a test image: the check is a 3 min Aperture
+   1080p recording with no gap over 67 ms (`rec.sh` and `slack2.awk` in
+   the log folder count gaps and empty-list frames).
+2. More raw buffers in libcamera's simple pipeline
+   (`kNumInternalBuffers`, was 4; 6 cost ~16 MB more) so the list
+   rarely runs empty; that also removes most single 67 ms drops. Done in
+   patch 0034 (result below).
+
+**Phone result (image `p1221x`, 2026-12-18, logs `~/doha/mainline/logs/p1221x/phone/`):**
+two 3 min Aperture 1080p recordings on the CPU path (colour matrix switched off):
+no ~1 s gap (p1221u had 3 per 3 min), 29.94 fps average, V4L2 sequence numbers
+continuous. Single 67 ms drops fell from 36-46 per 3 min to 2 and 7 (plus two
+double drops of 100 ms); each still follows a frame with an empty pending list,
+which is now rare. 10 photo/video switches and 5 close/reopen cycles clean.
+Remaining drops: candidate 2 (6 internal buffers in the simple pipeline; done, see below).
+
+**Phone result of 6 internal buffers (image `p1221z`, patch 0034, 2026-12-18,
+logs `~/doha/mainline/logs/p1221z/phone/`):** two 3 min Aperture 1080p
+recordings on the CPU path (no colour matrix), same method as `p1221x`
+(`recp.sh`, perfetto v4l2 trace, `mp4stts.py`): 29.97 and 29.96 fps average
+(5377 and 5378 frames in 179.4 s), **no ~1 s gap**, and only 1 and 2
+single 67 ms drops (`p1221x`: 29.94 fps, 2 and 7). Longest delta 66.7 ms in
+both. libcamera provider CPU about 215 % of one core (`top`, 6 samples
+at 5 s; `rec*-top.txt`) with the Aperture app at ~67 % and the
+`media.c2` service ~20 %. On these two recordings 6 buffers removed most of the remaining
+drops (a small sample: 3 drops against 9). The photo/video switch and reopen checks were not repeated.
+
+### 6.2 Sources of the HAL
+
+- https://github.com/raspberry-vanilla/android_external_libcamera, branch
+  `android-17.0`, 5ca8580d5622dd3aa5eec31bf0d202e465f8f1cc
+- Pixel 4a mainline libcamera (sunfish),
+  f6c028c881b3a046a300bdc07a9c87f2bfb56f04, and mateusseiboth's
+  a5f381093055e0f733ce5805a7c2233a46b8223c
+- https://git.libcamera.org/libcamera/libcamera.git,
+  8b48f906ecdd66c3e00b24394856163a17320510
 
 ## 7. Venus (video encode/decode)
 
@@ -510,7 +875,7 @@ Downstream trinket (source, `trinket.dtsi:831`, `trinket-vidc.dtsi`):
 | C3 | libcamera on the board: softISP preview, stills | M | medium |
 | C4 | S5KGM1 main (binned mode), DW9767 AF, flash | L | high |
 | C5 | OV16885 ultra-wide, S5K5E9 depth, shared PHY mux | L each | medium |
-| C6 | libcamera Android HAL (AIDL) integration, dmabuf zero-copy | L-XL | high (nobody has shown it on a Qualcomm phone) |
+| C6 | libcamera Android HAL (AIDL) integration, dmabuf zero-copy | L-XL | high (corrected 2026-12-17: it does run on the Pixel 4a, section 6) |
 | Total | | **XL**, ~3-6 months of part-time work | |
 
 Proposed first camera milestone: **front S5K2X5 streaming RAW10 through

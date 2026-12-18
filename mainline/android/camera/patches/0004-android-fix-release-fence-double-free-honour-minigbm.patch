@@ -1,0 +1,87 @@
+From 944684225348f40b286c2451b9dc609facc0b091 Mon Sep 17 00:00:00 2001
+From: Lopro <lopro104@outlook.com>
+Date: Thu, 17 Dec 2026 20:10:20 +0000
+Subject: [PATCH] android: fix release fence double free, honour minigbm
+ strides
+
+- LibcameraDeviceSession: free the output buffer's release fence, not
+  the already freed input one (crashed the provider).
+- generic_camera_buffer: take plane strides/offsets from minigbm handles,
+  which pad rows; the YUV scaler writes with the real stride.
+
+From github.com/lopro104/libcamera-sunfish 3d10b12cd98010c800b2e8730567924fc118d2b6.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../hal/device/LibcameraDeviceSession.cpp     |  4 +--
+ src/android/mm/generic_camera_buffer.cpp      | 25 +++++++++++++++++++
+ src/android/yuv/post_processor_yuv.cpp        |  4 +--
+ 3 files changed, 29 insertions(+), 4 deletions(-)
+
+diff --git a/src/android/hal/device/LibcameraDeviceSession.cpp b/src/android/hal/device/LibcameraDeviceSession.cpp
+index a2e7b731..aefdc6fd 100644
+--- a/src/android/hal/device/LibcameraDeviceSession.cpp
++++ b/src/android/hal/device/LibcameraDeviceSession.cpp
+@@ -510,8 +510,8 @@ void LibcameraDeviceSession::ResultBatcher::freeReleaseFences(std::vector<Captur
+         for (auto& buf : result.outputBuffers) {
+             native_handle_t* resultFence = makeFromAidl(buf.releaseFence);
+             if (resultFence != nullptr) {
+-                native_handle_close(handle);
+-                native_handle_delete(handle);
++                native_handle_close(resultFence);
++                native_handle_delete(resultFence);
+             }
+         }
+     }
+diff --git a/src/android/mm/generic_camera_buffer.cpp b/src/android/mm/generic_camera_buffer.cpp
+index 137ec62f..c1555601 100644
+--- a/src/android/mm/generic_camera_buffer.cpp
++++ b/src/android/mm/generic_camera_buffer.cpp
+@@ -88,6 +88,31 @@ CameraBuffer::Private::Private([[maybe_unused]] CameraBuffer *cameraBuffer,
+ 	const unsigned int numPlanes = info.numPlanes();
+ 	planeInfo_.resize(numPlanes);
+ 
++	/*
++	 * minigbm pads rows; take the real layout from its handle when the
++	 * buffer comes from it (packed cros_gralloc_handle: fds[5], strides[4],
++	 * offsets[4], sizes[4], id, width, height, format, tiling,
++	 * modifier (2 ints), use_flags (2 ints), magic).
++	 */
++	constexpr int kMinigbmStrides = 5, kMinigbmOffsets = 9, kMinigbmMagic = 26;
++	constexpr uint32_t kMinigbmMagicValue = 0xABCDDCBA;
++	if (camera3Buffer->numFds + camera3Buffer->numInts > kMinigbmMagic &&
++	    static_cast<uint32_t>(camera3Buffer->data[kMinigbmMagic]) == kMinigbmMagicValue) {
++		bool ok = true;
++		for (unsigned int i = 0; i < numPlanes; ++i) {
++			const unsigned int stride = camera3Buffer->data[kMinigbmStrides + i];
++			const unsigned int off = camera3Buffer->data[kMinigbmOffsets + i];
++			const unsigned int lines = i ? (size.height + 1) / 2 : size.height;
++			if (!stride || off + stride * lines > bufferLength_) {
++				ok = false;
++				break;
++			}
++			planeInfo_[i] = { stride, off, stride * lines };
++		}
++		if (ok)
++			return;
++	}
++
+ 	unsigned int offset = 0;
+ 	for (unsigned int i = 0; i < numPlanes; ++i) {
+ 		const unsigned int planeSize = info.planeSize(size, i);
+diff --git a/src/android/yuv/post_processor_yuv.cpp b/src/android/yuv/post_processor_yuv.cpp
+index c998807b..f4efeb2d 100644
+--- a/src/android/yuv/post_processor_yuv.cpp
++++ b/src/android/yuv/post_processor_yuv.cpp
+@@ -72,9 +72,9 @@ void PostProcessorYuv::process(Camera3RequestDescriptor::StreamBuffer *streamBuf
+ 				    sourceStride_[1],
+ 				    sourceSize_.width, sourceSize_.height,
+ 				    destination->plane(0).data(),
+-				    destinationStride_[0],
++				    destination->stride(0) ? destination->stride(0) : destinationStride_[0],
+ 				    destination->plane(1).data(),
+-				    destinationStride_[1],
++				    destination->stride(1) ? destination->stride(1) : destinationStride_[1],
+ 				    destinationSize_.width,
+ 				    destinationSize_.height,
+ 				    libyuv::FilterMode::kFilterBilinear);

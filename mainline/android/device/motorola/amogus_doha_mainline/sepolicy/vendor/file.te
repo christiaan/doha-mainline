@@ -5,9 +5,14 @@ type vendor_firmware_file, vendor_file_type, file_type;
 type vendor_iw_exec, exec_type, vendor_file_type, file_type;
 type vendor_tinymix_exec, exec_type, vendor_file_type, file_type;
 
+# The camera's kernel modules (#239): only doha-camera loads them.
+type vendor_camera_module_file, vendor_file_type, file_type;
+
 # /data/vendor
 type doha_sensors_data_file, file_type, data_file_type;
 type tqftpserv_data_file, file_type, data_file_type;
+# /data/vendor/doha_camera: doha-camera's marker
+type doha_camera_data_file, file_type, data_file_type;
 
 # Read-only mounts of persist and fsg. Their files carry Motorola's
 # labels, which this policy doesn't know (`unlabeled`), so the rc files mount
@@ -25,6 +30,9 @@ type sysfs_backlight, fs_type, sysfs_type;
 type sysfs_remoteproc, fs_type, sysfs_type;
 type sysfs_remoteproc_adsp, fs_type, sysfs_type;
 type sysfs_rmtfs, fs_type, sysfs_type;
+# The camera's devices, and the module that switches them on
+type sysfs_camera, fs_type, sysfs_type;
+type sysfs_doha_camera, fs_type, sysfs_type;
 # /sys/module/firmware_class/parameters/path
 type sysfs_firmware_path, fs_type, sysfs_type;
 # The device tree's compatible and model strings

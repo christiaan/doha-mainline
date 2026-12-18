@@ -1,0 +1,415 @@
+From d144ff787fe06909b632d64b182006a4b3fd06ee Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 17 Dec 2026 20:13:34 +0000
+Subject: [PATCH] software_isp: debayer_cpu: binned full view frames, NEON for
+ NV12, CPU list
+
+A camera app wants a smooth preview of the whole view and a photo at full size
+from one configuration. On the Moto G8 Plus full size runs at 15 to 22 fps.
+A client can now mark a buffer for a picture of half the width and height: one
+pixel from each 2x2 block, so a quarter of the pixels and no interpolation.
+The statistics cover the same view, so the exposure doesn't change with it.
+
+The RGB to NV12 conversion gets a NEON version, and the CPUs for the threads
+can be configured: the little cores are the fast ones here.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/libcamera/internal/framebuffer.h   |  14 ++
+ src/libcamera/software_isp/debayer_cpu.cpp | 256 ++++++++++++++++++---
+ src/libcamera/software_isp/debayer_cpu.h   |   7 +
+ 3 files changed, 247 insertions(+), 30 deletions(-)
+
+diff --git a/include/libcamera/internal/framebuffer.h b/include/libcamera/internal/framebuffer.h
+index 66ddba90..f4f6c675 100644
+--- a/include/libcamera/internal/framebuffer.h
++++ b/include/libcamera/internal/framebuffer.h
+@@ -16,6 +16,7 @@
+ 
+ #include <libcamera/fence.h>
+ #include <libcamera/framebuffer.h>
++#include <libcamera/geometry.h>
+ 
+ namespace libcamera {
+ 
+@@ -37,6 +38,17 @@ public:
+ 
+ 	FrameMetadata &metadata() { return metadata_; }
+ 
++	/*
++	 * Ask the CPU software ISP for a picture of half the sensor's width and
++	 * height in this buffer, binned from the whole frame. It is a wish:
++	 * contentSize() has the size of the picture after completion, a null
++	 * size stands for the size of the stream.
++	 */
++	void setHalfSize(bool half) { halfSize_ = half; }
++	bool halfSize() const { return halfSize_; }
++	void setContentSize(const Size &size) { contentSize_ = size; }
++	const Size &contentSize() const { return contentSize_; }
++
+ private:
+ 	std::vector<Plane> planes_;
+ 	FrameMetadata metadata_;
+@@ -45,6 +57,8 @@ private:
+ 	std::unique_ptr<Fence> fence_;
+ 	Request *request_;
+ 	bool isContiguous_;
++	bool halfSize_ = false;
++	Size contentSize_;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index af6fb9c4..45f1e48d 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -15,6 +15,9 @@
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
+ #include <utility>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
+ #include <linux/dma-buf.h>
+ 
+@@ -51,6 +54,8 @@ private:
+ 	void memcpyNextLine(const uint8_t *linePointers[]);
+ 	void process2(uint32_t frame, const uint8_t *src, uint8_t *dst);
+ 	void process4(uint32_t frame, const uint8_t *src, uint8_t *dst);
++	void processHalf(uint32_t frame, const uint8_t *src, uint8_t *dst);
++	void binLines(uint8_t *dst, const uint8_t *line0, const uint8_t *line1);
+ 	void debayerLinePair(uint8_t *dst, unsigned int y, const uint8_t *linePointers[],
+ 			     const uint8_t *src, bool last);
+ 
+@@ -67,6 +72,8 @@ private:
+ 	std::vector<uint8_t> lineBuffers_[kMaxLineBuffers];
+ 	/* RGB888 scratch lines used when producing YUV output */
+ 	std::vector<uint8_t> rgbLines_[2];
++	/* Copies of the two input lines being binned */
++	std::vector<uint8_t> halfLines_[2];
+ 	bool enableInputMemcpy_;
+ };
+ 
+@@ -124,6 +131,19 @@ DebayerCpu::DebayerCpu(std::unique_ptr<SwStatsCpu> stats, const CameraManager &c
+ 		threads_[i] = std::make_unique<DebayerCpuThread>(this, i, enableInputMemcpy);
+ 
+ 	LOG(Debayer, Debug) << "Thread count " << threadCount;
++
++	/*
++	 * On the Moto G8 Plus the little cores are twice as fast as the big
++	 * ones for this work, so the CPUs to run on can be given.
++	 */
++	const auto cpus = configuration.listOption({ "software_isp", "cpus" });
++	if (cpus) {
++		std::vector<unsigned int> list;
++		for (const auto &cpu : *cpus)
++			list.push_back(std::strtoul(cpu.c_str(), nullptr, 10));
++		for (auto &thread : threads_)
++			thread->setThreadAffinity(list);
++	}
+ }
+ 
+ DebayerCpu::~DebayerCpu() = default;
+@@ -700,6 +720,20 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 	window_.width = outputCfg.size.width;
+ 	window_.height = outputCfg.size.height;
+ 
++	/*
++	 * A frame can be binned instead, if the window is the whole sensor frame
++	 * but for the border that interpolation needs.
++	 */
++	const BayerFormat bayerFormat = BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
++	halfSize_ = {};
++	halfOrder_ = bayerFormat.order;
++	if (yuvOutput_ && bayerFormat.bitDepth == 10 &&
++	    bayerFormat.packing == BayerFormat::Packing::CSI2 &&
++	    window_.y == 0 && window_.height == inputCfg.size.height &&
++	    window_.x <= static_cast<int>(inputConfig_.patternSize.width) &&
++	    inputCfg.size.width % 8 == 0 && inputCfg.size.height % 4 == 0)
++		halfSize_ = inputCfg.size / 2;
++
+ 	/*
+ 	 * Set the stats window to the whole processed window. Its coordinates are
+ 	 * relative to the debayered area since debayering passes only the part of
+@@ -748,6 +782,8 @@ void DebayerCpuThread::configure(unsigned int yStart, unsigned int yEnd)
+ 	if (debayer_->yuvOutput_) {
+ 		for (auto &line : rgbLines_)
+ 			line.resize(debayer_->window_.width * 3 + 64);
++		for (auto &line : halfLines_)
++			line.resize(debayer_->halfSize_.width / 2 * 5);
+ 	}
+ }
+ 
+@@ -843,6 +879,16 @@ void DebayerCpuThread::process(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ {
+ 	Rectangle &window = debayer_->window_;
+ 
++	if (debayer_->half_) {
++		processHalf(frame, src, dst);
++
++		debayer_->workPendingMutex_.lock();
++		debayer_->workPending_ &= ~(1 << threadIndex_);
++		debayer_->workPendingMutex_.unlock();
++		debayer_->workPendingCv_.notify_one();
++		return;
++	}
++
+ 	/* Adjust src to top left corner of the window */
+ 	src += (window.y + yStart_) * debayer_->inputConfig_.stride +
+ 	       window.x * debayer_->inputConfig_.bpp / 8;
+@@ -936,6 +982,83 @@ void DebayerCpuThread::process2(uint32_t frame, const uint8_t *src, uint8_t *dst
+ 	}
+ }
+ 
++/*
++ * Convert two lines of BGR888 (B first in memory) to two luma lines and one
++ * chroma line, BT.601 full range like JPEG.
++ */
++static void rgbToNV12(const uint8_t *p0, const uint8_t *p1, uint8_t *y0, uint8_t *y1,
++		      uint8_t *uv, unsigned int width, bool swapUV)
++{
++	unsigned int x = 0;
++
++#if defined(__aarch64__)
++	auto luma = [](const uint8x16x3_t &bgr) {
++		const uint8x8_t cb = vdup_n_u8(29), cg = vdup_n_u8(150), cr = vdup_n_u8(77);
++		uint16x8_t lo = vmull_u8(vget_low_u8(bgr.val[0]), cb);
++		uint16x8_t hi = vmull_u8(vget_high_u8(bgr.val[0]), cb);
++		lo = vmlal_u8(lo, vget_low_u8(bgr.val[1]), cg);
++		hi = vmlal_u8(hi, vget_high_u8(bgr.val[1]), cg);
++		lo = vmlal_u8(lo, vget_low_u8(bgr.val[2]), cr);
++		hi = vmlal_u8(hi, vget_high_u8(bgr.val[2]), cr);
++		const uint8x8_t l = vrshrn_n_u16(lo, 8);
++		return vcombine_u8(l, vrshrn_n_u16(hi, 8));
++	};
++	auto mean = [](uint8x16_t a, uint8x16_t b) {
++		const uint16x8_t sum = vaddq_u16(vpaddlq_u8(a), vpaddlq_u8(b));
++		const uint16x8_t m = vrshrq_n_u16(sum, 2);
++		return vreinterpretq_s16_u16(m);
++	};
++
++	for (; x + 16 <= width; x += 16) {
++		const uint8x16x3_t l0 = vld3q_u8(p0 + x * 3);
++		const uint8x16x3_t l1 = vld3q_u8(p1 + x * 3);
++
++		vst1q_u8(y0 + x, luma(l0));
++		vst1q_u8(y1 + x, luma(l1));
++
++		const int16x8_t b = mean(l0.val[0], l1.val[0]);
++		const int16x8_t g = mean(l0.val[1], l1.val[1]);
++		const int16x8_t r = mean(l0.val[2], l1.val[2]);
++		int16x8_t u = vshlq_n_s16(b, 7);
++		u = vmlsq_n_s16(u, g, 85);
++		u = vmlsq_n_s16(u, r, 43);
++		int16x8_t v = vshlq_n_s16(r, 7);
++		v = vmlsq_n_s16(v, g, 107);
++		v = vmlsq_n_s16(v, b, 21);
++
++		const int16x8_t offset = vdupq_n_s16(128);
++		u = vrshrq_n_s16(u, 8);
++		v = vrshrq_n_s16(v, 8);
++		const uint8x8_t u8 = vqmovun_s16(vaddq_s16(u, offset));
++		const uint8x8_t v8 = vqmovun_s16(vaddq_s16(v, offset));
++		const uint8x8x2_t out = { { swapUV ? v8 : u8, swapUV ? u8 : v8 } };
++		vst2_u8(uv + x, out);
++	}
++#endif
++
++	for (; x < width; x += 2) {
++		const uint8_t *a = p0 + x * 3, *b = p1 + x * 3;
++		auto lumaOf = [](const uint8_t *p) {
++			return (29 * p[0] + 150 * p[1] + 77 * p[2] + 128) >> 8;
++		};
++		auto meanOf = [&](unsigned int c) {
++			return (a[c] + a[c + 3] + b[c] + b[c + 3] + 2) >> 2;
++		};
++
++		y0[x] = lumaOf(a);
++		y0[x + 1] = lumaOf(a + 3);
++		y1[x] = lumaOf(b);
++		y1[x + 1] = lumaOf(b + 3);
++
++		const int blue = meanOf(0), green = meanOf(1), red = meanOf(2);
++		const int u = ((128 * blue - 85 * green - 43 * red + 128) >> 8) + 128;
++		const int v = ((128 * red - 107 * green - 21 * blue + 128) >> 8) + 128;
++
++		uv[x + swapUV] = std::clamp(u, 0, 255);
++		uv[x + !swapUV] = std::clamp(v, 0, 255);
++	}
++}
++
+ /*
+  * Debayer the line pair starting at window line \a y into the RGB scratch
+  * lines, then convert it to two luma lines and one chroma line (BT.601 full
+@@ -960,35 +1083,102 @@ void DebayerCpuThread::debayerLinePair(uint8_t *dst, unsigned int y,
+ 		memcpyNextLine(linePointers);
+ 	debayer_->debayer1(rgbLines_[1].data(), linePointers);
+ 
+-	uint8_t *y0 = dst;
+-	uint8_t *y1 = dst + outputStride;
+-	uint8_t *uv = debayer_->uvPlane_ + (y / 2) * debayer_->uvStride_;
+-	const uint8_t *p0 = rgbLines_[0].data();
+-	const uint8_t *p1 = rgbLines_[1].data();
+-	const unsigned int ui = debayer_->swapUV_ ? 1 : 0;
+-
+-	/* RGB888 is stored B, G, R in memory */
+-	for (unsigned int x = 0; x < width; x += 2) {
+-		int b[4] = { p0[0], p0[3], p1[0], p1[3] };
+-		int g[4] = { p0[1], p0[4], p1[1], p1[4] };
+-		int r[4] = { p0[2], p0[5], p1[2], p1[5] };
+-
+-		y0[x] = (77 * r[0] + 150 * g[0] + 29 * b[0] + 128) >> 8;
+-		y0[x + 1] = (77 * r[1] + 150 * g[1] + 29 * b[1] + 128) >> 8;
+-		y1[x] = (77 * r[2] + 150 * g[2] + 29 * b[2] + 128) >> 8;
+-		y1[x + 1] = (77 * r[3] + 150 * g[3] + 29 * b[3] + 128) >> 8;
+-
+-		int rs = r[0] + r[1] + r[2] + r[3];
+-		int gs = g[0] + g[1] + g[2] + g[3];
+-		int bs = b[0] + b[1] + b[2] + b[3];
+-		int u = ((-43 * rs - 85 * gs + 128 * bs + 512) >> 10) + 128;
+-		int v = ((128 * rs - 107 * gs - 21 * bs + 512) >> 10) + 128;
+-
+-		uv[x + ui] = std::clamp(u, 0, 255);
+-		uv[x + 1 - ui] = std::clamp(v, 0, 255);
+-
+-		p0 += 6;
+-		p1 += 6;
++	rgbToNV12(rgbLines_[0].data(), rgbLines_[1].data(), dst, dst + outputStride,
++		  debayer_->uvPlane_ + (y / 2) * debayer_->uvStride_, width,
++		  debayer_->swapUV_);
++}
++
++/*
++ * Make one BGR888 line of half the width from a pair of 10-bit packed Bayer
++ * lines, one pixel of each 2x2 block.
++ */
++void DebayerCpuThread::binLines(uint8_t *dst, const uint8_t *line0, const uint8_t *line1)
++{
++	const uint8_t *r, *g0, *g1, *b;
++
++	switch (debayer_->halfOrder_) {
++	case BayerFormat::BGGR:
++		b = line0, g0 = line0 + 1, g1 = line1, r = line1 + 1;
++		break;
++	case BayerFormat::GBRG:
++		g0 = line0, b = line0 + 1, r = line1, g1 = line1 + 1;
++		break;
++	case BayerFormat::GRBG:
++		g0 = line0, r = line0 + 1, b = line1, g1 = line1 + 1;
++		break;
++	default: /* RGGB */
++		r = line0, g0 = line0 + 1, g1 = line1, b = line1 + 1;
++		break;
++	}
++
++	auto store = [&](unsigned int x) {
++		const uint8_t blueIn = b[x];
++		const uint8_t greenIn = (g0[x] + g1[x]) / 2;
++		const uint8_t redIn = r[x];
++
++		if (debayer_->ccmEnabled_) {
++			const auto &blue = debayer_->blueCcm_[blueIn];
++			const auto &green = debayer_->greenCcm_[greenIn];
++			const auto &red = debayer_->redCcm_[redIn];
++			const int max = debayer_->gammaLut_.size() - 1;
++			*dst++ = debayer_->gammaLut_[std::clamp(blue.b + green.b + red.b, 0, max)];
++			*dst++ = debayer_->gammaLut_[std::clamp(blue.g + green.g + red.g, 0, max)];
++			*dst++ = debayer_->gammaLut_[std::clamp(blue.r + green.r + red.r, 0, max)];
++		} else {
++			*dst++ = debayer_->blue_[blueIn];
++			*dst++ = debayer_->green_[greenIn];
++			*dst++ = debayer_->red_[redIn];
++		}
++	};
++
++	/* 4 pixels are 5 bytes, the last one has the low bits */
++	const unsigned int bytes = debayer_->halfSize_.width / 2 * 5;
++	for (unsigned int x = 0; x < bytes; x += 5) {
++		store(x);
++		store(x + 2);
++	}
++}
++
++/*
++ * The whole sensor frame at half the width and height: no interpolation, and a
++ * quarter of the pixels to write. The window is the whole height here, so the
++ * thread's part of it divides into blocks of 4 input lines, each of which
++ * makes 2 luma lines and 1 chroma line.
++ */
++void DebayerCpuThread::processHalf(uint32_t frame, const uint8_t *src, uint8_t *dst)
++{
++	const unsigned int inputStride = debayer_->inputConfig_.stride;
++	const unsigned int stride = debayer_->halfStride_;
++	const unsigned int width = debayer_->halfSize_.width;
++	const unsigned int height = debayer_->halfSize_.height;
++	const unsigned int bytes = width / 2 * 5;
++	const bool last = yEnd_ == debayer_->window_.height;
++	const unsigned int start = (yStart_ / 2) & ~1;
++	const unsigned int end = last ? height : (yEnd_ / 2) & ~1;
++
++	for (unsigned int y = start; y < end; y++) {
++		/* [0] is not used by the statistics */
++		const uint8_t *lines[3] = {
++			nullptr,
++			src + 2 * y * inputStride,
++			src + (2 * y + 1) * inputStride,
++		};
++
++		if (enableInputMemcpy_) {
++			for (unsigned int i = 0; i < 2; i++) {
++				memcpy(halfLines_[i].data(), lines[i + 1], bytes);
++				lines[i + 1] = halfLines_[i].data();
++			}
++		}
++
++		debayer_->stats_->processLine0(frame, 2 * y, lines, threadIndex_);
++		binLines(rgbLines_[y & 1].data(), lines[1], lines[2]);
++
++		if (y & 1)
++			rgbToNV12(rgbLines_[0].data(), rgbLines_[1].data(),
++				  dst + (y - 1) * stride, dst + y * stride,
++				  debayer_->uvPlane_ + (y / 2) * stride, width,
++				  debayer_->swapUV_);
+ 	}
+ }
+ 
+@@ -1163,13 +1353,19 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	workPending_ = (1 << threads_.size()) - 1;
+ 	workPendingMutex_.unlock();
+ 
++	half_ = output->_d()->halfSize() && !halfSize_.isNull();
++	output->_d()->setContentSize(half_ ? halfSize_ : window_.size());
++	if (half_)
++		halfStride_ = std::get<0>(strideAndFrameSize(formats::NV12, halfSize_));
++
+ 	if (yuvOutput_) {
+ 		uvStride_ = outputConfig_.stride;
+ 		if (out.planes().size() > 1)
+ 			uvPlane_ = out.planes()[1].data();
+ 		else
+ 			uvPlane_ = out.planes()[0].data() +
+-				   outputConfig_.stride * window_.height;
++				   (half_ ? halfStride_ * halfSize_.height
++					  : outputConfig_.stride * window_.height);
+ 	}
+ 
+ 	for (auto &thread : threads_)
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index c3bdeaae..aa9ff357 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -161,6 +161,13 @@ private:
+ 	uint8_t *uvPlane_ = nullptr;
+ 	unsigned int uvStride_ = 0;
+ 
++	/* Size of a binned full view picture, null if it can't be made */
++	Size halfSize_;
++	BayerFormat::Order halfOrder_;
++	/* What the frame being processed is, set before the threads run */
++	bool half_ = false;
++	unsigned int halfStride_ = 0;
++
+ 	static constexpr unsigned int kMinThreads = 1;
+ 	static constexpr unsigned int kMaxThreads = 8;
+ 	static constexpr unsigned int kDefaultThreads = 2;

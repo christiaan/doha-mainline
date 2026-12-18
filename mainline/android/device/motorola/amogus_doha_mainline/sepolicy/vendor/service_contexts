@@ -3,3 +3,6 @@
 mapper/minigbm    u:object_r:hal_graphics_mapper_service:s0
 # The software gatekeeper shares its secret with keystore (as on Cuttlefish).
 android.hardware.security.sharedsecret.ISharedSecret/gatekeeper    u:object_r:hal_gatekeeper_service:s0
+# libcamera's provider (#239). The platform only knows internal/0 and virtual/0,
+# and without a label the provider can't register.
+android.hardware.camera.provider.ICameraProvider/libcamera/0    u:object_r:hal_camera_service:s0

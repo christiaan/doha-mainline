@@ -1,0 +1,37 @@
+From 6ca82f2e65014c6e52b9d69ced464f249e6de10c Mon Sep 17 00:00:00 2001
+From: Lopro <lopro104@outlook.com>
+Date: Thu, 17 Dec 2026 20:10:20 +0000
+Subject: [PATCH] android: describe mapped destinations with the Android stream
+ size
+
+From github.com/lopro104/libcamera-sunfish 9e21e47b6523e57536650ac9ccffdefddfdd6dce.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/android/camera_stream.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/android/camera_stream.cpp b/src/android/camera_stream.cpp
+index d1d860b5..2ec0286d 100644
+--- a/src/android/camera_stream.cpp
++++ b/src/android/camera_stream.cpp
+@@ -189,9 +189,17 @@ int CameraStream::process(Camera3RequestDescriptor::StreamBuffer *streamBuffer)
+ 		streamBuffer->fence.reset();
+ 	}
+ 
+-	const StreamConfiguration &output = configuration();
++	/*
++	 * The destination is the Android buffer, whose size can differ from
++	 * the source libcamera stream when the stream is scaled.
++	 */
++	const PixelFormat dstFormat =
++		cameraDevice_->capabilities()->toPixelFormat(camera3Stream_->format);
++	const Size dstSize(camera3Stream_->width, camera3Stream_->height);
+ 	streamBuffer->dstBuffer = std::make_unique<CameraBuffer>(
+-		*streamBuffer->camera3Buffer, output.pixelFormat, output.size,
++		*streamBuffer->camera3Buffer,
++		dstFormat == formats::MJPEG ? configuration().pixelFormat : dstFormat,
++		dstFormat == formats::MJPEG ? configuration().size : dstSize,
+ 		PROT_READ | PROT_WRITE);
+ 	if (!streamBuffer->dstBuffer->isValid()) {
+ 		LOG(HAL, Error) << "Failed to create destination buffer";
